@@ -10,7 +10,7 @@ import { all, client, type GitHub } from "./github.ts";
 import type { PriorThread } from "./history.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
 import { MARKER } from "./render.ts";
-import { hasSession, run, sha256 } from "./run.ts";
+import { hasSession, run, sha256, unavailable } from "./run.ts";
 import { bwrapArgs, canSandbox } from "./sandbox.ts";
 import { QUESTION, type ReplySubmission } from "./reply.ts";
 import { carriesOn, crossCheck, crossChecks, readingOf, ScoutSubmission, settleByScouts, type ScoutRequest } from "./scout.ts";
@@ -311,14 +311,20 @@ export const readAll = (got: ScoutSubmission | string, asked: number): got is Sc
  * along with what it found then, as scoutPlan allows and when carriesOn those findings; every
  * other scout reads the whole diff. since says whether any reading built on an earlier one.
  * Each reading of everything a scout was asked to read is kept in sessionDir for the next push.
+ * A model this job has no credential for is left out, with a notice, as if it were not listed.
  */
 export async function scout(o: { models: string[]; request: ScoutRequest; work: string; out: string; sessionDir?: string; base: string; head: string; thinking: string; timeoutMs: number; transcript: boolean }): Promise<{ readings: ScoutReading[]; since: boolean }> {
+  const models = o.models.filter((m) => {
+    const missing = unavailable(m);
+    if (missing) console.log(`::notice::scout ${m} is skipped: ${missing}`);
+    return !missing;
+  });
   const last = lastScouted(o.sessionDir);
   const diff = last && changesSince(path.join(o.work, TREE), last, o.base, o.head);
   const plan = last ? scoutPlan(diff, last.base === o.base, o.request.diffLines) : "whole";
   if (plan === "since") writeFileSync(path.join(o.work, SINCE), diff!);
   const runs = await Promise.all(
-    o.models.map(async (model, i): Promise<{ got: ScoutSubmission | string; asked: number; since: boolean }> => {
+    models.map(async (model, i): Promise<{ got: ScoutSubmission | string; asked: number; since: boolean }> => {
       const earlier = plan === "whole" ? undefined : last!.readings[model];
       if (earlier && plan === "keep") return { got: earlier, asked: earlier.read, since: true };
       const sinceLines = earlier && carriesOn(earlier.findings) ? Math.max(1, changedLines(diff!)) : undefined;
@@ -329,11 +335,11 @@ export async function scout(o: { models: string[]; request: ScoutRequest; work: 
     }),
   );
   if (o.sessionDir) {
-    const readings = Object.fromEntries(o.models.flatMap((m, i) => (readAll(runs[i].got, runs[i].asked) ? [[m, runs[i].got]] : [])));
+    const readings = Object.fromEntries(models.flatMap((m, i) => (readAll(runs[i].got, runs[i].asked) ? [[m, runs[i].got]] : [])));
     mkdirSync(o.sessionDir, { recursive: true });
     writeFileSync(path.join(o.sessionDir, SCOUTED), JSON.stringify({ head: o.head, base: o.base, readings }));
   }
-  return { readings: o.models.map((_, i) => readingOf(crossCheck(i, o.models.length), runs[i].got)), since: runs.some((r) => r.since) };
+  return { readings: models.map((_, i) => readingOf(crossCheck(i, models.length), runs[i].got)), since: runs.some((r) => r.since) };
 }
 
 /** keepsTranscripts is whether the runs keep their transcripts: only for a repository known to be private, since anyone can read a public one's artifacts. */

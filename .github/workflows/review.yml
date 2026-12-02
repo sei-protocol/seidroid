@@ -85,9 +85,12 @@ on:
         type: string
         default: anthropic/claude-opus-5-5
       scout-models:
-        description: Models, comma separated, that read the diff before the review. Empty runs none.
+        description: >-
+          Models, comma separated, that read the diff before the review. Empty runs none. A google-vertex scout
+          runs only where the PLATFORM_CODE_AGENT_GCP_* variables configure GCP workload identity federation,
+          and is skipped with a notice elsewhere.
         type: string
-        default: openai/gpt-6.1-sol
+        default: openai/gpt-6.1-sol,google-vertex/gemini-4-neon
       thinking:
         type: string
         default: high
@@ -225,6 +228,12 @@ jobs:
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.SEI_LABS_ANTHROPIC_ORG_ID }}
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.PLATFORM_CODE_AGENT_ANTHROPIC_SVAC_ID }}
           ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-identity-token
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.PLATFORM_CODE_AGENT_GCP_WIF_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.PLATFORM_CODE_AGENT_GCP_SERVICE_ACCOUNT }}
+          GCP_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/gcp-identity-token
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/gcp-credentials.json
+          GOOGLE_CLOUD_PROJECT: ${{ vars.PLATFORM_CODE_AGENT_GCP_PROJECT }}
+          GOOGLE_CLOUD_LOCATION: ${{ vars.PLATFORM_CODE_AGENT_GCP_LOCATION }}
           SERVICE: ${{ inputs.service-url }}
           PR: ${{ needs.guard.outputs.pr }}
           HEAD: ${{ needs.guard.outputs.head }}
@@ -319,6 +328,12 @@ jobs:
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.SEI_LABS_ANTHROPIC_ORG_ID }}
           ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.PLATFORM_CODE_AGENT_ANTHROPIC_SVAC_ID }}
           ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-identity-token
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.PLATFORM_CODE_AGENT_GCP_WIF_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.PLATFORM_CODE_AGENT_GCP_SERVICE_ACCOUNT }}
+          GCP_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/gcp-identity-token
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/gcp-credentials.json
+          GOOGLE_CLOUD_PROJECT: ${{ vars.PLATFORM_CODE_AGENT_GCP_PROJECT }}
+          GOOGLE_CLOUD_LOCATION: ${{ vars.PLATFORM_CODE_AGENT_GCP_LOCATION }}
           SERVICE: ${{ inputs.service-url }}
           PR: ${{ needs.guard.outputs.pr }}
           HEAD: ${{ needs.guard.outputs.head }}
