@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { emptyStats, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine } from "../src/run.ts";
+import { emptyStats, identityTokens, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine, unavailable, vertexFederation, writeVertexCredentials } from "../src/run.ts";
 import { scoutPrompt } from "../src/scout.ts";
 
 test("tally sums usage over finished assistant messages", () => {
@@ -121,4 +121,76 @@ test("transcriber writes kept records to its file, and nothing without one", () 
   none.write('{"type":"message_end"}');
   none.close();
   assert.deepEqual(readdirSync(dir), ["transcript.jsonl"]);
+});
+
+const VERTEX_ENV = {
+  ACTIONS_ID_TOKEN_REQUEST_URL: "http://127.0.0.1:1/token?x=1",
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN: "bearer",
+  GCP_WORKLOAD_IDENTITY_PROVIDER: "projects/123/locations/global/workloadIdentityPools/github/providers/seidroid",
+  GCP_SERVICE_ACCOUNT: "seidroid-scout@sei-ai.iam.gserviceaccount.com",
+  GCP_IDENTITY_TOKEN_FILE: "/t/gcp-identity-token",
+  GOOGLE_APPLICATION_CREDENTIALS: "/t/gcp-credentials.json",
+  GOOGLE_CLOUD_PROJECT: "sei-ai",
+  GOOGLE_CLOUD_LOCATION: "global",
+};
+
+const withEnv = async <T>(env: Record<string, string>, f: () => T | Promise<T>): Promise<T> => {
+  const saved = { ...process.env };
+  for (const k of [...Object.keys(VERTEX_ENV), "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE"]) delete process.env[k];
+  Object.assign(process.env, env);
+  try {
+    return await f();
+  } finally {
+    process.env = saved;
+  }
+};
+
+test("a google-vertex model is available only with every part of the GCP federation", async () => {
+  await withEnv(VERTEX_ENV, () => {
+    assert.equal(unavailable("google-vertex/gemini-4-neon"), undefined);
+    assert.equal(vertexFederation()?.provider, VERTEX_ENV.GCP_WORKLOAD_IDENTITY_PROVIDER);
+  });
+  for (const k of Object.keys(VERTEX_ENV)) {
+    await withEnv({ ...VERTEX_ENV, [k]: "" }, () => {
+      assert.match(unavailable("google-vertex/gemini-4-neon") ?? "", /GCP workload identity federation .* not configured/, k);
+      assert.equal(unavailable("openai/gpt-6.1-sol"), undefined, k);
+    });
+  }
+});
+
+test("writeVertexCredentials points Google's token exchange at the kept identity token", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gcp-"));
+  const f = { ...(await withEnv(VERTEX_ENV, vertexFederation))!, credentials: path.join(dir, "gcp-credentials.json") };
+  writeVertexCredentials(f);
+  assert.deepEqual(JSON.parse(readFileSync(f.credentials, "utf8")), {
+    type: "external_account",
+    audience: "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/github/providers/seidroid",
+    subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+    token_url: "https://sts.googleapis.com/v1/token",
+    service_account_impersonation_url: "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/seidroid-scout@sei-ai.iam.gserviceaccount.com:generateAccessToken",
+    credential_source: { file: "/t/gcp-identity-token", format: { type: "text" } },
+  });
+  assert.equal(statSync(f.credentials).mode & 0o777, 0o600);
+  assert.throws(() => writeVertexCredentials({ ...f, provider: "projects/123/../x" }), /GCP_WORKLOAD_IDENTITY_PROVIDER/);
+  assert.throws(() => writeVertexCredentials({ ...f, serviceAccount: "a@b.com/x" }), /GCP_SERVICE_ACCOUNT/);
+});
+
+test("identityTokens keeps the GCP token fresh only for a google-vertex model, addressed to its provider", async () => {
+  const env = { ...VERTEX_ENV, ANTHROPIC_FEDERATION_RULE_ID: "rule", ANTHROPIC_IDENTITY_TOKEN_FILE: "/t/anthropic" };
+  await withEnv(env, () => {
+    assert.deepEqual(identityTokens("openai/gpt-6.1-sol"), [{ file: "/t/anthropic", audience: "https://api.anthropic.com" }]);
+    assert.deepEqual(identityTokens("google-vertex/gemini-4-neon"), [
+      { file: "/t/anthropic", audience: "https://api.anthropic.com" },
+      { file: "/t/gcp-identity-token", audience: "https://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/github/providers/seidroid" },
+    ]);
+  });
+});
+
+test("run records a google-vertex model without its GCP federation as a credential failure", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "run-"));
+  await withEnv({}, () => run({ role: "scout", request: { repo: "o/r", pr: 1, diffLines: 1 }, outDir: dir, model: "google-vertex/gemini-4-neon", thinking: "high", timeoutMs: 1000 }));
+  const got = JSON.parse(readFileSync(path.join(dir, "run.json"), "utf8"));
+  assert.equal(got.model, "google-vertex/gemini-4-neon");
+  assert.equal(got.exitCode, null);
+  assert.equal(got.error, "no model credential: GCP workload identity federation for Vertex AI is not configured");
 });

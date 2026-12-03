@@ -16,6 +16,9 @@ const SESSION_ID = "seidroid";
 const OIDC_AUDIENCE = "https://api.anthropic.com";
 const OPENAI_AUDIENCE = "https://api.openai.com/v1";
 const OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token";
+const VERTEX = "google-vertex/";
+const GCP_PROVIDER = /^projects\/\d+\/locations\/global\/workloadIdentityPools\/[a-z0-9-]+\/providers\/[a-z0-9-]+$/;
+const GCP_SERVICE_ACCOUNT = /^[a-z][a-z0-9-]*@[a-z][a-z0-9-]*\.iam\.gserviceaccount\.com$/;
 const OIDC_REFRESH_MS = 4 * 60_000;
 const OIDC_REQUEST_MS = 30_000;
 /** Credentials the model's process never needs; the runner keeps them to itself. */
@@ -148,11 +151,63 @@ async function githubIdToken(audience: string): Promise<string> {
 
 const canRequestIdToken = (): boolean => Boolean(process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
 
-/** keepIdentityTokenFresh rewrites the Anthropic federation token file from GitHub's OIDC endpoint until stopped. */
-async function keepIdentityTokenFresh(): Promise<() => void> {
-  const file = process.env.ANTHROPIC_IDENTITY_TOKEN_FILE;
-  if (!file || !canRequestIdToken() || !process.env.ANTHROPIC_FEDERATION_RULE_ID) return () => {};
-  const write = async () => writeFileSync(file, await githubIdToken(OIDC_AUDIENCE), { mode: 0o600 });
+/** VertexFederation is how a google-vertex model's run reaches Vertex AI through GCP workload identity federation. */
+export interface VertexFederation {
+  provider: string;
+  serviceAccount: string;
+  /** tokenFile is where the job's GitHub OIDC token is kept fresh for Google's token exchange to read. */
+  tokenFile: string;
+  /** credentials is the external_account credential file pi is pointed at. */
+  credentials: string;
+}
+
+/** vertexFederation is the job's GCP federation, or undefined when any part of it is not configured. */
+export function vertexFederation(): VertexFederation | undefined {
+  const f = {
+    provider: process.env.GCP_WORKLOAD_IDENTITY_PROVIDER ?? "",
+    serviceAccount: process.env.GCP_SERVICE_ACCOUNT ?? "",
+    tokenFile: process.env.GCP_IDENTITY_TOKEN_FILE ?? "",
+    credentials: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? "",
+  };
+  const configured = Object.values(f).every(Boolean) && process.env.GOOGLE_CLOUD_PROJECT && process.env.GOOGLE_CLOUD_LOCATION && canRequestIdToken();
+  return configured ? f : undefined;
+}
+
+const NO_FEDERATION = "GCP workload identity federation for Vertex AI is not configured";
+
+/** unavailable is why model cannot run in this job, or undefined when it can. */
+export const unavailable = (model: string): string | undefined => (model.startsWith(VERTEX) && !vertexFederation() ? NO_FEDERATION : undefined);
+
+/** writeVertexCredentials writes f's external_account credential file, whose subject token Google reads from f.tokenFile. */
+export function writeVertexCredentials(f: VertexFederation): void {
+  if (!GCP_PROVIDER.test(f.provider)) throw new Error("GCP_WORKLOAD_IDENTITY_PROVIDER is not a workload identity pool provider's resource name");
+  if (!GCP_SERVICE_ACCOUNT.test(f.serviceAccount)) throw new Error("GCP_SERVICE_ACCOUNT is not a service account's email");
+  const credentials = {
+    type: "external_account",
+    audience: `//iam.googleapis.com/${f.provider}`,
+    subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+    token_url: "https://sts.googleapis.com/v1/token",
+    service_account_impersonation_url: `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${f.serviceAccount}:generateAccessToken`,
+    credential_source: { file: f.tokenFile, format: { type: "text" } },
+  };
+  writeFileSync(f.credentials, JSON.stringify(credentials), { mode: 0o600 });
+}
+
+/** identityTokens are the federation token files model's run keeps fresh, each with the audience it is asked for. */
+export function identityTokens(model: string): { file: string; audience: string }[] {
+  const tokens: { file: string; audience: string }[] = [];
+  const anthropic = process.env.ANTHROPIC_IDENTITY_TOKEN_FILE;
+  if (anthropic && canRequestIdToken() && process.env.ANTHROPIC_FEDERATION_RULE_ID) tokens.push({ file: anthropic, audience: OIDC_AUDIENCE });
+  const vertex = model.startsWith(VERTEX) ? vertexFederation() : undefined;
+  if (vertex) tokens.push({ file: vertex.tokenFile, audience: `https://iam.googleapis.com/${vertex.provider}` });
+  return tokens;
+}
+
+/** keepIdentityTokensFresh rewrites each of model's federation token files from GitHub's OIDC endpoint until stopped. */
+async function keepIdentityTokensFresh(model: string): Promise<() => void> {
+  const tokens = identityTokens(model);
+  if (tokens.length === 0) return () => {};
+  const write = () => Promise.all(tokens.map(async (t) => writeFileSync(t.file, await githubIdToken(t.audience), { mode: 0o600 })));
   await write();
   const timer = setInterval(() => write().catch((e) => console.error(String(e))), OIDC_REFRESH_MS);
   return () => clearInterval(timer);
@@ -210,7 +265,12 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
       const token = await openAIAccessToken();
       if (token) env.OPENAI_API_KEY = token;
     }
-    stopRefresh = await keepIdentityTokenFresh();
+    if (o.model.startsWith(VERTEX)) {
+      const vertex = vertexFederation();
+      if (!vertex) throw new Error(NO_FEDERATION);
+      writeVertexCredentials(vertex);
+    }
+    stopRefresh = await keepIdentityTokensFresh(o.model);
   } catch (e) {
     stats.error = `no model credential: ${e instanceof Error ? e.message : String(e)}`;
     return record(null, false);

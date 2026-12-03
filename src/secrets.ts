@@ -5,6 +5,7 @@ const PATTERNS: [string, RegExp][] = [
   ["anthropic api key", /sk-ant-[A-Za-z0-9_-]{20,}/],
   ["openai api key", /sk-(proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{48}/],
   ["google api key", /AIza[0-9A-Za-z_-]{35}/],
+  ["google access token", /ya29\.[0-9A-Za-z_-]{20,}/],
   ["gitlab token", /glpat-[A-Za-z0-9_-]{20,}/],
   ["npm token", /npm_[A-Za-z0-9]{36}/],
   ["pypi token", /pypi-[A-Za-z0-9_-]{50,}/],
