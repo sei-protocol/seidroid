@@ -274,6 +274,16 @@ function promptFor(role: Role, request: unknown, sessionDir?: string): string {
   return sessionDir && hasSession(sessionDir) ? followUpPrompt(request as Request) : reviewPrompt(request as Request);
 }
 
+/** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus an amazon-bedrock model's AWS federation. */
+export function modelEnv(o: { role: Role; model: string; submission: string; home?: string }): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
+  for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV]) delete env[k];
+  if (!o.model.startsWith(BEDROCK)) return env;
+  const bedrock = bedrockFederation();
+  if (!bedrock) throw new Error(NO_BEDROCK_FEDERATION);
+  return { ...env, ...bedrockEnv(bedrock) };
+}
+
 /** run drives one pi conversation and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
 export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; transcript?: boolean }): Promise<void> {
   mkdirSync(o.outDir, { recursive: true });
@@ -283,8 +293,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   rmSync(recordDir, { recursive: true, force: true });
   mkdirSync(recordDir);
   const prompt = promptFor(o.role, o.request, o.sessionDir);
-  const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: submission, SEIDROID_SUBMIT: o.role, ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
-  for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV]) delete env[k];
+  let env: NodeJS.ProcessEnv = {};
   const literals = () => [...WITHHELD_ENV, "OPENAI_API_KEY"].flatMap((k) => [process.env[k] ?? "", env[k] ?? ""]);
   writeFileSync(path.join(recordDir, "request.json"), keep(JSON.stringify(o.request), literals()));
 
@@ -295,6 +304,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
 
   let stopRefresh: () => void;
   try {
+    env = modelEnv({ role: o.role, model: o.model, submission, home: o.home });
     if (o.model.startsWith("openai/")) {
       const token = await openAIAccessToken();
       if (token) env.OPENAI_API_KEY = token;
@@ -303,11 +313,6 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
       const vertex = vertexFederation();
       if (!vertex) throw new Error(NO_VERTEX_FEDERATION);
       writeVertexCredentials(vertex);
-    }
-    if (o.model.startsWith(BEDROCK)) {
-      const bedrock = bedrockFederation();
-      if (!bedrock) throw new Error(NO_BEDROCK_FEDERATION);
-      Object.assign(env, bedrockEnv(bedrock));
     }
     stopRefresh = await keepIdentityTokensFresh(o.model);
   } catch (e) {

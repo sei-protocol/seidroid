@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { bedrockEnv, bedrockFederation, emptyStats, identityTokens, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine, unavailable, vertexFederation, writeVertexCredentials } from "../src/run.ts";
+import { bedrockEnv, bedrockFederation, emptyStats, identityTokens, modelEnv, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine, unavailable, vertexFederation, writeVertexCredentials } from "../src/run.ts";
 import { scoutPrompt } from "../src/scout.ts";
 
 test("tally sums usage over finished assistant messages", () => {
@@ -141,9 +141,11 @@ const BEDROCK_ENV = {
   AWS_IDENTITY_TOKEN_FILE: "/t/aws-identity-token",
 };
 
+const AWS_ENV = ["AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_SESSION_NAME", "AWS_REGION"];
+
 const withEnv = async <T>(env: Record<string, string>, f: () => T | Promise<T>): Promise<T> => {
   const saved = { ...process.env };
-  for (const k of [...Object.keys(VERTEX_ENV), ...Object.keys(BEDROCK_ENV), "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE", "GITHUB_RUN_ID"]) delete process.env[k];
+  for (const k of [...Object.keys(VERTEX_ENV), ...Object.keys(BEDROCK_ENV), ...AWS_ENV, "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE", "GITHUB_RUN_ID"]) delete process.env[k];
   Object.assign(process.env, env);
   try {
     return await f();
@@ -224,6 +226,23 @@ test("bedrockEnv points the AWS SDK at the role and the kept identity token in u
   for (const role of ["arn:aws:iam::123:role/x", "arn:aws:iam::123456789012:user/x", "arn:aws:iam::123456789012:role/x y"]) {
     assert.throws(() => bedrockEnv({ ...f, role }), /AWS_BEDROCK_ROLE_ARN/, role);
   }
+});
+
+test("only an amazon-bedrock model's process sees AWS federation, whichever role runs it", async () => {
+  const aws = (env: NodeJS.ProcessEnv) => Object.fromEntries([...AWS_ENV, ...Object.keys(BEDROCK_ENV)].filter((k) => k in env).map((k) => [k, env[k]]));
+  await withEnv({ ...BEDROCK_ENV, GITHUB_RUN_ID: "42" }, () => {
+    for (const role of ["scout", "review", "reply"] as const) {
+      assert.deepEqual(aws(modelEnv({ role, model: "amazon-bedrock/global.amazon.ergo-1.0", submission: "/o" })), {
+        AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/seidroid-bedrock",
+        AWS_WEB_IDENTITY_TOKEN_FILE: "/t/aws-identity-token",
+        AWS_ROLE_SESSION_NAME: "seidroid-42",
+        AWS_REGION: "us-east-1",
+      }, role);
+      for (const model of ["openai/gpt-6.2-sol", "google-vertex/gemini-4-neon", "anthropic/claude-opus"]) {
+        assert.deepEqual(aws(modelEnv({ role, model, submission: "/o" })), {}, `${role} ${model}`);
+      }
+    }
+  });
 });
 
 test("identityTokens keeps the AWS token fresh only for an amazon-bedrock model, addressed to STS", async () => {
