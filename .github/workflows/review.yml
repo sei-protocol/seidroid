@@ -103,6 +103,27 @@ on:
       prepare:
         type: string
         default: ''
+      # Optional build/dependency cache restored before the review (and reply) and saved after
+      # a pull_request review. Off when cache-path or cache-key is empty. Paths are in the
+      # sandbox's view: relative to the reviewed tree (e.g. `target`) or under `~/` for the
+      # sandbox home (e.g. `~/.cargo/registry/cache`); a leading `!` excludes a path.
+      cache-path:
+        type: string
+        default: ''
+      cache-key:
+        description: >-
+          Primary cache key template. Supports `{os}`, `{arch}`, `{hash}` (GitHub hashFiles
+          digest of cache-hash-files), and `{head}` (the reviewed commit SHA).
+        type: string
+        default: ''
+      cache-restore-keys:
+        description: Newline-separated fallback key prefixes; supports the same placeholders as cache-key.
+        type: string
+        default: ''
+      cache-hash-files:
+        description: Newline-separated paths inside the reviewed tree hashed for `{hash}`.
+        type: string
+        default: ''
       timeout-minutes:
         type: number
         default: 60
@@ -217,6 +238,27 @@ jobs:
           path: review/tree
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve cache
+        id: cache-config
+        if: inputs.cache-path != '' && inputs.cache-key != ''
+        env:
+          CACHE_PATH: ${{ inputs.cache-path }}
+          CACHE_KEY: ${{ inputs.cache-key }}
+          CACHE_RESTORE_KEYS: ${{ inputs.cache-restore-keys }}
+          CACHE_HASH_FILES: ${{ inputs.cache-hash-files }}
+          CACHE_OS: ${{ runner.os }}
+          CACHE_ARCH: ${{ runner.arch }}
+          CACHE_HEAD: ${{ needs.guard.outputs.head }}
+        run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
+      - name: Restore cache
+        id: cache
+        if: steps.cache-config.outputs.path != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.cache-config.outputs.path }}
+          key: ${{ steps.cache-config.outputs.key }}
+          restore-keys: ${{ steps.cache-config.outputs.restore-keys }}
       - name: Review
         id: review
         env:
@@ -260,6 +302,18 @@ jobs:
           --home "$RUNNER_TEMP/seidroid-home" --prepare="$PREPARE"
           --approve-on-success "$APPROVE" --require-verified-commits "$VERIFIED_COMMITS" --guidelines-file "$GUIDELINES" --private "$PRIVATE"
           --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))"
+      # Save only on pull_request (scoped to refs/pull/<N>/merge), never on comment events
+      # whose github.ref is the default branch, so PR code cannot write to main's cache scope.
+      - name: Save cache
+        if: >-
+          steps.cache-config.outputs.path != '' &&
+          steps.cache.outputs.cache-hit != 'true' &&
+          github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.cache-config.outputs.path }}
+          key: ${{ steps.cache-config.outputs.key }}
       - name: React to the outcome
         if: always() && inputs.shadow == false && needs.guard.outputs.comment != '0' && github.event_name != 'pull_request_review'
         env:
@@ -319,6 +373,26 @@ jobs:
           path: review/tree
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve cache
+        id: cache-config
+        if: inputs.cache-path != '' && inputs.cache-key != ''
+        env:
+          CACHE_PATH: ${{ inputs.cache-path }}
+          CACHE_KEY: ${{ inputs.cache-key }}
+          CACHE_RESTORE_KEYS: ${{ inputs.cache-restore-keys }}
+          CACHE_HASH_FILES: ${{ inputs.cache-hash-files }}
+          CACHE_OS: ${{ runner.os }}
+          CACHE_ARCH: ${{ runner.arch }}
+          CACHE_HEAD: ${{ needs.guard.outputs.head }}
+        run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
+      - name: Restore cache
+        if: steps.cache-config.outputs.path != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.cache-config.outputs.path }}
+          key: ${{ steps.cache-config.outputs.key }}
+          restore-keys: ${{ steps.cache-config.outputs.restore-keys }}
       - name: Reply
         env:
           GITHUB_TOKEN: ${{ github.token }}

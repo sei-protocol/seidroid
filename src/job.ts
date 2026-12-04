@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import { cacheConfig } from "./cache.ts";
 import { all, client, type GitHub } from "./github.ts";
 import type { PriorThread } from "./history.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
@@ -606,6 +607,26 @@ async function react(o: Record<string, string>): Promise<void> {
   }
 }
 
+/** cache resolves the workflow's optional cache inputs and writes them to GITHUB_OUTPUT. */
+function cache(o: Record<string, string>): void {
+  const resolved = cacheConfig({
+    rawPaths: process.env.CACHE_PATH ?? "",
+    rawKey: process.env.CACHE_KEY ?? "",
+    rawRestoreKeys: process.env.CACHE_RESTORE_KEYS ?? "",
+    rawHashFiles: process.env.CACHE_HASH_FILES ?? "",
+    tree: path.join(o.work, TREE),
+    home: o.home,
+    os: process.env.CACHE_OS ?? "",
+    arch: process.env.CACHE_ARCH ?? "",
+    head: process.env.CACHE_HEAD ?? "",
+  });
+  const eof = randomUUID();
+  appendFileSync(
+    process.env.GITHUB_OUTPUT!,
+    `path<<${eof}\n${resolved.path}\n${eof}\nkey<<${eof}\n${resolved.key}\n${eof}\nrestore-keys<<${eof}\n${resolved.restoreKeys}\n${eof}\n`,
+  );
+}
+
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
   "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private",
@@ -616,7 +637,8 @@ async function main(): Promise<void> {
   if (positionals[0] === "review") return review(o);
   if (positionals[0] === "reply") return reply(o);
   if (positionals[0] === "react") return react(o);
-  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react [--option value ...]");
+  if (positionals[0] === "cache") return cache(o);
+  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache [--option value ...]");
   const ev: Event = { name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR!, payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")) };
   const opts = { phrase: o["trigger-phrase"], skipLabel: o["skip-review-label"], reReviewOnPush: o["re-review-on-push"] === "true", allowedBots: lines(o["allowed-bots"]), shadow: o.shadow !== "false" };
   const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment) => service(o.service, "/allow", { pr, comment }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));
