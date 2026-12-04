@@ -311,7 +311,8 @@ export const readAll = (got: ScoutSubmission | string, asked: number): got is Sc
  * earlier head, a scout that read that head keeps its reading or reads only the change (SINCE)
  * along with what it found then, as scoutPlan allows and when carriesOn those findings; every
  * other scout reads the whole diff. since says whether any reading built on an earlier one.
- * Each reading of everything a scout was asked to read is kept in sessionDir for the next push.
+ * Each reading of everything a scout was asked to read is kept in sessionDir for the next push,
+ * under its model and thinking level, so a scout at another level reads afresh.
  * A model this job has no credential for is left out, with a notice, as if it were not listed.
  * A scout still reading after timeoutMs is stopped, with a notice, and the others' readings go on.
  */
@@ -327,7 +328,7 @@ export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; wo
   if (plan === "since") writeFileSync(path.join(o.work, SINCE), diff!);
   const runs = await Promise.all(
     models.map(async ({ model, thinking }, i): Promise<{ got: ScoutSubmission | string; asked: number; since: boolean }> => {
-      const earlier = plan === "whole" ? undefined : last!.readings[model];
+      const earlier = plan === "whole" ? undefined : last!.readings[`${model}:${thinking}`];
       if (earlier && plan === "keep") return { got: earlier, asked: earlier.read, since: true };
       const sinceLines = earlier && carriesOn(earlier.findings) ? Math.max(1, changedLines(diff!)) : undefined;
       const request = sinceLines === undefined ? o.request : { ...o.request, since: { lines: sinceLines, findings: earlier!.findings } };
@@ -339,7 +340,7 @@ export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; wo
     }),
   );
   if (o.sessionDir) {
-    const readings = Object.fromEntries(models.flatMap(({ model }, i) => (readAll(runs[i].got, runs[i].asked) ? [[model, runs[i].got]] : [])));
+    const readings = Object.fromEntries(models.flatMap(({ model, thinking }, i) => (readAll(runs[i].got, runs[i].asked) ? [[`${model}:${thinking}`, runs[i].got]] : [])));
     mkdirSync(o.sessionDir, { recursive: true });
     writeFileSync(path.join(o.sessionDir, SCOUTED), JSON.stringify({ head: o.head, base: o.base, readings }));
   }

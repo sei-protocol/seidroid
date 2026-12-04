@@ -1,8 +1,8 @@
 import { Counter, Histogram, Registry } from "prom-client";
+import { THINKING_LEVELS } from "./scout.ts";
 const SECONDS = [5, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 2700, 3600];
 const COUNTS = [0, 1, 2, 3, 5, 8, 13, 21, 34];
 const MODEL = /^[A-Za-z0-9._:/-]{1,80}$/;
-const THINKING = /^[a-z]{1,8}$/;
 const ROLES = ["review", "scout", "reply"];
 const MAX_RUNS = 16;
 
@@ -74,7 +74,7 @@ export function runStats(raw: unknown): RunStats[] {
     return [{
       role: r.role,
       model: typeof r.model === "string" && MODEL.test(r.model) ? r.model : "other",
-      thinking: typeof r.thinking === "string" && THINKING.test(r.thinking) ? r.thinking : "",
+      thinking: THINKING_LEVELS.includes(r.thinking) ? r.thinking : "",
       submitted: r.submitted === true,
       error: typeof r.error === "string" ? r.error : "",
       durationMs: n(r.durationMs, 6 * 3600_000),

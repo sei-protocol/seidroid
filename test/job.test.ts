@@ -336,7 +336,7 @@ test("lastScouted needs a restored session and a well-formed record", () => {
   assert.equal(lastScouted(undefined), undefined);
 });
 
-test("scout keeps a reading when nothing changed since it, and records the new head", async () => {
+test("scout keeps a reading at the same thinking level when nothing changed since it, and records the new head", async () => {
   const h = history();
   const work = mkdtempSync(path.join(tmpdir(), "work-"));
   execFileSync("git", ["clone", "-q", h.tree, path.join(work, "tree")]);
@@ -344,11 +344,12 @@ test("scout keeps a reading when nothing changed since it, and records the new h
   mkdirSync(sessionDir);
   writeFileSync(path.join(sessionDir, "s.jsonl"), "{}\n");
   const reading = { read: 2, inert: false, findings: [{ file: "pr", line: 1, severity: "high" as const, detail: "wrong" }] };
-  writeFileSync(path.join(sessionDir, "scouts.json"), JSON.stringify({ head: h.head, base: h.moved, readings: { "openai/m": reading, n: reading } }));
-  const got = await scout({ models: [{ model: "openai/m", thinking: "high" }, { model: "n", thinking: "high" }], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), sessionDir, base: h.moved, head: h.head, timeoutMs: 1, transcript: false });
+  writeFileSync(path.join(sessionDir, "scouts.json"), JSON.stringify({ head: h.head, base: h.moved, readings: { "openai/m:high": reading, "n:high": reading } }));
+  const got = await scout({ models: [{ model: "openai/m", thinking: "high" }, { model: "n", thinking: "medium" }], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), sessionDir, base: h.moved, head: h.head, timeoutMs: 1, transcript: false });
   assert.equal(got.since, true);
-  assert.deepEqual(got.readings, [{ name: "cross-check A", note: "", ...reading }, { name: "cross-check B", note: "", ...reading }]);
-  assert.deepEqual(JSON.parse(readFileSync(path.join(sessionDir, "scouts.json"), "utf8")), { head: h.head, base: h.moved, readings: { "openai/m": reading, n: reading } });
+  assert.deepEqual(got.readings[0], { name: "cross-check A", note: "", ...reading });
+  assert.equal(got.readings[1]!.read, 0);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(sessionDir, "scouts.json"), "utf8")), { head: h.head, base: h.moved, readings: { "openai/m:high": reading } });
 });
 
 test("scout leaves out a google-vertex or amazon-bedrock model the job has no federation for", async () => {
