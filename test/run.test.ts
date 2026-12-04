@@ -27,9 +27,37 @@ test("tally sums usage over finished assistant messages", () => {
   });
 });
 
+test("tally keeps no error for a request pi retried, only for one it gave up on or cancelled", () => {
+  const s = emptyStats();
+  const failed = (errorMessage: string) => JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage } });
+  tally(s, failed("429 RESOURCE_EXHAUSTED"));
+  tally(s, JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "429 RESOURCE_EXHAUSTED" }));
+  assert.equal(s.error, "");
+  tally(s, JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "toolUse" } }));
+  tally(s, JSON.stringify({ type: "auto_retry_end", success: true, attempt: 1 }));
+  assert.equal(s.error, "");
+  tally(s, failed("503"));
+  tally(s, JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 1, delayMs: 2000, errorMessage: "503" }));
+  tally(s, failed("503 again"));
+  tally(s, JSON.stringify({ type: "auto_retry_end", success: false, attempt: 1, finalError: "503 again" }));
+  assert.equal(s.error, "503 again");
+  s.error = "timed out after 60s";
+  tally(s, JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "503" }));
+  assert.equal(s.error, "timed out after 60s");
+  s.error = "";
+  tally(s, failed(""));
+  tally(s, JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "Unknown error" }));
+  assert.equal(s.error, "");
+  tally(s, failed("429"));
+  tally(s, JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "429" }));
+  tally(s, JSON.stringify({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" }));
+  assert.equal(s.error, "Retry cancelled");
+});
+
 test("piArgs loads nothing from the checkout and offers only read tools", () => {
   const a = piArgs("review", "anthropic/claude-opus", "high", "/s");
   for (const flag of ["--no-context-files", "--no-approve", "--no-extensions", "--no-skills", "--no-mcp"]) assert.ok(a.includes(flag), flag);
+  assert.deepEqual(a.flatMap((f, i) => (a[i - 1] === "--extension" ? [path.relative(path.join(import.meta.dirname, ".."), f)] : [])), [path.join("src", "extension.ts"), "plugin"]);
   assert.equal(a[a.indexOf("--tools") + 1], "read,grep,find,ls,submit_review");
   assert.deepEqual(a.slice(-4), ["--session-dir", "/s", "--session-id", "seidroid"]);
   assert.equal(piArgs("scout", "openai/gpt", "high").at(-1), "--no-session");
@@ -247,9 +275,9 @@ test("only an amazon-bedrock model's process sees AWS federation, and no ambient
   const aws = (env: NodeJS.ProcessEnv) => Object.fromEntries(Object.entries(env).filter(([k]) => k.startsWith("AWS_")));
   await withEnv({ ...BEDROCK_ENV, ...ambient, GITHUB_RUN_ID: "42" }, () => {
     for (const role of ["scout", "review", "reply"] as const) {
-      assert.deepEqual(aws(modelEnv({ role, model: "amazon-bedrock/global.amazon.ergo-1.0", submission: "/o" })), BEDROCK_RUN_ENV, role);
+      assert.deepEqual(aws(modelEnv({ role, model: "amazon-bedrock/global.amazon.ergo-1.0", thinking: "high", submission: "/o" })), BEDROCK_RUN_ENV, role);
       for (const model of ["openai/gpt-6.2-sol", "google-vertex/gemini-4-neon", "anthropic/claude-opus"]) {
-        assert.deepEqual(aws(modelEnv({ role, model, submission: "/o" })), ambient, `${role} ${model}`);
+        assert.deepEqual(aws(modelEnv({ role, model, thinking: "high", submission: "/o" })), ambient, `${role} ${model}`);
       }
     }
   });

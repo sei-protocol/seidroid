@@ -1,0 +1,12 @@
+{
+  "name": "@sei-protocol/pi-seidroid",
+  "private": true,
+  "type": "module",
+  "description": "Model fixes seidroid loads into pi beside its review tools.",
+  "pi": {
+    "extensions": ["./extensions"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
