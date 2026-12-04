@@ -11,6 +11,8 @@ import { scanSecrets } from "./secrets.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION = path.join(HERE, "extension.ts");
+/** PLUGIN is the pi package of seidroid's model fixes, loaded beside EXTENSION. */
+const PLUGIN = path.join(HERE, "..", "plugin");
 const PI = path.join(HERE, "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
 const SESSION_ID = "seidroid";
 const OIDC_AUDIENCE = "https://api.anthropic.com";
@@ -68,6 +70,7 @@ export function tally(stats: Stats, record: string): void {
     args?: { command?: unknown };
     isError?: boolean;
     durationMs?: number;
+    errorMessage?: string;
     message?: { role?: string; usage?: Partial<Record<"input" | "output" | "cacheRead" | "cacheWrite", number>> & { cost?: { total?: number } }; stopReason?: string; errorMessage?: string };
   };
   try {
@@ -84,6 +87,8 @@ export function tally(stats: Stats, record: string): void {
     if (i >= 0 && event.durationMs === undefined) stats.commands.splice(i, 1);
     else if (i >= 0) stats.commands[i]!.failed = event.isError === true;
   }
+  // pi retries a failed request itself; its error stands only if no retry follows.
+  if (event.type === "auto_retry_start" && event.errorMessage === stats.error) stats.error = "";
   const m = event.message;
   if (event.type !== "message_end" || m?.role !== "assistant") return;
   stats.turns++;
@@ -144,6 +149,7 @@ export function piArgs(role: Role, model: string, thinking: string, sessionDir?:
     "--mode", "json",
     "--no-context-files", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-themes",
     "--extension", EXTENSION,
+    "--extension", PLUGIN,
     "--tools", `read,grep,find,ls,${shell ? "bash," : ""}${submitTool(role)}`,
     "--model", model,
     "--thinking", thinking,
@@ -293,8 +299,8 @@ function promptFor(role: Role, request: unknown, sessionDir?: string): string {
 }
 
 /** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus an amazon-bedrock model's AWS federation. */
-export function modelEnv(o: { role: Role; model: string; submission: string; home?: string }): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
+export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string }): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, SEIDROID_THINKING: o.thinking, ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
   for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV]) delete env[k];
   if (!o.model.startsWith(BEDROCK)) return env;
   const bedrock = bedrockFederation();
@@ -323,7 +329,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
 
   let stopRefresh: () => void;
   try {
-    env = modelEnv({ role: o.role, model: o.model, submission, home: o.home });
+    env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home });
     if (o.model.startsWith("openai/")) {
       const token = await openAIAccessToken();
       if (token) env.OPENAI_API_KEY = token;
