@@ -611,8 +611,19 @@ async function react(o: Record<string, string>): Promise<void> {
 function cache(o: Record<string, string>): void {
   const tree = path.join(o.work, TREE);
   if (o.check === "true") {
+    if (!canSandbox()) return;
     const paths = resolveCachePaths(process.env.CACHE_PATH ?? "", tree, o.home);
     if (paths.length > 0) appendFileSync(process.env.GITHUB_OUTPUT!, "ok=true\n");
+    return;
+  }
+  if (process.env.SEIDROID_CACHE_MARKER) rmSync(process.env.SEIDROID_CACHE_MARKER, { force: true });
+  const eof = randomUUID();
+  if (!canSandbox()) {
+    console.log("::warning::bubblewrap cannot sandbox here, so the build cache is skipped");
+    appendFileSync(
+      process.env.GITHUB_OUTPUT!,
+      `path<<${eof}\n\n${eof}\nkey<<${eof}\n\n${eof}\nrestore-keys<<${eof}\n\n${eof}\nbin-dir=\n`,
+    );
     return;
   }
   const resolved = cacheConfig({
@@ -633,7 +644,6 @@ function cache(o: Record<string, string>): void {
     const shim = path.join(binDir, "tar");
     writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(import.meta.url))} cache-tar "$@"\n`, { mode: 0o755 });
   }
-  const eof = randomUUID();
   appendFileSync(
     process.env.GITHUB_OUTPUT!,
     `path<<${eof}\n${resolved.path}\n${eof}\nkey<<${eof}\n${resolved.key}\n${eof}\nrestore-keys<<${eof}\n${resolved.restoreKeys}\n${eof}\nbin-dir=${binDir}\n`,

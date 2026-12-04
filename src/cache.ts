@@ -1,6 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { canSandbox } from "./sandbox.ts";
 
@@ -209,20 +209,27 @@ function systemTar(): string {
 
 /**
  * cacheTar wraps tar for actions/cache restore so archive extraction runs inside bubblewrap with
- * only the validated cache paths mounted writable, and verifies extracted paths contain no symlinks.
+ * only the validated cache paths mounted writable, verifies extracted paths contain no symlinks,
+ * and cleans up on failure.
  */
-export function cacheTar(args: string[], env: NodeJS.ProcessEnv = process.env): number {
+export function cacheTar(
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+  deps: { spawn?: (cmd: string, args: readonly string[], opts?: SpawnSyncOptions) => { status: number | null }; canSandbox?: () => boolean } = {},
+): number {
+  const spawn = deps.spawn ?? spawnSync;
+  const sandboxable = deps.canSandbox ?? canSandbox;
   const tarBin = systemTar();
   const parsed = parseTarCall(args);
   if (parsed.mode === "version") {
-    return spawnSync(tarBin, args, { stdio: "inherit" }).status ?? 1;
+    return spawn(tarBin, args, { stdio: "inherit" }).status ?? 1;
   }
-  if ((parsed.mode !== "extract" && parsed.mode !== "list") || !parsed.archive || !canSandbox()) return 1;
+  if ((parsed.mode !== "extract" && parsed.mode !== "list") || !parsed.archive || !sandboxable()) return 1;
   const archiveReal = realpathSync(parsed.archive);
   const cwdReal = realpathSync(parsed.cwd);
   if (parsed.mode === "list") {
     const bargs = extractBwrapArgs({ archive: archiveReal, cwd: cwdReal, writablePaths: [], tarArgs: args, tarBin });
-    return spawnSync("bwrap", bargs, { stdio: "inherit", env: { PATH: SANDBOX_PATH } }).status ?? 1;
+    return spawn("bwrap", bargs, { stdio: "inherit", env: { PATH: SANDBOX_PATH } }).status ?? 1;
   }
   const rawPaths = env.SEIDROID_CACHE_RAW_PATHS ?? "";
   const tree = env.SEIDROID_CACHE_TREE ?? "";
@@ -231,15 +238,22 @@ export function cacheTar(args: string[], env: NodeJS.ProcessEnv = process.env): 
   const treeAbs = path.resolve(cwdReal, tree);
   const homeAbs = path.resolve(cwdReal, home);
   const resolved = resolveCachePaths(rawPaths, treeAbs, homeAbs);
+  const cleanup = () => {
+    for (const p of resolved) rmSync(p, { recursive: true, force: true });
+  };
   for (const p of resolved) mkdirSync(p, { recursive: true });
   const bargs = extractBwrapArgs({ archive: archiveReal, cwd: cwdReal, writablePaths: resolved, tarArgs: args, tarBin });
-  const r = spawnSync("bwrap", bargs, { stdio: "inherit", env: { PATH: SANDBOX_PATH } });
-  if (r.status !== 0) return r.status ?? 1;
+  const r = spawn("bwrap", bargs, { stdio: "inherit", env: { PATH: SANDBOX_PATH } });
+  if (r.status !== 0) {
+    cleanup();
+    return r.status ?? 1;
+  }
   try {
     resolveCachePaths(rawPaths, treeAbs, homeAbs);
   } catch {
-    for (const p of resolved) rmSync(p, { recursive: true, force: true });
+    cleanup();
     return 1;
   }
+  if (env.SEIDROID_CACHE_MARKER) writeFileSync(env.SEIDROID_CACHE_MARKER, "ok\n");
   return 0;
 }

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { cacheConfig, cacheTar, expandCacheKey, extractBwrapArgs, hashCacheFiles, resolveCachePaths } from "../src/cache.ts";
@@ -153,19 +153,109 @@ test("cacheTar confines extraction to declared cache paths", { skip: !canSandbox
   assert.equal(readFileSync(path.join(work, "outside", "keep.txt"), "utf8"), "original");
 });
 
+test("cacheTar cleans up declared paths on extraction failure or symlink and writes marker on success", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "cache-fail-"));
+  const work = path.join(root, "work");
+  const tree = path.join(work, "review", "tree");
+  const home = path.join(root, "home");
+  const archive = path.join(root, "cache.tar");
+  const marker = path.join(root, "cache-ok");
+  mkdirSync(tree, { recursive: true });
+  writeFileSync(archive, "stub");
+  const env = {
+    SEIDROID_CACHE_RAW_PATHS: "target",
+    SEIDROID_CACHE_TREE: "review/tree",
+    SEIDROID_CACHE_HOME: home,
+    SEIDROID_CACHE_MARKER: marker,
+  };
+  // Non-zero exit after partial write + symlink cleans up target and skips marker.
+  const target = path.join(tree, "target");
+  const failCode = cacheTar(["-xf", archive, "-P", "-C", work], env, {
+    canSandbox: () => true,
+    spawn: () => {
+      writeFileSync(path.join(target, "partial.o"), "x");
+      symlinkSync(root, path.join(target, "link"));
+      return { status: 2 };
+    },
+  });
+  assert.equal(failCode, 2);
+  assert.equal(existsSync(target), false);
+  assert.equal(existsSync(marker), false);
+
+  // Zero exit with a symlink inside target fails validation, cleans up target, and skips marker.
+  const symCode = cacheTar(["-xf", archive, "-P", "-C", work], env, {
+    canSandbox: () => true,
+    spawn: () => {
+      symlinkSync(root, path.join(target, "link"));
+      return { status: 0 };
+    },
+  });
+  assert.equal(symCode, 1);
+  assert.equal(existsSync(target), false);
+  assert.equal(existsSync(marker), false);
+
+  // Clean extraction returns 0 and writes the marker.
+  const okCode = cacheTar(["-xf", archive, "-P", "-C", work], env, {
+    canSandbox: () => true,
+    spawn: () => {
+      writeFileSync(path.join(target, "dep.o"), "ok");
+      return { status: 0 };
+    },
+  });
+  assert.equal(okCode, 0);
+  assert.equal(existsSync(path.join(target, "dep.o")), true);
+  assert.equal(existsSync(marker), true);
+});
+
 test("job.ts cache writes resolved outputs, shim, and validates paths with --check", () => {
   const root = mkdtempSync(path.join(tmpdir(), "cache-cli-"));
   const work = path.join(root, "review");
   const home = path.join(root, "home");
+  const marker = path.join(root, "cache-ok");
   mkdirSync(path.join(work, "tree"), { recursive: true });
   writeFileSync(path.join(work, "tree/Cargo.lock"), "lock");
+
+  // Without bwrap on PATH, cache outputs stay empty and --check skips ok=true.
+  const noBwrapBin = path.join(root, "no-bwrap");
+  mkdirSync(noBwrapBin, { recursive: true });
+  const emptyOut = path.join(root, "empty-output");
+  writeFileSync(emptyOut, "");
+  execFileSync(process.execPath, [path.resolve("src/job.ts"), "cache", "--work", work, "--home", home], {
+    env: {
+      ...process.env,
+      PATH: noBwrapBin,
+      GITHUB_OUTPUT: emptyOut,
+      CACHE_PATH: "target",
+      CACHE_KEY: "seth-{os}",
+      CACHE_OS: "Linux",
+    },
+  });
+  const emptyText = readFileSync(emptyOut, "utf8");
+  assert.match(emptyText, /path<<.*\n\n/);
+  assert.match(emptyText, /bin-dir=\n/);
+
+  const emptyCheck = path.join(root, "empty-check");
+  writeFileSync(emptyCheck, "");
+  execFileSync(process.execPath, [path.resolve("src/job.ts"), "cache", "--check", "true", "--work", work, "--home", home], {
+    env: { ...process.env, PATH: noBwrapBin, GITHUB_OUTPUT: emptyCheck, CACHE_PATH: "target" },
+  });
+  assert.equal(readFileSync(emptyCheck, "utf8"), "");
+
+  // With bwrap available, outputs, shim, marker reset, and --check work.
+  const fakeBin = path.join(root, "fake-bin");
+  mkdirSync(fakeBin, { recursive: true });
+  writeFileSync(path.join(fakeBin, "bwrap"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const fakePath = `${fakeBin}:${process.env.PATH ?? ""}`;
+  writeFileSync(marker, "stale");
   const out = path.join(root, "output");
   writeFileSync(out, "");
 
   execFileSync(process.execPath, [path.resolve("src/job.ts"), "cache", "--work", work, "--home", home], {
     env: {
       ...process.env,
+      PATH: fakePath,
       GITHUB_OUTPUT: out,
+      SEIDROID_CACHE_MARKER: marker,
       CACHE_PATH: "target\n~/.cargo/registry/cache",
       CACHE_KEY: "seth-{os}-{arch}-{hash}-{head}",
       CACHE_RESTORE_KEYS: "seth-{os}-{arch}-{hash}-\nseth-{os}-{arch}-",
@@ -175,6 +265,7 @@ test("job.ts cache writes resolved outputs, shim, and validates paths with --che
       CACHE_HEAD: "1234abcd",
     },
   });
+  assert.equal(existsSync(marker), false);
   const text = readFileSync(out, "utf8");
   const h = ghHashFiles("lock");
   assert.match(text, new RegExp(`seth-Linux-X64-${h}-1234abcd`));
@@ -185,7 +276,7 @@ test("job.ts cache writes resolved outputs, shim, and validates paths with --che
   const checkOut = path.join(root, "check-output");
   writeFileSync(checkOut, "");
   execFileSync(process.execPath, [path.resolve("src/job.ts"), "cache", "--check", "true", "--work", work, "--home", home], {
-    env: { ...process.env, GITHUB_OUTPUT: checkOut, CACHE_PATH: "target\n~/.cargo/registry/cache" },
+    env: { ...process.env, PATH: fakePath, GITHUB_OUTPUT: checkOut, CACHE_PATH: "target\n~/.cargo/registry/cache" },
   });
   assert.equal(readFileSync(checkOut, "utf8"), "ok=true\n");
 
@@ -196,7 +287,7 @@ test("job.ts cache writes resolved outputs, shim, and validates paths with --che
   writeFileSync(badOut, "");
   assert.throws(() =>
     execFileSync(process.execPath, [path.resolve("src/job.ts"), "cache", "--check", "true", "--work", work, "--home", home], {
-      env: { ...process.env, GITHUB_OUTPUT: badOut, CACHE_PATH: "target\n~/.cargo/registry/cache" },
+      env: { ...process.env, PATH: fakePath, GITHUB_OUTPUT: badOut, CACHE_PATH: "target\n~/.cargo/registry/cache" },
       stdio: "pipe",
     }),
   );

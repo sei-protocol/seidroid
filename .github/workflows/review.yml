@@ -251,6 +251,7 @@ jobs:
           CACHE_OS: ${{ runner.os }}
           CACHE_ARCH: ${{ runner.arch }}
           CACHE_HEAD: ${{ needs.guard.outputs.head }}
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
         run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
       - name: Restore cache
         id: cache
@@ -261,11 +262,15 @@ jobs:
           SEIDROID_CACHE_RAW_PATHS: ${{ inputs.cache-path }}
           SEIDROID_CACHE_TREE: review/tree
           SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-home
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
         uses: actions/cache/restore@v6
         with:
           path: ${{ steps.cache-config.outputs.path }}
           key: ${{ steps.cache-config.outputs.key }}
           restore-keys: ${{ steps.cache-config.outputs.restore-keys }}
+      - name: Verify cache restore
+        if: steps.cache.outputs.cache-matched-key != ''
+        run: test -f "$RUNNER_TEMP/seidroid-cache-ok"
       - name: Review
         id: review
         env:
@@ -402,8 +407,10 @@ jobs:
           CACHE_OS: ${{ runner.os }}
           CACHE_ARCH: ${{ runner.arch }}
           CACHE_HEAD: ${{ needs.guard.outputs.head }}
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
         run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
       - name: Restore cache
+        id: cache
         if: steps.cache-config.outcome == 'success' && steps.cache-config.outputs.path != ''
         continue-on-error: true
         env:
@@ -411,11 +418,15 @@ jobs:
           SEIDROID_CACHE_RAW_PATHS: ${{ inputs.cache-path }}
           SEIDROID_CACHE_TREE: review/tree
           SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-home
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
         uses: actions/cache/restore@v6
         with:
           path: ${{ steps.cache-config.outputs.path }}
           key: ${{ steps.cache-config.outputs.key }}
           restore-keys: ${{ steps.cache-config.outputs.restore-keys }}
+      - name: Verify cache restore
+        if: steps.cache.outputs.cache-matched-key != ''
+        run: test -f "$RUNNER_TEMP/seidroid-cache-ok"
       - name: Reply
         env:
           GITHUB_TOKEN: ${{ github.token }}
