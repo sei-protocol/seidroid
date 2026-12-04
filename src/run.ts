@@ -71,6 +71,8 @@ export function tally(stats: Stats, record: string): void {
     isError?: boolean;
     durationMs?: number;
     errorMessage?: string;
+    success?: boolean;
+    finalError?: string;
     message?: { role?: string; usage?: Partial<Record<"input" | "output" | "cacheRead" | "cacheWrite", number>> & { cost?: { total?: number } }; stopReason?: string; errorMessage?: string };
   };
   try {
@@ -87,8 +89,9 @@ export function tally(stats: Stats, record: string): void {
     if (i >= 0 && event.durationMs === undefined) stats.commands.splice(i, 1);
     else if (i >= 0) stats.commands[i]!.failed = event.isError === true;
   }
-  // pi retries a failed request itself; its error stands only if no retry follows.
+  // pi retries a failed request itself; its error stands only if the retries fail or are cancelled.
   if (event.type === "auto_retry_start" && event.errorMessage === stats.error) stats.error = "";
+  if (event.type === "auto_retry_end" && event.success === false) stats.error ||= event.finalError ?? "";
   const m = event.message;
   if (event.type !== "message_end" || m?.role !== "assistant") return;
   stats.turns++;
@@ -97,7 +100,8 @@ export function tally(stats: Stats, record: string): void {
   stats.cacheRead += m.usage?.cacheRead ?? 0;
   stats.cacheWrite += m.usage?.cacheWrite ?? 0;
   stats.cost += m.usage?.cost?.total ?? 0;
-  if (m.stopReason === "error" || m.stopReason === "aborted") stats.error = m.errorMessage || m.stopReason;
+  // "Unknown error" is how pi announces the retry of an error that has no message.
+  if (m.stopReason === "error" || m.stopReason === "aborted") stats.error = m.errorMessage || (m.stopReason === "error" ? "Unknown error" : m.stopReason);
 }
 
 /** RECORD is the directory under a run's outDir holding what the job uploads: the request, the submission and, when kept, the transcript. */

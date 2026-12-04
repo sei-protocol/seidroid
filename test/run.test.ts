@@ -27,7 +27,7 @@ test("tally sums usage over finished assistant messages", () => {
   });
 });
 
-test("tally keeps no error for a request pi retried, only for one it gave up on", () => {
+test("tally keeps no error for a request pi retried, only for one it gave up on or cancelled", () => {
   const s = emptyStats();
   const failed = (errorMessage: string) => JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage } });
   tally(s, failed("429 RESOURCE_EXHAUSTED"));
@@ -44,6 +44,14 @@ test("tally keeps no error for a request pi retried, only for one it gave up on"
   s.error = "timed out after 60s";
   tally(s, JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "503" }));
   assert.equal(s.error, "timed out after 60s");
+  s.error = "";
+  tally(s, failed(""));
+  tally(s, JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "Unknown error" }));
+  assert.equal(s.error, "");
+  tally(s, failed("429"));
+  tally(s, JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "429" }));
+  tally(s, JSON.stringify({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" }));
+  assert.equal(s.error, "Retry cancelled");
 });
 
 test("piArgs loads nothing from the checkout and offers only read tools", () => {
