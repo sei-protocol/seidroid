@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import path from "node:path";
+import { canSandbox } from "./sandbox.ts";
 
 export interface CacheVars {
   os: string;
@@ -8,6 +10,9 @@ export interface CacheVars {
   hash: string;
   head: string;
 }
+
+const HIDDEN = ["/tmp", "/home", "/root", "/run", "/mnt"];
+const SANDBOX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 const lines = (raw: string): string[] =>
   raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
@@ -68,33 +73,24 @@ function assertWithin(root: string, parts: string[], label: string, walkChildren
 
 /**
  * resolveCachePaths translates newline-separated sandbox-relative cache paths into paths on the
- * runner: `~/<subpath>` under home, relative paths under tree, with optional leading `!` to
- * exclude. Bare `~`, absolute paths, `.git`, `..`, globs on included paths, and symlinks are
- * rejected.
+ * runner: `~/<subpath>` under home and relative paths under tree. Bare `~`, absolute paths,
+ * `.git`, `..`, `!` exclusions, globs, and symlinks are rejected.
  */
 export function resolveCachePaths(raw: string, tree: string, home: string): string[] {
   const out: string[] = [];
-  for (const line of lines(raw)) {
-    const neg = line.startsWith("!");
-    const entry = neg ? line.slice(1).trim() : line;
-    if (!entry) throw new Error(`invalid cache path: ${line}`);
-    if (!neg && hasGlob(entry)) throw new Error(`invalid cache path: ${line}`);
-    let resolved: string;
+  for (const entry of lines(raw)) {
+    if (entry.startsWith("!") || hasGlob(entry)) throw new Error(`invalid cache path: ${entry}`);
     if (entry.startsWith("~/")) {
       const parts = safeSegments(entry.slice(2), "cache path");
-      assertWithin(home, parts, "cache path", !neg);
-      resolved = path.join(home, ...parts);
+      assertWithin(home, parts, "cache path", true);
+      out.push(path.join(home, ...parts));
     } else {
-      if (entry.startsWith("~")) throw new Error(`invalid cache path: ${line}`);
+      if (entry.startsWith("~")) throw new Error(`invalid cache path: ${entry}`);
       const parts = safeSegments(entry, "cache path");
-      if (parts[0] === ".git") throw new Error(`invalid cache path: ${line}`);
-      assertWithin(tree, parts, "cache path", !neg);
-      resolved = path.join(tree, ...parts);
+      if (parts[0] === ".git") throw new Error(`invalid cache path: ${entry}`);
+      assertWithin(tree, parts, "cache path", true);
+      out.push(path.join(tree, ...parts));
     }
-    out.push(neg ? `!${resolved}` : resolved);
-  }
-  if (out.length > 0 && !out.some((p) => !p.startsWith("!"))) {
-    throw new Error("cache-path must include at least one non-excluded path");
   }
   return out;
 }
@@ -146,9 +142,104 @@ export function cacheConfig(o: {
   if (/[\r\n]/.test(rawKey)) throw new Error("cache-key must be a single line");
   const paths = resolveCachePaths(o.rawPaths, o.tree, o.home);
   const hash = o.rawHashFiles.trim() ? hashCacheFiles(o.rawHashFiles, o.tree) : "";
+  if (rawKey.includes("{hash}") && !hash) throw new Error("cache-key uses {hash} but no cache-hash-files matched");
   const vars: CacheVars = { os: o.os, arch: o.arch, hash, head: o.head };
   const key = expandCacheKey(rawKey, vars);
+  if (!key.trim()) throw new Error("expanded cache-key must not be empty");
   if (/[\r\n]/.test(key)) throw new Error("cache-key must be a single line");
   const restoreKeys = lines(o.rawRestoreKeys).map((k) => expandCacheKey(k, vars)).join("\n");
   return { path: paths.join("\n"), key, restoreKeys };
+}
+
+/** extractBwrapArgs builds bwrap arguments that confine tar extraction to the given writable paths. */
+export function extractBwrapArgs(o: {
+  archive: string;
+  cwd: string;
+  writablePaths: string[];
+  tarArgs: string[];
+  tarBin?: string;
+}): string[] {
+  const tarBin = o.tarBin ?? "/usr/bin/tar";
+  return [
+    "--unshare-all", "--die-with-parent", "--new-session",
+    "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+    ...HIDDEN.filter((d) => existsSync(d)).flatMap((d) => ["--tmpfs", d]),
+    "--ro-bind", o.archive, o.archive,
+    ...o.writablePaths.flatMap((p) => ["--bind", p, p]),
+    "--dir", o.cwd, "--chdir", o.cwd,
+    "--clearenv", "--setenv", "PATH", SANDBOX_PATH, "--setenv", "TMPDIR", "/tmp", "--setenv", "LANG", "C.UTF-8",
+    tarBin, ...o.tarArgs,
+  ];
+}
+
+function parseTarCall(args: string[]): { mode: "version" | "extract" | "list" | "other"; archive: string; cwd: string } {
+  if (args.length === 1 && args[0] === "--version") return { mode: "version", archive: "", cwd: process.cwd() };
+  let mode: "extract" | "list" | "other" = "other";
+  let archive = "";
+  let cwd = process.cwd();
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-C" || a === "--directory") {
+      cwd = args[++i] ?? cwd;
+    } else if (a.startsWith("--directory=")) {
+      cwd = a.slice("--directory=".length);
+    } else if (a === "--file" || a === "-f") {
+      archive = args[++i] ?? "";
+    } else if (a.startsWith("--file=")) {
+      archive = a.slice("--file=".length);
+    } else if (a === "--extract") {
+      mode = "extract";
+    } else if (a === "--list") {
+      mode = "list";
+    } else if (a.startsWith("-") && !a.startsWith("--")) {
+      if (a.includes("x")) mode = "extract";
+      if (a.includes("t")) mode = "list";
+      if (a.includes("f")) archive = args[++i] ?? "";
+    }
+  }
+  return { mode, archive, cwd };
+}
+
+function systemTar(): string {
+  for (const p of ["/usr/bin/tar", "/bin/tar"]) {
+    if (existsSync(p)) return p;
+  }
+  throw new Error("system tar not found");
+}
+
+/**
+ * cacheTar wraps tar for actions/cache restore so archive extraction runs inside bubblewrap with
+ * only the validated cache paths mounted writable, and verifies extracted paths contain no symlinks.
+ */
+export function cacheTar(args: string[], env: NodeJS.ProcessEnv = process.env): number {
+  const tarBin = systemTar();
+  const parsed = parseTarCall(args);
+  if (parsed.mode === "version") {
+    return spawnSync(tarBin, args, { stdio: "inherit" }).status ?? 1;
+  }
+  if ((parsed.mode !== "extract" && parsed.mode !== "list") || !parsed.archive || !canSandbox()) return 1;
+  const archiveReal = realpathSync(parsed.archive);
+  const cwdReal = realpathSync(parsed.cwd);
+  if (parsed.mode === "list") {
+    const bargs = extractBwrapArgs({ archive: archiveReal, cwd: cwdReal, writablePaths: [], tarArgs: args, tarBin });
+    return spawnSync("bwrap", bargs, { stdio: "inherit", env: { PATH: SANDBOX_PATH } }).status ?? 1;
+  }
+  const rawPaths = env.SEIDROID_CACHE_RAW_PATHS ?? "";
+  const tree = env.SEIDROID_CACHE_TREE ?? "";
+  const home = env.SEIDROID_CACHE_HOME ?? "";
+  if (!rawPaths.trim() || !tree || !home) return 1;
+  const treeAbs = path.resolve(cwdReal, tree);
+  const homeAbs = path.resolve(cwdReal, home);
+  const resolved = resolveCachePaths(rawPaths, treeAbs, homeAbs);
+  for (const p of resolved) mkdirSync(p, { recursive: true });
+  const bargs = extractBwrapArgs({ archive: archiveReal, cwd: cwdReal, writablePaths: resolved, tarArgs: args, tarBin });
+  const r = spawnSync("bwrap", bargs, { stdio: "inherit", env: { PATH: SANDBOX_PATH } });
+  if (r.status !== 0) return r.status ?? 1;
+  try {
+    resolveCachePaths(rawPaths, treeAbs, homeAbs);
+  } catch {
+    for (const p of resolved) rmSync(p, { recursive: true, force: true });
+    return 1;
+  }
+  return 0;
 }

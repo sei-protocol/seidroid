@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import { cacheConfig, resolveCachePaths } from "./cache.ts";
+import { cacheConfig, cacheTar, resolveCachePaths } from "./cache.ts";
 import { all, client, type GitHub } from "./github.ts";
 import type { PriorThread } from "./history.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
@@ -626,10 +626,17 @@ function cache(o: Record<string, string>): void {
     arch: process.env.CACHE_ARCH ?? "",
     head: process.env.CACHE_HEAD ?? "",
   });
+  let binDir = "";
+  if (resolved.path) {
+    binDir = path.join(path.dirname(path.resolve(o.home)), "seidroid-cache-bin");
+    mkdirSync(binDir, { recursive: true });
+    const shim = path.join(binDir, "tar");
+    writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(import.meta.url))} cache-tar "$@"\n`, { mode: 0o755 });
+  }
   const eof = randomUUID();
   appendFileSync(
     process.env.GITHUB_OUTPUT!,
-    `path<<${eof}\n${resolved.path}\n${eof}\nkey<<${eof}\n${resolved.key}\n${eof}\nrestore-keys<<${eof}\n${resolved.restoreKeys}\n${eof}\n`,
+    `path<<${eof}\n${resolved.path}\n${eof}\nkey<<${eof}\n${resolved.key}\n${eof}\nrestore-keys<<${eof}\n${resolved.restoreKeys}\n${eof}\nbin-dir=${binDir}\n`,
   );
 }
 
@@ -639,6 +646,10 @@ const OPTIONS = [
 ];
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "cache-tar") {
+    process.exitCode = cacheTar(process.argv.slice(3), process.env);
+    return;
+  }
   const { positionals, values: o } = parseArgs({ allowPositionals: true, options: Object.fromEntries(OPTIONS.map((k) => [k, { type: "string" as const, default: "" }])) });
   if (positionals[0] === "review") return review(o);
   if (positionals[0] === "reply") return reply(o);

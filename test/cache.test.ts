@@ -5,7 +5,8 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { cacheConfig, expandCacheKey, hashCacheFiles, resolveCachePaths } from "../src/cache.ts";
+import { cacheConfig, cacheTar, expandCacheKey, extractBwrapArgs, hashCacheFiles, resolveCachePaths } from "../src/cache.ts";
+import { canSandbox } from "../src/sandbox.ts";
 
 const sha256Buf = (s: string) => createHash("sha256").update(s).digest();
 const ghHashFiles = (...contents: string[]) => {
@@ -14,26 +15,16 @@ const ghHashFiles = (...contents: string[]) => {
   return out.digest("hex");
 };
 
-test("resolveCachePaths maps tree-relative and ~/ paths with optional exclusions", () => {
+test("resolveCachePaths maps tree-relative and ~/ paths", () => {
   const root = mkdtempSync(path.join(tmpdir(), "cache-paths-"));
   const tree = path.join(root, "tree");
   const home = path.join(root, "home");
   mkdirSync(tree, { recursive: true });
-  const got = resolveCachePaths(
-    "\n  target\r\n  !target/debug/incremental\n  !target/debug/build/seth-*\n  ~/.cargo/registry/cache\n  !~/.cargo/registry/src\n",
-    tree,
-    home,
-  );
-  assert.deepEqual(got, [
-    path.join(tree, "target"),
-    `!${path.join(tree, "target", "debug", "incremental")}`,
-    `!${path.join(tree, "target", "debug", "build", "seth-*")}`,
-    path.join(home, ".cargo", "registry", "cache"),
-    `!${path.join(home, ".cargo", "registry", "src")}`,
-  ]);
+  const got = resolveCachePaths("\n  target\r\n  ~/.cargo/registry/cache\n", tree, home);
+  assert.deepEqual(got, [path.join(tree, "target"), path.join(home, ".cargo", "registry", "cache")]);
 });
 
-test("resolveCachePaths rejects invalid syntax, globs on included paths, and exclusion-only lists", () => {
+test("resolveCachePaths rejects invalid syntax, exclusions, and globs", () => {
   const root = mkdtempSync(path.join(tmpdir(), "cache-bad-"));
   const tree = path.join(root, "tree");
   mkdirSync(tree, { recursive: true });
@@ -93,7 +84,7 @@ test("expandCacheKey substitutes placeholders once", () => {
   assert.equal(expandCacheKey("cargo-{os}-{arch}-{hash}-{head}", vars), "cargo-Linux-X64-{head}-abc123");
 });
 
-test("cacheConfig stays off when path or key is empty and expands full config otherwise", () => {
+test("cacheConfig stays off when path or key is empty, rejects missing hash files and empty keys", () => {
   const root = mkdtempSync(path.join(tmpdir(), "cache-cfg-"));
   const tree = path.join(root, "tree");
   const home = path.join(root, "home");
@@ -104,6 +95,8 @@ test("cacheConfig stays off when path or key is empty and expands full config ot
   assert.deepEqual(cacheConfig({ ...base, rawPaths: "", rawKey: "p-{os}" }), { path: "", key: "", restoreKeys: "" });
   assert.deepEqual(cacheConfig({ ...base, rawPaths: "target", rawKey: "" }), { path: "", key: "", restoreKeys: "" });
   assert.throws(() => cacheConfig({ ...base, rawPaths: "target", rawKey: "a\nb" }));
+  assert.throws(() => cacheConfig({ ...base, rawPaths: "target", rawKey: "{hash}", rawHashFiles: "missing.lock" }));
+  assert.throws(() => cacheConfig({ ...base, rawPaths: "target", rawKey: "{os}", os: "" }));
 
   const got = cacheConfig({
     ...base,
@@ -117,7 +110,50 @@ test("cacheConfig stays off when path or key is empty and expands full config ot
   assert.equal(got.restoreKeys, `p-Linux-X64-${h}-\np-Linux-X64-`);
 });
 
-test("job.ts cache writes resolved outputs and validates paths with --check", () => {
+test("extractBwrapArgs mounts only archive read-only and declared paths writable", () => {
+  const args = extractBwrapArgs({
+    archive: "/tmp/cache.tzst",
+    cwd: "/work",
+    writablePaths: ["/work/review/tree/target"],
+    tarArgs: ["-xf", "/tmp/cache.tzst", "-P", "-C", "/work"],
+  });
+  assert.ok(args.includes("--ro-bind"));
+  const roIdx = args.indexOf("/tmp/cache.tzst");
+  assert.equal(args[roIdx - 1], "--ro-bind");
+  const rwIdx = args.indexOf("/work/review/tree/target");
+  assert.equal(args[rwIdx - 1], "--bind");
+  assert.equal(cacheTar(["--version"]), 0);
+  assert.equal(cacheTar(["-cf", "/tmp/out.tar", "x"]), 1);
+});
+
+test("cacheTar confines extraction to declared cache paths", { skip: !canSandbox() && "bwrap unavailable" }, () => {
+  const root = mkdtempSync(path.join(tmpdir(), "cache-bwrap-"));
+  const work = path.join(root, "work");
+  const tree = path.join(work, "review", "tree");
+  const home = path.join(root, "home");
+  mkdirSync(path.join(work, "outside"), { recursive: true });
+  mkdirSync(tree, { recursive: true });
+  writeFileSync(path.join(work, "outside", "keep.txt"), "original");
+
+  const src = path.join(root, "src");
+  mkdirSync(path.join(src, "review", "tree", "target"), { recursive: true });
+  mkdirSync(path.join(src, "outside"), { recursive: true });
+  writeFileSync(path.join(src, "review", "tree", "target", "dep.o"), "cached");
+  writeFileSync(path.join(src, "outside", "keep.txt"), "changed");
+  const archive = path.join(root, "cache.tar");
+  execFileSync("tar", ["-cf", archive, "-P", "-C", src, "review/tree/target/dep.o", "outside/keep.txt"]);
+
+  const code = cacheTar(["-xf", archive, "-P", "-C", work], {
+    SEIDROID_CACHE_RAW_PATHS: "target",
+    SEIDROID_CACHE_TREE: "review/tree",
+    SEIDROID_CACHE_HOME: home,
+  });
+  assert.equal(code, 0);
+  assert.equal(readFileSync(path.join(tree, "target", "dep.o"), "utf8"), "cached");
+  assert.equal(readFileSync(path.join(work, "outside", "keep.txt"), "utf8"), "original");
+});
+
+test("job.ts cache writes resolved outputs, shim, and validates paths with --check", () => {
   const root = mkdtempSync(path.join(tmpdir(), "cache-cli-"));
   const work = path.join(root, "review");
   const home = path.join(root, "home");
@@ -144,6 +180,7 @@ test("job.ts cache writes resolved outputs and validates paths with --check", ()
   assert.match(text, new RegExp(`seth-Linux-X64-${h}-1234abcd`));
   assert.match(text, new RegExp(path.join(work, "tree", "target")));
   assert.match(text, new RegExp(path.join(home, ".cargo", "registry", "cache")));
+  assert.match(text, /bin-dir=.*seidroid-cache-bin/);
 
   const checkOut = path.join(root, "check-output");
   writeFileSync(checkOut, "");
