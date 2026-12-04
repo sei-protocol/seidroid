@@ -122,7 +122,7 @@ on:
         type: string
         default: ''
       cache-hash-files:
-        description: Newline-separated paths inside the reviewed tree hashed for `{hash}`.
+        description: Newline-separated plain paths inside the reviewed tree hashed in listed order for `{hash}` (no globs).
         type: string
         default: ''
       timeout-minutes:
@@ -242,6 +242,7 @@ jobs:
       - name: Resolve cache
         id: cache-config
         if: inputs.cache-path != '' && inputs.cache-key != ''
+        continue-on-error: true
         env:
           CACHE_PATH: ${{ inputs.cache-path }}
           CACHE_KEY: ${{ inputs.cache-key }}
@@ -253,7 +254,7 @@ jobs:
         run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
       - name: Restore cache
         id: cache
-        if: steps.cache-config.outputs.path != ''
+        if: steps.cache-config.outcome == 'success' && steps.cache-config.outputs.path != ''
         continue-on-error: true
         uses: actions/cache/restore@v6
         with:
@@ -306,12 +307,20 @@ jobs:
           --approve-on-success "$APPROVE" --require-verified-commits "$VERIFIED_COMMITS" --guidelines-file "$GUIDELINES" --private "$PRIVATE"
           --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))"
       # Save only on pull_request (scoped to refs/pull/<N>/merge), never on comment events
-      # whose github.ref is the default branch, so PR code cannot write to main's cache scope.
-      - name: Save cache
+      # whose github.ref is the default branch, after re-checking cache paths.
+      - name: Validate cache paths
+        id: cache-save-check
         if: >-
+          steps.cache-config.outcome == 'success' &&
           steps.cache-config.outputs.path != '' &&
           steps.cache.outputs.cache-hit != 'true' &&
           github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          CACHE_PATH: ${{ inputs.cache-path }}
+        run: node .seidroid/src/job.ts cache --check true --work review --home "$RUNNER_TEMP/seidroid-home"
+      - name: Save cache
+        if: steps.cache-save-check.outcome == 'success' && steps.cache-save-check.outputs.ok == 'true'
         continue-on-error: true
         uses: actions/cache/save@v6
         with:
@@ -379,6 +388,7 @@ jobs:
       - name: Resolve cache
         id: cache-config
         if: inputs.cache-path != '' && inputs.cache-key != ''
+        continue-on-error: true
         env:
           CACHE_PATH: ${{ inputs.cache-path }}
           CACHE_KEY: ${{ inputs.cache-key }}
@@ -389,7 +399,7 @@ jobs:
           CACHE_HEAD: ${{ needs.guard.outputs.head }}
         run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
       - name: Restore cache
-        if: steps.cache-config.outputs.path != ''
+        if: steps.cache-config.outcome == 'success' && steps.cache-config.outputs.path != ''
         continue-on-error: true
         uses: actions/cache/restore@v6
         with:

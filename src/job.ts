@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import { cacheConfig } from "./cache.ts";
+import { cacheConfig, resolveCachePaths } from "./cache.ts";
 import { all, client, type GitHub } from "./github.ts";
 import type { PriorThread } from "./history.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
@@ -607,14 +607,20 @@ async function react(o: Record<string, string>): Promise<void> {
   }
 }
 
-/** cache resolves the workflow's optional cache inputs and writes them to GITHUB_OUTPUT. */
+/** cache resolves or validates the workflow's optional cache inputs and writes outputs to GITHUB_OUTPUT. */
 function cache(o: Record<string, string>): void {
+  const tree = path.join(o.work, TREE);
+  if (o.check === "true") {
+    const paths = resolveCachePaths(process.env.CACHE_PATH ?? "", tree, o.home);
+    if (paths.length > 0) appendFileSync(process.env.GITHUB_OUTPUT!, "ok=true\n");
+    return;
+  }
   const resolved = cacheConfig({
     rawPaths: process.env.CACHE_PATH ?? "",
     rawKey: process.env.CACHE_KEY ?? "",
     rawRestoreKeys: process.env.CACHE_RESTORE_KEYS ?? "",
     rawHashFiles: process.env.CACHE_HASH_FILES ?? "",
-    tree: path.join(o.work, TREE),
+    tree,
     home: o.home,
     os: process.env.CACHE_OS ?? "",
     arch: process.env.CACHE_ARCH ?? "",
@@ -629,7 +635,7 @@ function cache(o: Record<string, string>): void {
 
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check",
 ];
 
 async function main(): Promise<void> {

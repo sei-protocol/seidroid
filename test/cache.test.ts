@@ -15,38 +15,75 @@ const ghHashFiles = (...contents: string[]) => {
 };
 
 test("resolveCachePaths maps tree-relative and ~/ paths with optional exclusions", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "cache-paths-"));
+  const tree = path.join(root, "tree");
+  const home = path.join(root, "home");
+  mkdirSync(tree, { recursive: true });
   const got = resolveCachePaths(
-    "\n  target\r\n  !target/debug/incremental\n  ~/.cargo/registry/cache\n  !~/.cargo/registry/src\n",
-    "review/tree",
-    "/tmp/seidroid-home",
+    "\n  target\r\n  !target/debug/incremental\n  !target/debug/build/seth-*\n  ~/.cargo/registry/cache\n  !~/.cargo/registry/src\n",
+    tree,
+    home,
   );
   assert.deepEqual(got, [
-    "review/tree/target",
-    "!review/tree/target/debug/incremental",
-    "/tmp/seidroid-home/.cargo/registry/cache",
-    "!/tmp/seidroid-home/.cargo/registry/src",
+    path.join(tree, "target"),
+    `!${path.join(tree, "target", "debug", "incremental")}`,
+    `!${path.join(tree, "target", "debug", "build", "seth-*")}`,
+    path.join(home, ".cargo", "registry", "cache"),
+    `!${path.join(home, ".cargo", "registry", "src")}`,
   ]);
 });
 
-test("resolveCachePaths refuses bare home, absolute paths, traversal, .git and exclusion-only lists", () => {
-  for (const bad of ["~", "~/", "~runner/.cargo", "/etc/passwd", "../outside", "a/../b", "~/.cargo/..", ".git", ".git/config", "a\\b", "!target", "!"]) {
-    assert.throws(() => resolveCachePaths(bad, "review/tree", "/tmp/home"), `expected ${bad} to throw`);
+test("resolveCachePaths rejects invalid syntax, globs on included paths, and exclusion-only lists", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "cache-bad-"));
+  const tree = path.join(root, "tree");
+  mkdirSync(tree, { recursive: true });
+  for (const bad of ["~", "~/", "~runner/.cargo", "/etc/passwd", "../outside", "a/../b", "~/.cargo/..", ".git", ".git/config", "a\\b", "target/*", "target/[a]", "!target", "!"]) {
+    assert.throws(() => resolveCachePaths(bad, tree, path.join(root, "home")), `expected ${bad} to throw`);
   }
 });
 
-test("hashCacheFiles matches GitHub Actions hashFiles and rejects escapes", () => {
+test("resolveCachePaths rejects symlinked ancestors, roots, and entries", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "cache-sym-"));
+  const tree = path.join(root, "tree");
+  const home = path.join(root, "home");
+  const other = path.join(root, "other");
+  mkdirSync(path.join(tree, "nested", "inner"), { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(other, { recursive: true });
+
+  symlinkSync(other, path.join(tree, "target"));
+  symlinkSync(other, path.join(tree, "nested", "inner", "link"));
+  symlinkSync(path.join(root, "missing"), path.join(tree, "dangling"));
+  symlinkSync(other, path.join(home, ".cargo"));
+  const linkTree = path.join(root, "link-tree");
+  symlinkSync(tree, linkTree);
+
+  assert.throws(() => resolveCachePaths("target", tree, home));
+  assert.throws(() => resolveCachePaths("target/sub", tree, home));
+  assert.throws(() => resolveCachePaths("nested", tree, home));
+  assert.throws(() => resolveCachePaths("dangling", tree, home));
+  assert.throws(() => resolveCachePaths("~/.cargo/registry/cache", tree, home));
+  assert.throws(() => resolveCachePaths("clean", linkTree, home));
+});
+
+test("hashCacheFiles preserves listed order and rejects globs and symlinks", () => {
   const root = mkdtempSync(path.join(tmpdir(), "cache-hash-"));
   const tree = path.join(root, "tree");
+  const other = path.join(root, "other");
   mkdirSync(path.join(tree, "sub"), { recursive: true });
+  mkdirSync(other, { recursive: true });
   writeFileSync(path.join(tree, "Cargo.lock"), "lock-v1\n");
   writeFileSync(path.join(tree, "sub/a.toml"), "toolchain\n");
-  writeFileSync(path.join(root, "secret"), "top-secret");
-  symlinkSync(path.join(root, "secret"), path.join(tree, "escape"));
+  writeFileSync(path.join(other, "file"), "other-file");
+  symlinkSync(path.join(other, "file"), path.join(tree, "linked"));
+  symlinkSync(other, path.join(tree, "linked-dir"));
 
   assert.equal(hashCacheFiles("Cargo.lock", tree), ghHashFiles("lock-v1\n"));
-  assert.equal(hashCacheFiles("sub/a.toml\nCargo.lock\nmissing.lock", tree), ghHashFiles("lock-v1\n", "toolchain\n"));
+  assert.equal(hashCacheFiles("sub/a.toml\nCargo.lock\nmissing.lock", tree), ghHashFiles("toolchain\n", "lock-v1\n"));
+  assert.equal(hashCacheFiles("Cargo.lock\nsub/a.toml", tree), ghHashFiles("lock-v1\n", "toolchain\n"));
+  assert.equal(hashCacheFiles("Cargo.lock\nCargo.lock", tree), ghHashFiles("lock-v1\n"));
   assert.equal(hashCacheFiles("missing.lock", tree), "");
-  for (const bad of ["escape", "../secret", "/etc/passwd", "~/.cargo"]) {
+  for (const bad of ["linked", "linked-dir/file", "**/Cargo.lock", "*.lock", "../other/file", "/etc/passwd", "~/.cargo"]) {
     assert.throws(() => hashCacheFiles(bad, tree), `expected ${bad} to throw`);
   }
 });
@@ -57,9 +94,12 @@ test("expandCacheKey substitutes placeholders once", () => {
 });
 
 test("cacheConfig stays off when path or key is empty and expands full config otherwise", () => {
-  const tree = mkdtempSync(path.join(tmpdir(), "cache-cfg-"));
+  const root = mkdtempSync(path.join(tmpdir(), "cache-cfg-"));
+  const tree = path.join(root, "tree");
+  const home = path.join(root, "home");
+  mkdirSync(tree, { recursive: true });
   writeFileSync(path.join(tree, "Cargo.lock"), "v1");
-  const base = { rawRestoreKeys: "p-{os}-", rawHashFiles: "Cargo.lock", tree, home: "/tmp/h", os: "Linux", arch: "X64", head: "deadbeef" };
+  const base = { rawRestoreKeys: "p-{os}-", rawHashFiles: "Cargo.lock", tree, home, os: "Linux", arch: "X64", head: "deadbeef" };
 
   assert.deepEqual(cacheConfig({ ...base, rawPaths: "", rawKey: "p-{os}" }), { path: "", key: "", restoreKeys: "" });
   assert.deepEqual(cacheConfig({ ...base, rawPaths: "target", rawKey: "" }), { path: "", key: "", restoreKeys: "" });
@@ -72,20 +112,21 @@ test("cacheConfig stays off when path or key is empty and expands full config ot
     rawRestoreKeys: "p-{os}-{arch}-{hash}-\np-{os}-{arch}-",
   });
   const h = ghHashFiles("v1");
-  assert.equal(got.path, `${path.join(tree, "target")}\n/tmp/h/.cargo/registry/cache`);
+  assert.equal(got.path, `${path.join(tree, "target")}\n${path.join(home, ".cargo", "registry", "cache")}`);
   assert.equal(got.key, `p-Linux-X64-${h}-deadbeef`);
   assert.equal(got.restoreKeys, `p-Linux-X64-${h}-\np-Linux-X64-`);
 });
 
-test("job.ts cache writes resolved outputs to GITHUB_OUTPUT", () => {
+test("job.ts cache writes resolved outputs and validates paths with --check", () => {
   const root = mkdtempSync(path.join(tmpdir(), "cache-cli-"));
   const work = path.join(root, "review");
+  const home = path.join(root, "home");
   mkdirSync(path.join(work, "tree"), { recursive: true });
   writeFileSync(path.join(work, "tree/Cargo.lock"), "lock");
   const out = path.join(root, "output");
   writeFileSync(out, "");
 
-  execFileSync(process.execPath, [path.resolve("src/job.ts"), "cache", "--work", work, "--home", path.join(root, "home")], {
+  execFileSync(process.execPath, [path.resolve("src/job.ts"), "cache", "--work", work, "--home", home], {
     env: {
       ...process.env,
       GITHUB_OUTPUT: out,
@@ -102,5 +143,25 @@ test("job.ts cache writes resolved outputs to GITHUB_OUTPUT", () => {
   const h = ghHashFiles("lock");
   assert.match(text, new RegExp(`seth-Linux-X64-${h}-1234abcd`));
   assert.match(text, new RegExp(path.join(work, "tree", "target")));
-  assert.match(text, new RegExp(path.join(root, "home", ".cargo", "registry", "cache")));
+  assert.match(text, new RegExp(path.join(home, ".cargo", "registry", "cache")));
+
+  const checkOut = path.join(root, "check-output");
+  writeFileSync(checkOut, "");
+  execFileSync(process.execPath, [path.resolve("src/job.ts"), "cache", "--check", "true", "--work", work, "--home", home], {
+    env: { ...process.env, GITHUB_OUTPUT: checkOut, CACHE_PATH: "target\n~/.cargo/registry/cache" },
+  });
+  assert.equal(readFileSync(checkOut, "utf8"), "ok=true\n");
+
+  const other = path.join(root, "other");
+  mkdirSync(other, { recursive: true });
+  symlinkSync(other, path.join(work, "tree", "target"));
+  const badOut = path.join(root, "bad-output");
+  writeFileSync(badOut, "");
+  assert.throws(() =>
+    execFileSync(process.execPath, [path.resolve("src/job.ts"), "cache", "--check", "true", "--work", work, "--home", home], {
+      env: { ...process.env, GITHUB_OUTPUT: badOut, CACHE_PATH: "target\n~/.cargo/registry/cache" },
+      stdio: "pipe",
+    }),
+  );
+  assert.equal(readFileSync(badOut, "utf8"), "");
 });
