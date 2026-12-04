@@ -303,8 +303,8 @@ export function modelEnv(o: { role: Role; model: string; submission: string; hom
   return { ...env, ...bedrockEnv(bedrock) };
 }
 
-/** run drives one pi conversation and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
-export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; transcript?: boolean }): Promise<void> {
+/** run drives one pi conversation, through cli in place of pi when set, and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
+export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; transcript?: boolean; cli?: string }): Promise<void> {
   mkdirSync(o.outDir, { recursive: true });
   const submission = path.join(o.outDir, "submission.json");
   rmSync(submission, { force: true });
@@ -319,7 +319,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   const started = Date.now();
   const stats = emptyStats();
   const record = (exitCode: number | null, submitted: boolean) =>
-    writeFileSync(path.join(o.outDir, "run.json"), JSON.stringify({ role: o.role, model: o.model, submitted, exitCode, durationMs: Date.now() - started, promptSha256: sha256(prompt), ...stats }));
+    writeFileSync(path.join(o.outDir, "run.json"), JSON.stringify({ role: o.role, model: o.model, thinking: o.thinking, submitted, exitCode, durationMs: Date.now() - started, promptSha256: sha256(prompt), ...stats }));
 
   let stopRefresh: () => void;
   try {
@@ -340,7 +340,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   }
   const held = literals();
   const transcript = transcriber(o.transcript ? path.join(recordDir, "transcript.jsonl") : undefined, held);
-  const child = spawn(process.execPath, [PI, ...piArgs(o.role, o.model, o.thinking, o.sessionDir, o.home !== undefined)], { env, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(process.execPath, [o.cli ?? PI, ...piArgs(o.role, o.model, o.thinking, o.sessionDir, o.home !== undefined)], { env, stdio: ["pipe", "pipe", "inherit"] });
   const timer = setTimeout(() => {
     stats.error = `timed out after ${o.timeoutMs / 1000}s`;
     child.kill("SIGTERM");

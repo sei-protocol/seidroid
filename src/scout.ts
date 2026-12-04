@@ -67,11 +67,35 @@ export const crossCheck = (i: number, n: number): string =>
 /** crossChecks names all n scouts together, as they settle a pull request. */
 export const crossChecks = (n: number): string => (n === 1 ? "the cross-check" : n === 2 ? "both cross-checks" : `all ${n} cross-checks`);
 
+/** THINKING_LEVELS are the thinking levels pi takes. */
+export const THINKING_LEVELS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** ScoutModel is a scout model with the thinking level it reads at. */
+export interface ScoutModel {
+  model: string;
+  thinking: string;
+}
+
+/**
+ * scoutModel reads a scout-models entry, a model optionally followed by `:<level>`, with thinking
+ * the level of an entry that names none. Only a last `:` part that is one of THINKING_LEVELS is a
+ * level, since model ids hold `:` too (Bedrock's `...-v1:0`); a last part of letters alone that
+ * is no level is taken for a mistyped one, and fails.
+ */
+export function scoutModel(entry: string, thinking: string): ScoutModel {
+  const at = entry.lastIndexOf(":");
+  const last = at < 0 ? undefined : entry.slice(at + 1);
+  if (last !== undefined && THINKING_LEVELS.includes(last) && at > 0) return { model: entry.slice(0, at), thinking: last };
+  if (last !== undefined && /^[A-Za-z]*$/.test(last)) throw new Error(`scout-models entry ${entry} names thinking level "${last}"; use one of ${THINKING_LEVELS.join(", ")}`);
+  return { model: entry, thinking };
+}
+
 /**
  * readingOf turns a scout's submission, or the reason it has none, into what the review is shown.
  * The reason stays in run.json: a provider's error can name the model.
  */
 export function readingOf(name: string, got: ScoutSubmission | string): ScoutReading {
+  if (typeof got === "string" && got.startsWith("timed out")) return { name, note: "it was cut off for time before it finished its reading", read: 0, inert: false, findings: [] };
   if (typeof got === "string") return { name, note: "it did not finish its reading", read: 0, inert: false, findings: [] };
   if (got.read <= 0) return { name, note: "it could not read the diff", read: 0, inert: false, findings: [] };
   return { name, note: "", read: got.read, inert: got.inert, findings: got.findings };

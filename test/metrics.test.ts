@@ -21,9 +21,10 @@ test("runStats keeps only well-formed runs, within bounds", () => {
   assert.deepEqual(runStats("x"), []);
   const [r, ...rest] = runStats([{ role: "review", model: "a b", turns: 2.5, cost: -1, input: Infinity, durationMs: "9" }, { role: "admin" }, null]);
   assert.equal(rest.length, 0);
-  assert.deepEqual(r, { role: "review", model: "other", submitted: false, error: "", durationMs: 0, turns: 2, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, commands: 0, failedCommands: 0 });
+  assert.deepEqual(r, { role: "review", model: "other", thinking: "", submitted: false, error: "", durationMs: 0, turns: 2, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, commands: 0, failedCommands: 0 });
   assert.equal(runStats(Array(40).fill({ role: "scout" })).length, 16);
   assert.equal(runStats([{ role: "scout", model: "google-vertex/gemini-4-neon" }])[0]!.model, "google-vertex/gemini-4-neon");
+  assert.deepEqual(runStats([{ role: "scout", thinking: "medium" }, { role: "scout", thinking: "hgih" }, { role: "scout", thinking: 3 }]).map((r) => r.thinking), ["medium", "", ""]);
 });
 
 test("runResult and failureReason name how a run and a review ended", () => {

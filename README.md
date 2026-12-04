@@ -24,6 +24,17 @@ for each review by commenting `@seidroid review`, unless the caller sets
 | `test/` | Tests, ported from the current review driver's. |
 | `chart/` | The Helm chart for the service, published to `oci://ghcr.io/sei-protocol/charts` with the image. |
 
+## The scouts
+
+Before the review, each model in `scout-models` reads the diff on its own as a cross-check. A
+scout reads at `thinking` unless its entry ends in a level, as in
+`google-vertex/gemini-4-neon:medium`. Only a last `:` part that is a pi thinking level counts as
+one, since model ids such as Bedrock's `...-v1:0` hold `:` too, and a last part of letters that is
+no level fails the job. Each scout may read for `scout-timeout-minutes`, 10 by default and never
+more than the review may take; one still reading then is stopped, and the review goes on with the
+others, saying that cross-check was cut off for time. Each scout's `run.json` records its
+thinking level and, when it was cut off, that it timed out.
+
 ## The review's shell
 
 The review and replies get a shell where each command the model runs is sandboxed in the
@@ -31,8 +42,9 @@ reviewed tree without the network. A caller's `prepare` runs first in that tree
 with the network, to fetch what building it needs, such as `go mod download`. A review also runs
 `warm`, if set, after `prepare` and offline in the review's sandbox, to build the tree while the
 scouts read: `cargo test --workspace --no-run --offline` for a Rust workspace, or
-`go test -run '^$' ./...` for Go. The review waits for both before it starts, and neither failing
-changes its verdict; `shell.json` in the run records says how each went.
+`go test -run '^$' ./...` for Go. Warm stops when the scouts' time is up. The review waits for
+both before it starts, and neither failing changes its verdict; `shell.json` in the run records
+says how each went.
 
 ## Approval
 
