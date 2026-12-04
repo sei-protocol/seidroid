@@ -456,7 +456,7 @@ const READIED = `
 `;
 
 /** readied runs readyShell in a node of its own over a fresh tree, home and out, with what it printed, the tree and its shell.json. */
-function readied(o: { prepare?: string; warm?: string }, ms?: { prepare: number; warm: number }, stopAfter = 0) {
+function readied(o: { prepare?: string; warm?: string }, ms?: { prepare: number; warm: number; by?: number }, stopAfter = 0) {
   const root = mkdtempSync(path.join(tmpdir(), "shell-"));
   const work = path.join(root, "work");
   mkdirSync(path.join(work, "tree", ".git"), { recursive: true });
@@ -498,6 +498,12 @@ test("readyShell kills everything a command started when it times out or is stop
   const forever = "sleep 6125 & sleep 6126; wait";
   const timedOut = readied({ warm: forever }, { prepare: 60_000, warm: 300 });
   assert.deepEqual({ ...timedOut.record.warm, durationMs: 0 }, { outcome: "timed out", detail: "after 0.3s", durationMs: 0 });
+  const late = readied({ prepare: "sleep 0.3", warm: forever }, { prepare: 60_000, warm: 60_000, by: Date.now() + 2_000 });
+  assert.equal(late.record.warm.outcome, "timed out");
+  assert.ok(late.record.warm.durationMs < 2_000, "warm ran past its deadline");
+  const tooLate = readied({ prepare: "sleep 0.3", warm: "touch warmed" }, { prepare: 60_000, warm: 60_000, by: Date.now() });
+  assert.equal(tooLate.record.warm.outcome, "skipped");
+  assert.equal(existsSync(path.join(tooLate.tree, "warmed")), false);
   const stopped = readied({ prepare: forever, warm: "touch warmed" }, undefined, 300);
   assert.equal(stopped.record.prepare.outcome, "stopped");
   assert.equal(stopped.record.warm.outcome, "stopped");

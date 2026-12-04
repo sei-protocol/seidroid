@@ -442,7 +442,7 @@ async function pullAt(gh: GitHub, base: string, pr: number, head: string): Promi
 }
 
 const PREPARE_MS = 15 * 60_000;
-/** WARM_MS bounds warm as PREPARE_MS bounds prepare, so at the default timeout the two take no longer than the scouts they run beside may. */
+/** WARM_MS bounds warm as PREPARE_MS bounds prepare; a review also ends warm when its scouts must have ended, so waiting for warm never takes the review's own time. */
 const WARM_MS = 15 * 60_000;
 
 /** Step is how a command that readies the shell went, as shell.json keeps it. */
@@ -508,10 +508,10 @@ export interface Shell {
  * caller's prepare command in the tree with the network, then its warm command offline in the
  * sandbox the shell runs in, so warm only builds what prepare fetched. Their output is held in
  * out until both end, then shown with workflow commands stopped, so it cannot interleave with
- * seidroid's own. Neither failing fails the run. The home is undefined when no shell is asked
- * for or the runner cannot sandbox one.
+ * seidroid's own. Warm ends by ms.by at the latest. Neither failing fails the run. The home is
+ * undefined when no shell is asked for or the runner cannot sandbox one.
  */
-export function readyShell(o: Record<string, string>, work: string, ms = { prepare: PREPARE_MS, warm: WARM_MS }): Shell {
+export function readyShell(o: Record<string, string>, work: string, ms: { prepare: number; warm: number; by?: number } = { prepare: PREPARE_MS, warm: WARM_MS }): Shell {
   const none: Shell = { ready: Promise.resolve(), stop: () => {} };
   if (!o.home) return none;
   if (!canSandbox()) {
@@ -529,7 +529,8 @@ export function readyShell(o: Record<string, string>, work: string, ms = { prepa
     let prepare: Step | undefined, warm: Step | undefined;
     try {
       if (o.prepare) prepare = await inSandbox(o.prepare, { ...jail, net: true }, ms.prepare, log, stopping.signal);
-      if (o.warm) warm = prepare?.outcome === "failed" || prepare?.outcome === "timed out" ? { outcome: "skipped", durationMs: 0 } : await inSandbox(o.warm, { ...jail, readOnly: work }, ms.warm, log, stopping.signal);
+      const left = Math.min(ms.warm, (ms.by ?? Infinity) - Date.now());
+      if (o.warm) warm = prepare?.outcome === "failed" || prepare?.outcome === "timed out" || left <= 0 ? { outcome: "skipped", durationMs: 0 } : await inSandbox(o.warm, { ...jail, readOnly: work }, left, log, stopping.signal);
     } finally {
       closeSync(log);
       show(file);
@@ -610,9 +611,9 @@ async function review(o: Record<string, string>): Promise<void> {
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
   const { diffLines, hasStandards, base } = lay(work, pull, guidelines);
   recordInputs(o.out, work, pull);
-  const shell = readyShell(o, work);
-  process.chdir(work);
   const timeoutMs = Number(o["timeout-seconds"]) * 1000;
+  const shell = readyShell(o, work, { prepare: PREPARE_MS, warm: WARM_MS, by: Date.now() + timeoutMs });
+  process.chdir(work);
   const transcript = keepsTranscripts(o);
 
   const sessionDir = o["session-dir"] || undefined;

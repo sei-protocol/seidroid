@@ -108,8 +108,8 @@ on:
         description: >-
           A command that builds the reviewed tree after prepare, offline in the review's sandbox, while the
           scouts read, so the review's builds and tests start warm; for example `cargo test --workspace
-          --no-run --offline` or `go test -run '^$' ./...`. It has 15 minutes, and its failure only leaves a
-          notice. Replies do not run it.
+          --no-run --offline` or `go test -run '^$' ./...`. It has up to 15 minutes, never more than the scouts may take, and its
+          failure only leaves a notice. Replies do not run it.
         type: string
         default: ''
       timeout-minutes:
