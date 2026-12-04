@@ -19,10 +19,26 @@ const OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const VERTEX = "google-vertex/";
 const GCP_PROVIDER = /^projects\/\d+\/locations\/global\/workloadIdentityPools\/[a-z0-9-]+\/providers\/[a-z0-9-]+$/;
 const GCP_SERVICE_ACCOUNT = /^[a-z][a-z0-9-]*@[a-z][a-z0-9-]*\.iam\.gserviceaccount\.com$/;
+const BEDROCK = "amazon-bedrock/";
+const AWS_AUDIENCE = "sts.amazonaws.com";
+const AWS_ROLE = /^arn:aws:iam::\d{12}:role\/[\w+=,.@\/-]+$/;
+const BEDROCK_REGION = "us-east-1";
 const OIDC_REFRESH_MS = 4 * 60_000;
 const OIDC_REQUEST_MS = 30_000;
 /** Credentials the model's process never needs; the runner keeps them to itself. */
 const WITHHELD_ENV = ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_RUNTIME_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
+/** The job's AWS federation, which only an amazon-bedrock run is handed, as bedrockEnv. */
+const AWS_FEDERATION_ENV = ["AWS_BEDROCK_ROLE_ARN", "AWS_IDENTITY_TOKEN_FILE"];
+/** Credentials the AWS SDK's default chain or pi would pick ahead of the web identity; an amazon-bedrock run must not see them. */
+const AWS_AMBIENT_CREDENTIALS = [
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_PROFILE",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+];
 
 export type Role = "review" | "scout" | "reply";
 
@@ -173,10 +189,44 @@ export function vertexFederation(): VertexFederation | undefined {
   return configured ? f : undefined;
 }
 
-const NO_FEDERATION = "GCP workload identity federation for Vertex AI is not configured";
+const NO_VERTEX_FEDERATION = "GCP workload identity federation for Vertex AI is not configured";
+
+/** BedrockFederation is how an amazon-bedrock model's run reaches Bedrock by assuming an IAM role with the job's GitHub OIDC token. */
+export interface BedrockFederation {
+  role: string;
+  /** tokenFile is where the job's GitHub OIDC token is kept fresh for the AWS SDK's web identity provider to read. */
+  tokenFile: string;
+}
+
+/** bedrockFederation is the job's AWS federation, or undefined when any part of it is not configured. */
+export function bedrockFederation(): BedrockFederation | undefined {
+  const f = { role: process.env.AWS_BEDROCK_ROLE_ARN ?? "", tokenFile: process.env.AWS_IDENTITY_TOKEN_FILE ?? "" };
+  return f.role && f.tokenFile && canRequestIdToken() ? f : undefined;
+}
+
+const NO_BEDROCK_FEDERATION = "AWS web identity federation for Bedrock is not configured";
+
+/** bedrockEnv points the AWS SDK's default credential chain at f, past any ~/.aws profile or instance role; only an amazon-bedrock run gets it. */
+export function bedrockEnv(f: BedrockFederation): NodeJS.ProcessEnv {
+  if (!AWS_ROLE.test(f.role)) throw new Error("AWS_BEDROCK_ROLE_ARN is not an IAM role's ARN");
+  const run = /^\d+$/.test(process.env.GITHUB_RUN_ID ?? "") ? `-${process.env.GITHUB_RUN_ID}` : "";
+  return {
+    AWS_ROLE_ARN: f.role,
+    AWS_WEB_IDENTITY_TOKEN_FILE: f.tokenFile,
+    AWS_ROLE_SESSION_NAME: `seidroid${run}`,
+    AWS_REGION: BEDROCK_REGION,
+    AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
+    AWS_CONFIG_FILE: "/dev/null",
+    AWS_EC2_METADATA_DISABLED: "true",
+  };
+}
 
 /** unavailable is why model cannot run in this job, or undefined when it can. */
-export const unavailable = (model: string): string | undefined => (model.startsWith(VERTEX) && !vertexFederation() ? NO_FEDERATION : undefined);
+export function unavailable(model: string): string | undefined {
+  if (model.startsWith(VERTEX) && !vertexFederation()) return NO_VERTEX_FEDERATION;
+  if (model.startsWith(BEDROCK) && !bedrockFederation()) return NO_BEDROCK_FEDERATION;
+  return undefined;
+}
 
 /** writeVertexCredentials writes f's external_account credential file, whose subject token Google reads from f.tokenFile. */
 export function writeVertexCredentials(f: VertexFederation): void {
@@ -200,6 +250,8 @@ export function identityTokens(model: string): { file: string; audience: string 
   if (anthropic && canRequestIdToken() && process.env.ANTHROPIC_FEDERATION_RULE_ID) tokens.push({ file: anthropic, audience: OIDC_AUDIENCE });
   const vertex = model.startsWith(VERTEX) ? vertexFederation() : undefined;
   if (vertex) tokens.push({ file: vertex.tokenFile, audience: `https://iam.googleapis.com/${vertex.provider}` });
+  const bedrock = model.startsWith(BEDROCK) ? bedrockFederation() : undefined;
+  if (bedrock) tokens.push({ file: bedrock.tokenFile, audience: AWS_AUDIENCE });
   return tokens;
 }
 
@@ -240,6 +292,17 @@ function promptFor(role: Role, request: unknown, sessionDir?: string): string {
   return sessionDir && hasSession(sessionDir) ? followUpPrompt(request as Request) : reviewPrompt(request as Request);
 }
 
+/** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus an amazon-bedrock model's AWS federation. */
+export function modelEnv(o: { role: Role; model: string; submission: string; home?: string }): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
+  for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV]) delete env[k];
+  if (!o.model.startsWith(BEDROCK)) return env;
+  const bedrock = bedrockFederation();
+  if (!bedrock) throw new Error(NO_BEDROCK_FEDERATION);
+  for (const k of AWS_AMBIENT_CREDENTIALS) delete env[k];
+  return { ...env, ...bedrockEnv(bedrock) };
+}
+
 /** run drives one pi conversation and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
 export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; transcript?: boolean }): Promise<void> {
   mkdirSync(o.outDir, { recursive: true });
@@ -249,8 +312,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   rmSync(recordDir, { recursive: true, force: true });
   mkdirSync(recordDir);
   const prompt = promptFor(o.role, o.request, o.sessionDir);
-  const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: submission, SEIDROID_SUBMIT: o.role, ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
-  for (const k of WITHHELD_ENV) delete env[k];
+  let env: NodeJS.ProcessEnv = {};
   const literals = () => [...WITHHELD_ENV, "OPENAI_API_KEY"].flatMap((k) => [process.env[k] ?? "", env[k] ?? ""]);
   writeFileSync(path.join(recordDir, "request.json"), keep(JSON.stringify(o.request), literals()));
 
@@ -261,13 +323,14 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
 
   let stopRefresh: () => void;
   try {
+    env = modelEnv({ role: o.role, model: o.model, submission, home: o.home });
     if (o.model.startsWith("openai/")) {
       const token = await openAIAccessToken();
       if (token) env.OPENAI_API_KEY = token;
     }
     if (o.model.startsWith(VERTEX)) {
       const vertex = vertexFederation();
-      if (!vertex) throw new Error(NO_FEDERATION);
+      if (!vertex) throw new Error(NO_VERTEX_FEDERATION);
       writeVertexCredentials(vertex);
     }
     stopRefresh = await keepIdentityTokensFresh(o.model);

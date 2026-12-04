@@ -349,15 +349,16 @@ test("scout keeps a reading when nothing changed since it, and records the new h
   assert.deepEqual(JSON.parse(readFileSync(path.join(sessionDir, "scouts.json"), "utf8")), { head: h.head, base: h.moved, readings: { "openai/m": reading, n: reading } });
 });
 
-test("scout leaves out a google-vertex model the job has no GCP federation for", async () => {
+test("scout leaves out a google-vertex or amazon-bedrock model the job has no federation for", async () => {
   const work = mkdtempSync(path.join(tmpdir(), "work-"));
   const saved = { ...process.env };
   delete process.env.GCP_WORKLOAD_IDENTITY_PROVIDER;
+  delete process.env.AWS_BEDROCK_ROLE_ARN;
   const notices: string[] = [];
   const log = console.log;
   console.log = (m: string) => notices.push(m);
   try {
-    const got = await scout({ models: ["openai/m", "google-vertex/gemini-4-neon"], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), base: "b", head: "h", thinking: "high", timeoutMs: 1, transcript: false });
+    const got = await scout({ models: ["openai/m", "google-vertex/gemini-4-neon", "amazon-bedrock/global.amazon.ergo-1.0"], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), base: "b", head: "h", thinking: "high", timeoutMs: 1, transcript: false });
     assert.deepEqual(got.readings.map((r) => r.name), ["the cross-check"]);
     assert.deepEqual(readdirSync(path.join(work, "out")), ["scout-0"]);
     assert.equal(JSON.parse(readFileSync(path.join(work, "out", "scout-0", "run.json"), "utf8")).model, "openai/m");
@@ -365,7 +366,10 @@ test("scout leaves out a google-vertex model the job has no GCP federation for",
     console.log = log;
     process.env = saved;
   }
-  assert.deepEqual(notices, ["::notice::scout google-vertex/gemini-4-neon is skipped: GCP workload identity federation for Vertex AI is not configured"]);
+  assert.deepEqual(notices, [
+    "::notice::scout google-vertex/gemini-4-neon is skipped: GCP workload identity federation for Vertex AI is not configured",
+    "::notice::scout amazon-bedrock/global.amazon.ergo-1.0 is skipped: AWS web identity federation for Bedrock is not configured",
+  ]);
 });
 
 test("readsSince only for a change that is small next to a diff of at most FULL_READ_ABOVE lines", () => {
