@@ -104,6 +104,27 @@ on:
       prepare:
         type: string
         default: ''
+      # Optional build/dependency cache restored before the review (and reply) and saved after
+      # a pull_request review. Off when cache-path or cache-key is empty. Paths are in the
+      # sandbox's view: plain directories relative to the reviewed tree (e.g. `target`) or
+      # under `~/` for the sandbox home (e.g. `~/.cargo/registry/cache`).
+      cache-path:
+        type: string
+        default: ''
+      cache-key:
+        description: >-
+          Primary cache key template. Supports `{os}`, `{arch}`, `{hash}` (GitHub hashFiles
+          digest of cache-hash-files), and `{head}` (the reviewed commit SHA).
+        type: string
+        default: ''
+      cache-restore-keys:
+        description: Newline-separated fallback key prefixes; supports the same placeholders as cache-key.
+        type: string
+        default: ''
+      cache-hash-files:
+        description: Newline-separated plain paths inside the reviewed tree hashed in listed order for `{hash}` (no globs).
+        type: string
+        default: ''
       timeout-minutes:
         type: number
         default: 60
@@ -218,6 +239,38 @@ jobs:
           path: review/tree
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve cache
+        id: cache-config
+        if: inputs.cache-path != '' && inputs.cache-key != ''
+        continue-on-error: true
+        env:
+          CACHE_PATH: ${{ inputs.cache-path }}
+          CACHE_KEY: ${{ inputs.cache-key }}
+          CACHE_RESTORE_KEYS: ${{ inputs.cache-restore-keys }}
+          CACHE_HASH_FILES: ${{ inputs.cache-hash-files }}
+          CACHE_OS: ${{ runner.os }}
+          CACHE_ARCH: ${{ runner.arch }}
+          CACHE_HEAD: ${{ needs.guard.outputs.head }}
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
+        run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
+      - name: Restore cache
+        id: cache
+        if: steps.cache-config.outcome == 'success' && steps.cache-config.outputs.path != ''
+        continue-on-error: true
+        env:
+          PATH: ${{ steps.cache-config.outputs.bin-dir }}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          SEIDROID_CACHE_RAW_PATHS: ${{ inputs.cache-path }}
+          SEIDROID_CACHE_TREE: review/tree
+          SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-home
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.cache-config.outputs.path }}
+          key: ${{ steps.cache-config.outputs.key }}
+          restore-keys: ${{ steps.cache-config.outputs.restore-keys }}
+      - name: Verify cache restore
+        if: steps.cache.outputs.cache-matched-key != ''
+        run: test -f "$RUNNER_TEMP/seidroid-cache-ok"
       - name: Review
         id: review
         env:
@@ -263,6 +316,26 @@ jobs:
           --home "$RUNNER_TEMP/seidroid-home" --prepare="$PREPARE"
           --approve-on-success "$APPROVE" --require-verified-commits "$VERIFIED_COMMITS" --guidelines-file "$GUIDELINES" --private "$PRIVATE"
           --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))"
+      # Save only on pull_request (scoped to refs/pull/<N>/merge), never on comment events
+      # whose github.ref is the default branch, after re-checking cache paths.
+      - name: Validate cache paths
+        id: cache-save-check
+        if: >-
+          steps.cache-config.outcome == 'success' &&
+          steps.cache-config.outputs.path != '' &&
+          steps.cache.outputs.cache-hit != 'true' &&
+          github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          CACHE_PATH: ${{ inputs.cache-path }}
+        run: node .seidroid/src/job.ts cache --check true --work review --home "$RUNNER_TEMP/seidroid-home"
+      - name: Save cache
+        if: steps.cache-save-check.outcome == 'success' && steps.cache-save-check.outputs.ok == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.cache-config.outputs.path }}
+          key: ${{ steps.cache-config.outputs.key }}
       - name: React to the outcome
         if: always() && inputs.shadow == false && needs.guard.outputs.comment != '0' && github.event_name != 'pull_request_review'
         env:
@@ -322,6 +395,38 @@ jobs:
           path: review/tree
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve cache
+        id: cache-config
+        if: inputs.cache-path != '' && inputs.cache-key != ''
+        continue-on-error: true
+        env:
+          CACHE_PATH: ${{ inputs.cache-path }}
+          CACHE_KEY: ${{ inputs.cache-key }}
+          CACHE_RESTORE_KEYS: ${{ inputs.cache-restore-keys }}
+          CACHE_HASH_FILES: ${{ inputs.cache-hash-files }}
+          CACHE_OS: ${{ runner.os }}
+          CACHE_ARCH: ${{ runner.arch }}
+          CACHE_HEAD: ${{ needs.guard.outputs.head }}
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
+        run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
+      - name: Restore cache
+        id: cache
+        if: steps.cache-config.outcome == 'success' && steps.cache-config.outputs.path != ''
+        continue-on-error: true
+        env:
+          PATH: ${{ steps.cache-config.outputs.bin-dir }}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          SEIDROID_CACHE_RAW_PATHS: ${{ inputs.cache-path }}
+          SEIDROID_CACHE_TREE: review/tree
+          SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-home
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.cache-config.outputs.path }}
+          key: ${{ steps.cache-config.outputs.key }}
+          restore-keys: ${{ steps.cache-config.outputs.restore-keys }}
+      - name: Verify cache restore
+        if: steps.cache.outputs.cache-matched-key != ''
+        run: test -f "$RUNNER_TEMP/seidroid-cache-ok"
       - name: Reply
         env:
           GITHUB_TOKEN: ${{ github.token }}

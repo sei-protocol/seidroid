@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import { cacheConfig, cacheTar, resolveCachePaths } from "./cache.ts";
 import { all, client, type GitHub } from "./github.ts";
 import type { PriorThread } from "./history.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
@@ -606,17 +607,65 @@ async function react(o: Record<string, string>): Promise<void> {
   }
 }
 
+/** cache resolves or validates the workflow's optional cache inputs and writes outputs to GITHUB_OUTPUT. */
+function cache(o: Record<string, string>): void {
+  const tree = path.join(o.work, TREE);
+  if (o.check === "true") {
+    if (!canSandbox()) return;
+    const paths = resolveCachePaths(process.env.CACHE_PATH ?? "", tree, o.home);
+    if (paths.length > 0) appendFileSync(process.env.GITHUB_OUTPUT!, "ok=true\n");
+    return;
+  }
+  if (process.env.SEIDROID_CACHE_MARKER) rmSync(process.env.SEIDROID_CACHE_MARKER, { force: true });
+  const eof = randomUUID();
+  if (!canSandbox()) {
+    console.log("::warning::bubblewrap cannot sandbox here, so the build cache is skipped");
+    appendFileSync(
+      process.env.GITHUB_OUTPUT!,
+      `path<<${eof}\n\n${eof}\nkey<<${eof}\n\n${eof}\nrestore-keys<<${eof}\n\n${eof}\nbin-dir=\n`,
+    );
+    return;
+  }
+  const resolved = cacheConfig({
+    rawPaths: process.env.CACHE_PATH ?? "",
+    rawKey: process.env.CACHE_KEY ?? "",
+    rawRestoreKeys: process.env.CACHE_RESTORE_KEYS ?? "",
+    rawHashFiles: process.env.CACHE_HASH_FILES ?? "",
+    tree,
+    home: o.home,
+    os: process.env.CACHE_OS ?? "",
+    arch: process.env.CACHE_ARCH ?? "",
+    head: process.env.CACHE_HEAD ?? "",
+  });
+  let binDir = "";
+  if (resolved.path) {
+    binDir = path.join(path.dirname(path.resolve(o.home)), "seidroid-cache-bin");
+    mkdirSync(binDir, { recursive: true });
+    const shim = path.join(binDir, "tar");
+    writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(import.meta.url))} cache-tar "$@"\n`, { mode: 0o755 });
+  }
+  appendFileSync(
+    process.env.GITHUB_OUTPUT!,
+    `path<<${eof}\n${resolved.path}\n${eof}\nkey<<${eof}\n${resolved.key}\n${eof}\nrestore-keys<<${eof}\n${resolved.restoreKeys}\n${eof}\nbin-dir=${binDir}\n`,
+  );
+}
+
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check",
 ];
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "cache-tar") {
+    process.exitCode = cacheTar(process.argv.slice(3), process.env);
+    return;
+  }
   const { positionals, values: o } = parseArgs({ allowPositionals: true, options: Object.fromEntries(OPTIONS.map((k) => [k, { type: "string" as const, default: "" }])) });
   if (positionals[0] === "review") return review(o);
   if (positionals[0] === "reply") return reply(o);
   if (positionals[0] === "react") return react(o);
-  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react [--option value ...]");
+  if (positionals[0] === "cache") return cache(o);
+  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache [--option value ...]");
   const ev: Event = { name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR!, payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")) };
   const opts = { phrase: o["trigger-phrase"], skipLabel: o["skip-review-label"], reReviewOnPush: o["re-review-on-push"] === "true", allowedBots: lines(o["allowed-bots"]), shadow: o.shadow !== "false" };
   const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment) => service(o.service, "/allow", { pr, comment }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));
