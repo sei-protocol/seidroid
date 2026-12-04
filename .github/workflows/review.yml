@@ -88,7 +88,8 @@ on:
         description: >-
           Models, comma separated, that read the diff before the review. Empty runs none. A google-vertex scout
           runs only where the PLATFORM_CODE_AGENT_GCP_* variables configure GCP workload identity federation,
-          and is skipped with a notice elsewhere.
+          and an amazon-bedrock scout only where PLATFORM_CODE_AGENT_AWS_BEDROCK_ROLE_ARN names the IAM role
+          it assumes; either is skipped with a notice elsewhere.
         type: string
         default: openai/gpt-6.1-sol,google-vertex/gemini-4-neon
       thinking:
@@ -234,6 +235,8 @@ jobs:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/gcp-credentials.json
           GOOGLE_CLOUD_PROJECT: ${{ vars.PLATFORM_CODE_AGENT_GCP_PROJECT }}
           GOOGLE_CLOUD_LOCATION: ${{ vars.PLATFORM_CODE_AGENT_GCP_LOCATION }}
+          AWS_BEDROCK_ROLE_ARN: ${{ vars.PLATFORM_CODE_AGENT_AWS_BEDROCK_ROLE_ARN }}
+          AWS_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/aws-identity-token
           SERVICE: ${{ inputs.service-url }}
           PR: ${{ needs.guard.outputs.pr }}
           HEAD: ${{ needs.guard.outputs.head }}
@@ -334,6 +337,8 @@ jobs:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/gcp-credentials.json
           GOOGLE_CLOUD_PROJECT: ${{ vars.PLATFORM_CODE_AGENT_GCP_PROJECT }}
           GOOGLE_CLOUD_LOCATION: ${{ vars.PLATFORM_CODE_AGENT_GCP_LOCATION }}
+          AWS_BEDROCK_ROLE_ARN: ${{ vars.PLATFORM_CODE_AGENT_AWS_BEDROCK_ROLE_ARN }}
+          AWS_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/aws-identity-token
           SERVICE: ${{ inputs.service-url }}
           PR: ${{ needs.guard.outputs.pr }}
           HEAD: ${{ needs.guard.outputs.head }}
