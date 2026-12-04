@@ -104,6 +104,14 @@ on:
       prepare:
         type: string
         default: ''
+      warm:
+        description: >-
+          A command that builds the reviewed tree after prepare, offline in the review's sandbox, while the
+          scouts read, so the review's builds and tests start warm; for example `cargo test --workspace
+          --no-run --offline` or `go test -run '^$' ./...`. It has up to 15 minutes, never more than the
+          scouts may take, and its failure only leaves a notice. Replies do not run it.
+        type: string
+        default: ''
       # Optional build/dependency cache restored before the review (and reply) and saved after
       # a pull_request review. Off when cache-path or cache-key is empty. Paths are in the
       # sandbox's view: plain directories relative to the reviewed tree (e.g. `target`) or
@@ -303,6 +311,7 @@ jobs:
           EXTRA: ${{ inputs.extra-instructions }}
           ASK: ${{ needs.guard.outputs.ask }}
           PREPARE: ${{ inputs.prepare }}
+          WARM: ${{ inputs.warm }}
           APPROVE: ${{ inputs.approve-on-success }}
           VERIFIED_COMMITS: ${{ inputs.require-verified-commits }}
           GUIDELINES: ${{ inputs.guidelines-file }}
@@ -313,7 +322,7 @@ jobs:
           --ai-review-check "$AI_REVIEW_CHECK" --work review --out "$RUNNER_TEMP/seidroid-out" --session-dir "$RUNNER_TEMP/seidroid-session"
           --review-model "$REVIEW_MODEL" --scout-models "$SCOUT_MODELS" --thinking "$THINKING"
           --nitpick-label "$NITPICK" --extra-instructions="$EXTRA" --ask="$ASK"
-          --home "$RUNNER_TEMP/seidroid-home" --prepare="$PREPARE"
+          --home "$RUNNER_TEMP/seidroid-home" --prepare="$PREPARE" --warm="$WARM"
           --approve-on-success "$APPROVE" --require-verified-commits "$VERIFIED_COMMITS" --guidelines-file "$GUIDELINES" --private "$PRIVATE"
           --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))"
       # Save only on pull_request (scoped to refs/pull/<N>/merge), never on comment events
@@ -351,6 +360,7 @@ jobs:
           name: seidroid-runs-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/seidroid-out/inputs.json
+            ${{ runner.temp }}/seidroid-out/shell.json
             ${{ runner.temp }}/seidroid-out/**/run.json
             ${{ runner.temp }}/seidroid-out/**/record/*
           if-no-files-found: ignore
@@ -472,6 +482,7 @@ jobs:
           name: seidroid-reply-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/seidroid-out/inputs.json
+            ${{ runner.temp }}/seidroid-out/shell.json
             ${{ runner.temp }}/seidroid-out/**/run.json
             ${{ runner.temp }}/seidroid-out/**/record/*
             ${{ runner.temp }}/seidroid-out/**/reply.md

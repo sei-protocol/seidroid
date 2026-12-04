@@ -24,6 +24,16 @@ for each review by commenting `@seidroid review`, unless the caller sets
 | `test/` | Tests, ported from the current review driver's. |
 | `chart/` | The Helm chart for the service, published to `oci://ghcr.io/sei-protocol/charts` with the image. |
 
+## The review's shell
+
+The review and replies get a shell where each command the model runs is sandboxed in the
+reviewed tree without the network. A caller's `prepare` runs first in that tree
+with the network, to fetch what building it needs, such as `go mod download`. A review also runs
+`warm`, if set, after `prepare` and offline in the review's sandbox, to build the tree while the
+scouts read: `cargo test --workspace --no-run --offline` for a Rust workspace, or
+`go test -run '^$' ./...` for Go. The review waits for both before it starts, and neither failing
+changes its verdict; `shell.json` in the run records says how each went.
+
 ## Approval
 
 With `approve-on-success`, a clean review approves when the pull request's author is on the

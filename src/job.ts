@@ -1,6 +1,6 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -12,7 +12,7 @@ import type { PriorThread } from "./history.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
 import { MARKER } from "./render.ts";
 import { hasSession, run, sha256, unavailable } from "./run.ts";
-import { bwrapArgs, canSandbox } from "./sandbox.ts";
+import { bwrapArgs, canSandbox, type Jail } from "./sandbox.ts";
 import { QUESTION, type ReplySubmission } from "./reply.ts";
 import { carriesOn, crossCheck, crossChecks, readingOf, ScoutSubmission, settleByScouts, type ScoutRequest } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
@@ -443,28 +443,104 @@ async function pullAt(gh: GitHub, base: string, pr: number, head: string): Promi
 }
 
 const PREPARE_MS = 15 * 60_000;
+/** WARM_MS bounds warm as PREPARE_MS bounds prepare; a review also ends warm when its scouts must have ended, so waiting for warm never takes the review's own time. */
+const WARM_MS = 15 * 60_000;
+
+/** Step is how a command that readies the shell went, as shell.json keeps it. */
+interface Step {
+  outcome: "ok" | "failed" | "timed out" | "stopped" | "skipped";
+  detail?: string;
+  durationMs: number;
+}
+
+/** inSandbox runs command in jail with its output written to log, killing it after ms or once stop aborts. */
+function inSandbox(command: string, jail: Jail, ms: number, log: number, stop: AbortSignal): Promise<Step> {
+  const started = Date.now();
+  if (stop.aborted) return Promise.resolve({ outcome: "stopped", durationMs: 0 });
+  return new Promise((resolve) => {
+    const child = spawn("bwrap", [...bwrapArgs(jail), "bash", "-c", command], { stdio: ["ignore", log, log], env: { PATH: jail.path } });
+    let killed: "timed out" | "stopped" | undefined;
+    const kill = (why: "timed out" | "stopped") => {
+      killed ??= why;
+      child.kill("SIGKILL");
+    };
+    const timer = setTimeout(() => kill("timed out"), ms);
+    const onStop = () => kill("stopped");
+    stop.addEventListener("abort", onStop, { once: true });
+    let done = false;
+    const finish = (step: Omit<Step, "durationMs">) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      stop.removeEventListener("abort", onStop);
+      resolve({ ...step, durationMs: Date.now() - started });
+    };
+    child.on("error", (e) => {
+      if (child.pid === undefined) finish({ outcome: "failed", detail: e.message });
+    });
+    child.on("close", (code) =>
+      finish(killed === "timed out" ? { outcome: killed, detail: `after ${ms / 1000}s` } : killed ? { outcome: killed } : code === 0 ? { outcome: "ok" } : { outcome: "failed", detail: `exit ${code}` }),
+    );
+  });
+}
+
+/** show prints file, the output of commands seidroid does not trust, with workflow commands stopped. */
+function show(file: string): void {
+  const stop = randomUUID();
+  console.log(`::stop-commands::${stop}`);
+  const fd = openSync(file, "r");
+  const chunk = Buffer.alloc(1 << 16);
+  for (let n; (n = readSync(fd, chunk)) > 0; ) process.stdout.write(Buffer.from(chunk.subarray(0, n)));
+  closeSync(fd);
+  console.log(`\n::${stop}::`);
+}
+
+const told = (name: string, s: Step): string => `${name} ${s.outcome}${s.detail ? ` (${s.detail})` : ""}`;
+
+/** Shell is the sandboxed shell of a review or reply: its home, once ready, and a way to stop readying it. */
+export interface Shell {
+  home?: string;
+  ready: Promise<void>;
+  stop: () => void;
+}
 
 /**
- * shellHome readies the sandboxed shell of a review or reply and returns its home, after running the
- * caller's prepare command in the tree with the network; undefined when no shell is asked
- * for or the runner cannot sandbox one.
+ * readyShell starts readying the sandboxed shell of a review or reply in the background: the
+ * caller's prepare command in the tree with the network, then its warm command offline in the
+ * sandbox the shell runs in, so warm only builds what prepare fetched. Their output is held in
+ * out until both end, then shown with workflow commands stopped, so it cannot interleave with
+ * seidroid's own. Warm ends by ms.by at the latest. Neither failing fails the run. The home is
+ * undefined when no shell is asked for or the runner cannot sandbox one.
  */
-function shellHome(o: Record<string, string>, work: string): string | undefined {
-  if (!o.home) return undefined;
+export function readyShell(o: Record<string, string>, work: string, ms: { prepare: number; warm: number; by?: number } = { prepare: PREPARE_MS, warm: WARM_MS }): Shell {
+  const none: Shell = { ready: Promise.resolve(), stop: () => {} };
+  if (!o.home) return none;
   if (!canSandbox()) {
     console.log("::warning::bubblewrap cannot sandbox a shell here, so the model only reads");
-    return undefined;
+    return none;
   }
   mkdirSync(o.home, { recursive: true });
-  if (o.prepare) {
-    const jail = { work: path.join(work, TREE), home: o.home, path: process.env.PATH ?? "/usr/bin:/bin", net: true };
-    const stop = randomUUID();
-    console.log(`::stop-commands::${stop}`);
-    const r = spawnSync("bwrap", [...bwrapArgs(jail), "bash", "-c", o.prepare], { stdio: ["ignore", "inherit", "inherit"], timeout: PREPARE_MS, env: { PATH: jail.path } });
-    console.log(`::${stop}::`);
-    if (r.status !== 0) console.log(`::warning::prepare failed (${r.error?.message ?? `exit ${r.status}`}), so the shell may lack what the tree needs`);
-  }
-  return o.home;
+  if (!o.prepare && !o.warm) return { ...none, home: o.home };
+  const stopping = new AbortController();
+  const jail = { work: path.join(work, TREE), home: o.home, path: process.env.PATH ?? "/usr/bin:/bin" };
+  const ready = (async () => {
+    mkdirSync(o.out, { recursive: true });
+    const file = path.join(o.out, "shell.log");
+    const log = openSync(file, "w");
+    let prepare: Step | undefined, warm: Step | undefined;
+    try {
+      if (o.prepare) prepare = await inSandbox(o.prepare, { ...jail, net: true }, ms.prepare, log, stopping.signal);
+      const left = Math.min(ms.warm, (ms.by ?? Infinity) - Date.now());
+      if (o.warm) warm = prepare?.outcome === "failed" || prepare?.outcome === "timed out" || left <= 0 ? { outcome: "skipped", durationMs: 0 } : await inSandbox(o.warm, { ...jail, readOnly: work }, left, log, stopping.signal);
+    } finally {
+      closeSync(log);
+      show(file);
+    }
+    if (prepare && prepare.outcome !== "ok" && prepare.outcome !== "stopped") console.log(`::warning::${told("prepare", prepare)}, so the shell may lack what the tree needs`);
+    if (warm && warm.outcome !== "ok" && warm.outcome !== "stopped") console.log(`::notice::${told("warm", warm)}, so the shell starts its builds cold`);
+    writeFileSync(path.join(o.out, "shell.json"), JSON.stringify({ prepare, warm }));
+  })().catch((e) => console.log(`::warning::could not ready the shell: ${e instanceof Error ? e.message : String(e)}`));
+  return { home: o.home, ready, stop: () => stopping.abort() };
 }
 
 /** SessionState is how a run got the pull request's session: restored, none kept yet, off when the service keeps none, or unavailable. */
@@ -524,7 +600,7 @@ export async function saveSession(url: string, of: SessionOf, dir: string): Prom
   }
 }
 
-/** review runs the scouts, then the review unless the scouts settle it, and publishes the outcome through the service. */
+/** review runs the scouts while the shell is readied, then the review unless the scouts settle it, and publishes the outcome through the service. */
 async function review(o: Record<string, string>): Promise<void> {
   const [owner, repo] = process.env.GITHUB_REPOSITORY!.split("/");
   const gh = client(process.env.GITHUB_TOKEN!);
@@ -536,9 +612,9 @@ async function review(o: Record<string, string>): Promise<void> {
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
   const { diffLines, hasStandards, base } = lay(work, pull, guidelines);
   recordInputs(o.out, work, pull);
-  const home = shellHome(o, work);
-  process.chdir(work);
   const timeoutMs = Number(o["timeout-seconds"]) * 1000;
+  const shell = readyShell(o, work, { prepare: PREPARE_MS, warm: WARM_MS, by: Date.now() + timeoutMs });
+  process.chdir(work);
   const transcript = keepsTranscripts(o);
 
   const sessionDir = o["session-dir"] || undefined;
@@ -554,15 +630,18 @@ async function review(o: Record<string, string>): Promise<void> {
     if (settled) {
       outcome = { submission: settled, settledBy: crossChecks(scouts.length) };
     } else {
+      await shell.ready;
       const threads = await earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
-      const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: home !== undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, scouts, threads };
+      const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, scouts, threads };
       const dir = path.join(o.out, "review");
-      await run({ role: "review", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs, sessionDir, home, transcript });
+      await run({ role: "review", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs, sessionDir, home: shell.home, transcript });
       const s = submitted(dir);
       outcome = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
     }
     if (scanSecrets(JSON.stringify(outcome), held())) outcome = { failure: "the review's answer carried a credential, so it was withheld" };
   } finally {
+    shell.stop();
+    await shell.ready;
     if (sessionDir && session !== "off") await saveSession(o.service, of, sessionDir);
   }
   const report = await service(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session });
@@ -583,7 +662,10 @@ async function reply(o: Record<string, string>): Promise<void> {
   const { diffLines } = lay(work, pull);
   writeFileSync(path.join(work, QUESTION), await conversation(gh, base, pr, process.env.GITHUB_EVENT_NAME!, comment));
   recordInputs(o.out, work, pull);
-  const home = shellHome(o, work);
+  // A reply starts its model as soon as the shell is ready, so there is nothing for warm to run beside.
+  const shell = readyShell({ ...o, warm: "" }, work);
+  await shell.ready;
+  const home = shell.home;
   process.chdir(work);
   const dir = path.join(o.out, "reply");
   const request = { repo: `${owner}/${repo}`, pr, diffLines, hasShell: home !== undefined, extraInstructions: o["extra-instructions"] || undefined };
@@ -652,7 +734,7 @@ function cache(o: Record<string, string>): void {
 
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check",
 ];
 
 async function main(): Promise<void> {
