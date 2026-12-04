@@ -29,6 +29,16 @@ const OIDC_REQUEST_MS = 30_000;
 const WITHHELD_ENV = ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_RUNTIME_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
 /** The job's AWS federation, which only an amazon-bedrock run is handed, as bedrockEnv. */
 const AWS_FEDERATION_ENV = ["AWS_BEDROCK_ROLE_ARN", "AWS_IDENTITY_TOKEN_FILE"];
+/** Credentials the AWS SDK's default chain or pi would pick ahead of the web identity; an amazon-bedrock run must not see them. */
+const AWS_AMBIENT_CREDENTIALS = [
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_PROFILE",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+];
 
 export type Role = "review" | "scout" | "reply";
 
@@ -196,11 +206,19 @@ export function bedrockFederation(): BedrockFederation | undefined {
 
 const NO_BEDROCK_FEDERATION = "AWS web identity federation for Bedrock is not configured";
 
-/** bedrockEnv points the AWS SDK's default credential chain at f; only an amazon-bedrock run gets it. */
+/** bedrockEnv points the AWS SDK's default credential chain at f, past any ~/.aws profile or instance role; only an amazon-bedrock run gets it. */
 export function bedrockEnv(f: BedrockFederation): NodeJS.ProcessEnv {
   if (!AWS_ROLE.test(f.role)) throw new Error("AWS_BEDROCK_ROLE_ARN is not an IAM role's ARN");
   const run = /^\d+$/.test(process.env.GITHUB_RUN_ID ?? "") ? `-${process.env.GITHUB_RUN_ID}` : "";
-  return { AWS_ROLE_ARN: f.role, AWS_WEB_IDENTITY_TOKEN_FILE: f.tokenFile, AWS_ROLE_SESSION_NAME: `seidroid${run}`, AWS_REGION: BEDROCK_REGION };
+  return {
+    AWS_ROLE_ARN: f.role,
+    AWS_WEB_IDENTITY_TOKEN_FILE: f.tokenFile,
+    AWS_ROLE_SESSION_NAME: `seidroid${run}`,
+    AWS_REGION: BEDROCK_REGION,
+    AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
+    AWS_CONFIG_FILE: "/dev/null",
+    AWS_EC2_METADATA_DISABLED: "true",
+  };
 }
 
 /** unavailable is why model cannot run in this job, or undefined when it can. */
@@ -281,6 +299,7 @@ export function modelEnv(o: { role: Role; model: string; submission: string; hom
   if (!o.model.startsWith(BEDROCK)) return env;
   const bedrock = bedrockFederation();
   if (!bedrock) throw new Error(NO_BEDROCK_FEDERATION);
+  for (const k of AWS_AMBIENT_CREDENTIALS) delete env[k];
   return { ...env, ...bedrockEnv(bedrock) };
 }
 

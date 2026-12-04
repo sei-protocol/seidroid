@@ -141,11 +141,10 @@ const BEDROCK_ENV = {
   AWS_IDENTITY_TOKEN_FILE: "/t/aws-identity-token",
 };
 
-const AWS_ENV = ["AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_SESSION_NAME", "AWS_REGION"];
-
 const withEnv = async <T>(env: Record<string, string>, f: () => T | Promise<T>): Promise<T> => {
   const saved = { ...process.env };
-  for (const k of [...Object.keys(VERTEX_ENV), ...Object.keys(BEDROCK_ENV), ...AWS_ENV, "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE", "GITHUB_RUN_ID"]) delete process.env[k];
+  const aws = Object.keys(process.env).filter((k) => k.startsWith("AWS_"));
+  for (const k of [...Object.keys(VERTEX_ENV), ...aws, "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE", "GITHUB_RUN_ID"]) delete process.env[k];
   Object.assign(process.env, env);
   try {
     return await f();
@@ -214,32 +213,43 @@ test("an amazon-bedrock model is available only with the role, its token file an
   }
 });
 
-test("bedrockEnv points the AWS SDK at the role and the kept identity token in us-east-1", async () => {
+const BEDROCK_RUN_ENV = {
+  AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/seidroid-bedrock",
+  AWS_WEB_IDENTITY_TOKEN_FILE: "/t/aws-identity-token",
+  AWS_ROLE_SESSION_NAME: "seidroid-42",
+  AWS_REGION: "us-east-1",
+  AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
+  AWS_CONFIG_FILE: "/dev/null",
+  AWS_EC2_METADATA_DISABLED: "true",
+};
+
+test("bedrockEnv points the AWS SDK at the role and the kept identity token in us-east-1, past any profile or instance role", async () => {
   const f = (await withEnv(BEDROCK_ENV, bedrockFederation))!;
-  assert.deepEqual(await withEnv({ GITHUB_RUN_ID: "42" }, () => bedrockEnv(f)), {
-    AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/seidroid-bedrock",
-    AWS_WEB_IDENTITY_TOKEN_FILE: "/t/aws-identity-token",
-    AWS_ROLE_SESSION_NAME: "seidroid-42",
-    AWS_REGION: "us-east-1",
-  });
+  assert.deepEqual(await withEnv({ GITHUB_RUN_ID: "42" }, () => bedrockEnv(f)), BEDROCK_RUN_ENV);
   assert.equal((await withEnv({}, () => bedrockEnv(f))).AWS_ROLE_SESSION_NAME, "seidroid");
   for (const role of ["arn:aws:iam::123:role/x", "arn:aws:iam::123456789012:user/x", "arn:aws:iam::123456789012:role/x y"]) {
     assert.throws(() => bedrockEnv({ ...f, role }), /AWS_BEDROCK_ROLE_ARN/, role);
   }
 });
 
-test("only an amazon-bedrock model's process sees AWS federation, whichever role runs it", async () => {
-  const aws = (env: NodeJS.ProcessEnv) => Object.fromEntries([...AWS_ENV, ...Object.keys(BEDROCK_ENV)].filter((k) => k in env).map((k) => [k, env[k]]));
-  await withEnv({ ...BEDROCK_ENV, GITHUB_RUN_ID: "42" }, () => {
+test("only an amazon-bedrock model's process sees AWS federation, and no ambient AWS credential, whichever role runs it", async () => {
+  const ambient = {
+    AWS_ACCESS_KEY_ID: "AKIAAMBIENT",
+    AWS_SECRET_ACCESS_KEY: "ambient",
+    AWS_SESSION_TOKEN: "ambient",
+    AWS_PROFILE: "ambient",
+    AWS_BEARER_TOKEN_BEDROCK: "ambient",
+    AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/ambient",
+    AWS_CONTAINER_CREDENTIALS_FULL_URI: "http://ambient",
+    AWS_SHARED_CREDENTIALS_FILE: "/ambient/credentials",
+    AWS_CONFIG_FILE: "/ambient/config",
+  };
+  const aws = (env: NodeJS.ProcessEnv) => Object.fromEntries(Object.entries(env).filter(([k]) => k.startsWith("AWS_")));
+  await withEnv({ ...BEDROCK_ENV, ...ambient, GITHUB_RUN_ID: "42" }, () => {
     for (const role of ["scout", "review", "reply"] as const) {
-      assert.deepEqual(aws(modelEnv({ role, model: "amazon-bedrock/global.amazon.ergo-1.0", submission: "/o" })), {
-        AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/seidroid-bedrock",
-        AWS_WEB_IDENTITY_TOKEN_FILE: "/t/aws-identity-token",
-        AWS_ROLE_SESSION_NAME: "seidroid-42",
-        AWS_REGION: "us-east-1",
-      }, role);
+      assert.deepEqual(aws(modelEnv({ role, model: "amazon-bedrock/global.amazon.ergo-1.0", submission: "/o" })), BEDROCK_RUN_ENV, role);
       for (const model of ["openai/gpt-6.2-sol", "google-vertex/gemini-4-neon", "anthropic/claude-opus"]) {
-        assert.deepEqual(aws(modelEnv({ role, model, submission: "/o" })), {}, `${role} ${model}`);
+        assert.deepEqual(aws(modelEnv({ role, model, submission: "/o" })), ambient, `${role} ${model}`);
       }
     }
   });
