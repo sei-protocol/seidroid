@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { GitHub } from "../src/github.ts";
 import { besides, changedLines, changesSince, conversation, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, readAll, runsIn, saveSession, scout, scoutPlan, reviewedOf, service, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
+import { canSandbox } from "../src/sandbox.ts";
 import { MARKER } from "../src/render.ts";
 import { sha256 } from "../src/run.ts";
 import { guidelinesPath } from "../src/text.ts";
@@ -443,4 +444,69 @@ test("loadSession restores the kept session, and starts cold without one unless 
   await saveSession(origin, of, kept);
   status = 500;
   await saveSession(origin, of, kept);
+});
+
+const READIED = `
+  import { readyShell } from ${JSON.stringify(new URL("../src/job.ts", import.meta.url).href)};
+  const [o, work, ms, stopAfter] = JSON.parse(process.argv[1]);
+  const shell = readyShell(o, work, ms ?? undefined);
+  if (stopAfter) setTimeout(shell.stop, stopAfter);
+  await shell.ready;
+  if (!shell.home) process.exit(9);
+`;
+
+/** readied runs readyShell in a node of its own over a fresh tree, home and out, with what it printed, the tree and its shell.json. */
+function readied(o: { prepare?: string; warm?: string }, ms?: { prepare: number; warm: number }, stopAfter = 0) {
+  const root = mkdtempSync(path.join(tmpdir(), "shell-"));
+  const work = path.join(root, "work");
+  mkdirSync(path.join(work, "tree", ".git"), { recursive: true });
+  const out = path.join(root, "out");
+  const args = [{ home: path.join(root, "home"), out, prepare: o.prepare ?? "", warm: o.warm ?? "" }, work, ms ?? null, stopAfter];
+  const printed = execFileSync(process.execPath, ["--input-type=module", "-e", READIED, JSON.stringify(args)], { encoding: "utf8" });
+  const record = path.join(out, "shell.json");
+  return { printed, tree: path.join(work, "tree"), record: existsSync(record) ? JSON.parse(readFileSync(record, "utf8")) : undefined };
+}
+
+const sandbox = { skip: !canSandbox() && "bubblewrap cannot sandbox here" };
+const interfaces = `awk -F: 'NR>2{printf "%s ", $1}' /proc/net/dev`;
+
+test("readyShell runs prepare online, then warm offline with what prepare left, and fences their output", sandbox, () => {
+  const r = readied({ prepare: `echo fetched >"$HOME/deps"; ${interfaces} >net-prepare; echo '::warning::from prepare'`, warm: `sleep 0.2; cat "$HOME/deps" >warmed; ls ../ >sees; ${interfaces} >net-warm` });
+  assert.equal(readFileSync(path.join(r.tree, "warmed"), "utf8"), "fetched\n", "warm ran after prepare, and the chain ended before ready");
+  assert.match(readFileSync(path.join(r.tree, "sees"), "utf8"), /^tree$/m);
+  assert.notEqual(readFileSync(path.join(r.tree, "net-prepare"), "utf8").trim(), "lo");
+  assert.equal(readFileSync(path.join(r.tree, "net-warm"), "utf8").trim(), "lo");
+  const [, stop] = r.printed.match(/^::stop-commands::(\S+)$/m)!;
+  assert.match(r.printed, new RegExp(`^::stop-commands::${stop}\n::warning::from prepare\n\n::${stop}::\n$`));
+  assert.equal(r.record.prepare.outcome, "ok");
+  assert.equal(r.record.warm.outcome, "ok");
+  assert.ok(r.record.warm.durationMs >= 200);
+});
+
+test("readyShell only reports a failed prepare or warm, and skips warm after prepare fails", sandbox, () => {
+  const failed = readied({ prepare: "true", warm: "exit 3" });
+  assert.deepEqual({ ...failed.record.warm, durationMs: 0 }, { outcome: "failed", detail: "exit 3", durationMs: 0 });
+  assert.match(failed.printed, /^::notice::warm failed \(exit 3\), so the shell starts its builds cold$/m);
+  const skipped = readied({ prepare: "exit 1", warm: "touch warmed" });
+  assert.equal(skipped.record.prepare.outcome, "failed");
+  assert.equal(skipped.record.warm.outcome, "skipped");
+  assert.equal(existsSync(path.join(skipped.tree, "warmed")), false);
+  assert.match(skipped.printed, /^::warning::prepare failed \(exit 1\), so the shell may lack what the tree needs$/m);
+});
+
+test("readyShell kills everything a command started when it times out or is stopped", sandbox, () => {
+  const forever = "sleep 6125 & sleep 6126; wait";
+  const timedOut = readied({ warm: forever }, { prepare: 60_000, warm: 300 });
+  assert.deepEqual({ ...timedOut.record.warm, durationMs: 0 }, { outcome: "timed out", detail: "after 0.3s", durationMs: 0 });
+  const stopped = readied({ prepare: forever, warm: "touch warmed" }, undefined, 300);
+  assert.equal(stopped.record.prepare.outcome, "stopped");
+  assert.equal(stopped.record.warm.outcome, "stopped");
+  assert.doesNotMatch(stopped.printed, /::warning::|::notice::/);
+  assert.equal(spawnSync("pgrep", ["-x", "-f", "sleep 612[56]"]).status, 1, "a sandboxed process outlived its command");
+});
+
+test("readyShell leaves a shell with neither prepare nor warm as it was", sandbox, () => {
+  const r = readied({});
+  assert.equal(r.printed, "");
+  assert.equal(r.record, undefined);
 });
