@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { emptyStats, identityTokens, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine, unavailable, vertexFederation, writeVertexCredentials } from "../src/run.ts";
+import { bedrockEnv, bedrockFederation, emptyStats, identityTokens, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine, unavailable, vertexFederation, writeVertexCredentials } from "../src/run.ts";
 import { scoutPrompt } from "../src/scout.ts";
 
 test("tally sums usage over finished assistant messages", () => {
@@ -134,9 +134,16 @@ const VERTEX_ENV = {
   GOOGLE_CLOUD_LOCATION: "global",
 };
 
+const BEDROCK_ENV = {
+  ACTIONS_ID_TOKEN_REQUEST_URL: VERTEX_ENV.ACTIONS_ID_TOKEN_REQUEST_URL,
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN: VERTEX_ENV.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+  AWS_BEDROCK_ROLE_ARN: "arn:aws:iam::123456789012:role/seidroid-bedrock",
+  AWS_IDENTITY_TOKEN_FILE: "/t/aws-identity-token",
+};
+
 const withEnv = async <T>(env: Record<string, string>, f: () => T | Promise<T>): Promise<T> => {
   const saved = { ...process.env };
-  for (const k of [...Object.keys(VERTEX_ENV), "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE"]) delete process.env[k];
+  for (const k of [...Object.keys(VERTEX_ENV), ...Object.keys(BEDROCK_ENV), "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE", "GITHUB_RUN_ID"]) delete process.env[k];
   Object.assign(process.env, env);
   try {
     return await f();
@@ -193,4 +200,42 @@ test("run records a google-vertex model without its GCP federation as a credenti
   assert.equal(got.model, "google-vertex/gemini-4-neon");
   assert.equal(got.exitCode, null);
   assert.equal(got.error, "no model credential: GCP workload identity federation for Vertex AI is not configured");
+});
+
+test("an amazon-bedrock model is available only with the role, its token file and an OIDC token to put there", async () => {
+  await withEnv(BEDROCK_ENV, () => assert.equal(unavailable("amazon-bedrock/global.amazon.ergo-1.0"), undefined));
+  for (const k of Object.keys(BEDROCK_ENV)) {
+    await withEnv({ ...BEDROCK_ENV, [k]: "" }, () => {
+      assert.match(unavailable("amazon-bedrock/global.amazon.ergo-1.0") ?? "", /AWS web identity federation .* not configured/, k);
+      assert.equal(unavailable("openai/gpt-6.1-sol"), undefined, k);
+    });
+  }
+});
+
+test("bedrockEnv points the AWS SDK at the role and the kept identity token in us-east-1", async () => {
+  const f = (await withEnv(BEDROCK_ENV, bedrockFederation))!;
+  assert.deepEqual(await withEnv({ GITHUB_RUN_ID: "42" }, () => bedrockEnv(f)), {
+    AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/seidroid-bedrock",
+    AWS_WEB_IDENTITY_TOKEN_FILE: "/t/aws-identity-token",
+    AWS_ROLE_SESSION_NAME: "seidroid-42",
+    AWS_REGION: "us-east-1",
+  });
+  assert.equal((await withEnv({}, () => bedrockEnv(f))).AWS_ROLE_SESSION_NAME, "seidroid");
+  for (const role of ["arn:aws:iam::123:role/x", "arn:aws:iam::123456789012:user/x", "arn:aws:iam::123456789012:role/x y"]) {
+    assert.throws(() => bedrockEnv({ ...f, role }), /AWS_BEDROCK_ROLE_ARN/, role);
+  }
+});
+
+test("identityTokens keeps the AWS token fresh only for an amazon-bedrock model, addressed to STS", async () => {
+  await withEnv({ ...VERTEX_ENV, ...BEDROCK_ENV }, () => {
+    assert.deepEqual(identityTokens("amazon-bedrock/global.amazon.ergo-1.0"), [{ file: "/t/aws-identity-token", audience: "sts.amazonaws.com" }]);
+    assert.deepEqual(identityTokens("openai/gpt-6.1-sol"), []);
+    assert.equal(identityTokens("google-vertex/gemini-4-neon").length, 1);
+  });
+});
+
+test("run records an amazon-bedrock model without its AWS federation as a credential failure", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "run-"));
+  await withEnv({}, () => run({ role: "scout", request: { repo: "o/r", pr: 1, diffLines: 1 }, outDir: dir, model: "amazon-bedrock/global.amazon.ergo-1.0", thinking: "high", timeoutMs: 1000 }));
+  assert.equal(JSON.parse(readFileSync(path.join(dir, "run.json"), "utf8")).error, "no model credential: AWS web identity federation for Bedrock is not configured");
 });
