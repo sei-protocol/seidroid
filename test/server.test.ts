@@ -164,7 +164,7 @@ test("publish records the review and the job's model runs in the metrics, and co
   try {
     const found = { ...submission, decision: "comment", non_blockers: ["tidy"], inline_comments: [{ path: "a.go", line: 3, side: "RIGHT", severity: "suggestion", body: "x" }, { path: "a.go", line: 4, side: "RIGHT", severity: "nit", body: "y" }] };
     const runs = [
-      { role: "scout", model: "openai/gpt-6.1-sol", submitted: true, error: "", durationMs: 30_000, turns: 3, input: 100, output: 20, cacheRead: 5, cacheWrite: 0, cost: 0.25, commands: 0, failedCommands: 0 },
+      { role: "scout", model: "openai/gpt-6.1-sol", thinking: "medium", submitted: true, error: "", durationMs: 30_000, turns: 3, input: 100, output: 20, cacheRead: 5, cacheWrite: 0, cost: 0.25, commands: 0, failedCommands: 0 },
       { role: "review", model: "anthropic/claude-opus-5{evil}", submitted: false, error: "timed out after 1200s", durationMs: 1_200_000, turns: 40, input: 1e12, output: 300, cacheRead: 0, cacheWrite: 50, cost: 3, commands: 5, failedCommands: 2 },
     ];
     await s.call("/publish", { pr: 7, head: HEAD, outcome: { submission: found }, runs, durationMs: 90_000, session: "unavailable" });
@@ -182,10 +182,10 @@ test("publish records the review and the job's model runs in the metrics, and co
       'seidroid_review_duration_seconds_sum{repo="sei-protocol/sei-chain",mode="shadow"} 90',
       'seidroid_findings_total{repo="sei-protocol/sei-chain",mode="shadow",severity="suggestion"} 2',
       'seidroid_findings_total{repo="sei-protocol/sei-chain",mode="shadow",severity="nit"} 0',
-      'seidroid_model_runs_total{repo="sei-protocol/sei-chain",role="scout",model="openai/gpt-6.1-sol",result="submitted"} 1',
-      'seidroid_model_runs_total{repo="sei-protocol/sei-chain",role="review",model="other",result="timeout"} 1',
-      'seidroid_model_tokens_total{repo="sei-protocol/sei-chain",role="review",model="other",kind="input"} 1000000000',
-      'seidroid_model_cost_usd_total{repo="sei-protocol/sei-chain",role="scout",model="openai/gpt-6.1-sol"} 0.25',
+      'seidroid_model_runs_total{repo="sei-protocol/sei-chain",role="scout",model="openai/gpt-6.1-sol",thinking="medium",result="submitted"} 1',
+      'seidroid_model_runs_total{repo="sei-protocol/sei-chain",role="review",model="other",thinking="",result="timeout"} 1',
+      'seidroid_model_tokens_total{repo="sei-protocol/sei-chain",role="review",model="other",thinking="",kind="input"} 1000000000',
+      'seidroid_model_cost_usd_total{repo="sei-protocol/sei-chain",role="scout",model="openai/gpt-6.1-sol",thinking="medium"} 0.25',
       'seidroid_shell_commands_total{repo="sei-protocol/sei-chain",role="review",result="failed"} 2',
       'seidroid_comparisons_total{repo="sei-protocol/sei-chain",v1="block",v2="pass"} 1',
       'seidroid_compared_findings_sum{repo="sei-protocol/sei-chain",reviewer="v1"} 2',
@@ -430,7 +430,7 @@ test("reply answers the asker's own comment in its thread, as the App", async ()
     const m = await s.metrics();
     assert.match(m, /seidroid_replies_total\{repo="sei-protocol\/sei-chain",answered="true"\} 1\n/);
     assert.match(m, /seidroid_replies_total\{repo="sei-protocol\/sei-chain",answered="unknown"\} 1\n/);
-    assert.match(m, /seidroid_model_runs_total\{repo="sei-protocol\/sei-chain",role="reply",model="m",result="submitted"\} 1\n/);
+    assert.match(m, /seidroid_model_runs_total\{repo="sei-protocol\/sei-chain",role="reply",model="m",thinking="",result="submitted"\} 1\n/);
     assert.deepEqual(posted.map(([where]) => where), ["conversation", "thread"]);
     assert.match(posted[0]![1], /^<!-- seidroid-reply -->\nBecause\.\n\n<sub>seidroid v2 · \[run\]\(https:\/\/github\.com\/sei-protocol\/sei-chain\/actions\/runs\/9\/attempts\/2\)<\/sub>$/);
     const refused: [unknown, Claims, number][] = [

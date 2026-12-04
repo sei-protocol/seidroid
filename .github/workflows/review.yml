@@ -89,12 +89,23 @@ on:
           Models, comma separated, that read the diff before the review. Empty runs none. A google-vertex scout
           runs only where the PLATFORM_CODE_AGENT_GCP_* variables configure GCP workload identity federation,
           and an amazon-bedrock scout only where PLATFORM_CODE_AGENT_AWS_BEDROCK_ROLE_ARN names the IAM role
-          it assumes; either is skipped with a notice elsewhere.
+          it assumes; either is skipped with a notice elsewhere. A model may end in `:<level>`, such as
+          google-vertex/gemini-4-neon:medium, to read at that thinking level rather than at thinking.
         type: string
         default: openai/gpt-6.1-sol,google-vertex/gemini-4-neon
       thinking:
+        description: >-
+          The thinking level of the review, replies and every scout that names none: off, minimal, low,
+          medium, high, xhigh or max.
         type: string
         default: high
+      scout-timeout-minutes:
+        description: >-
+          How long each scout may read. A scout still reading then is stopped and the review goes on with
+          the others' readings, saying a cross-check was cut off for time. Never more than the review may
+          take, half of timeout-minutes; warm gets no longer either.
+        type: number
+        default: 10
       extra-instructions:
         type: string
         default: ''
@@ -307,6 +318,7 @@ jobs:
           REVIEW_MODEL: ${{ inputs.review-model }}
           SCOUT_MODELS: ${{ inputs.scout-models }}
           THINKING: ${{ inputs.thinking }}
+          SCOUT_TIMEOUT_MINUTES: ${{ inputs.scout-timeout-minutes }}
           NITPICK: ${{ inputs.nitpick-label }}
           EXTRA: ${{ inputs.extra-instructions }}
           ASK: ${{ needs.guard.outputs.ask }}
@@ -324,7 +336,7 @@ jobs:
           --nitpick-label "$NITPICK" --extra-instructions="$EXTRA" --ask="$ASK"
           --home "$RUNNER_TEMP/seidroid-home" --prepare="$PREPARE" --warm="$WARM"
           --approve-on-success "$APPROVE" --require-verified-commits "$VERIFIED_COMMITS" --guidelines-file "$GUIDELINES" --private "$PRIVATE"
-          --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))"
+          --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))" --scout-timeout-minutes "$SCOUT_TIMEOUT_MINUTES"
       # Save only on pull_request (scoped to refs/pull/<N>/merge), never on comment events
       # whose github.ref is the default branch, after re-checking cache paths.
       - name: Validate cache paths

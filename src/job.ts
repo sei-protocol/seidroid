@@ -14,7 +14,7 @@ import { MARKER } from "./render.ts";
 import { hasSession, run, sha256, unavailable } from "./run.ts";
 import { bwrapArgs, canSandbox, type Jail } from "./sandbox.ts";
 import { QUESTION, type ReplySubmission } from "./reply.ts";
-import { carriesOn, crossCheck, crossChecks, readingOf, ScoutSubmission, settleByScouts, type ScoutRequest } from "./scout.ts";
+import { carriesOn, crossCheck, crossChecks, readingOf, ScoutSubmission, scoutModel, settleByScouts, type ScoutModel, type ScoutRequest } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { MAX_SESSION, pack, unpack } from "./session.ts";
 import { clip, guidelinesPath } from "./text.ts";
@@ -313,11 +313,12 @@ export const readAll = (got: ScoutSubmission | string, asked: number): got is Sc
  * other scout reads the whole diff. since says whether any reading built on an earlier one.
  * Each reading of everything a scout was asked to read is kept in sessionDir for the next push.
  * A model this job has no credential for is left out, with a notice, as if it were not listed.
+ * A scout still reading after timeoutMs is stopped, with a notice, and the others' readings go on.
  */
-export async function scout(o: { models: string[]; request: ScoutRequest; work: string; out: string; sessionDir?: string; base: string; head: string; thinking: string; timeoutMs: number; transcript: boolean }): Promise<{ readings: ScoutReading[]; since: boolean }> {
-  const models = o.models.filter((m) => {
-    const missing = unavailable(m);
-    if (missing) console.log(`::notice::scout ${m} is skipped: ${missing}`);
+export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; work: string; out: string; sessionDir?: string; base: string; head: string; timeoutMs: number; transcript: boolean; cli?: string }): Promise<{ readings: ScoutReading[]; since: boolean }> {
+  const models = o.models.filter(({ model }) => {
+    const missing = unavailable(model);
+    if (missing) console.log(`::notice::scout ${model} is skipped: ${missing}`);
     return !missing;
   });
   const last = lastScouted(o.sessionDir);
@@ -325,22 +326,32 @@ export async function scout(o: { models: string[]; request: ScoutRequest; work: 
   const plan = last ? scoutPlan(diff, last.base === o.base, o.request.diffLines) : "whole";
   if (plan === "since") writeFileSync(path.join(o.work, SINCE), diff!);
   const runs = await Promise.all(
-    models.map(async (model, i): Promise<{ got: ScoutSubmission | string; asked: number; since: boolean }> => {
+    models.map(async ({ model, thinking }, i): Promise<{ got: ScoutSubmission | string; asked: number; since: boolean }> => {
       const earlier = plan === "whole" ? undefined : last!.readings[model];
       if (earlier && plan === "keep") return { got: earlier, asked: earlier.read, since: true };
       const sinceLines = earlier && carriesOn(earlier.findings) ? Math.max(1, changedLines(diff!)) : undefined;
       const request = sinceLines === undefined ? o.request : { ...o.request, since: { lines: sinceLines, findings: earlier!.findings } };
       const dir = path.join(o.out, `scout-${i}`);
-      await run({ role: "scout", request, outDir: dir, model, thinking: o.thinking, timeoutMs: o.timeoutMs, transcript: o.transcript });
-      return { got: (submitted(dir) as ScoutSubmission | undefined) ?? failed(dir), asked: sinceLines ?? o.request.diffLines, since: sinceLines !== undefined };
+      await run({ role: "scout", request, outDir: dir, model, thinking, timeoutMs: o.timeoutMs, transcript: o.transcript, cli: o.cli });
+      const got = (submitted(dir) as ScoutSubmission | undefined) ?? failed(dir);
+      if (typeof got === "string" && got.startsWith("timed out")) console.log(`::notice::scout ${model} is cut off after ${o.timeoutMs / 1000}s; the review goes on without it`);
+      return { got, asked: sinceLines ?? o.request.diffLines, since: sinceLines !== undefined };
     }),
   );
   if (o.sessionDir) {
-    const readings = Object.fromEntries(models.flatMap((m, i) => (readAll(runs[i].got, runs[i].asked) ? [[m, runs[i].got]] : [])));
+    const readings = Object.fromEntries(models.flatMap(({ model }, i) => (readAll(runs[i].got, runs[i].asked) ? [[model, runs[i].got]] : [])));
     mkdirSync(o.sessionDir, { recursive: true });
     writeFileSync(path.join(o.sessionDir, SCOUTED), JSON.stringify({ head: o.head, base: o.base, readings }));
   }
   return { readings: models.map((_, i) => readingOf(crossCheck(i, models.length), runs[i].got)), since: runs.some((r) => r.since) };
+}
+
+/** scoutTimeout is how long each scout may read: scout-timeout-minutes, never more than the review's timeoutMs, which it is when unset. */
+export function scoutTimeout(minutes: string | undefined, timeoutMs: number): number {
+  if (!minutes) return timeoutMs;
+  const n = Number(minutes);
+  if (!(n > 0)) throw new Error(`scout-timeout-minutes must be a positive number of minutes, not ${minutes}`);
+  return Math.min(n * 60_000, timeoutMs);
 }
 
 /** keepsTranscripts is whether the runs keep their transcripts: only for a repository known to be private, since anyone can read a public one's artifacts. */
@@ -613,7 +624,10 @@ async function review(o: Record<string, string>): Promise<void> {
   const { diffLines, hasStandards, base } = lay(work, pull, guidelines);
   recordInputs(o.out, work, pull);
   const timeoutMs = Number(o["timeout-seconds"]) * 1000;
-  const shell = readyShell(o, work, { prepare: PREPARE_MS, warm: WARM_MS, by: Date.now() + timeoutMs });
+  const scouts = lines(o["scout-models"]).map((m) => scoutModel(m, o.thinking));
+  const scoutMs = scoutTimeout(o["scout-timeout-minutes"], timeoutMs);
+  // The review waits for the shell, so warm gets no longer than the scouts do.
+  const shell = readyShell(o, work, { prepare: PREPARE_MS, warm: WARM_MS, by: Date.now() + scoutMs });
   process.chdir(work);
   const transcript = keepsTranscripts(o);
 
@@ -624,15 +638,15 @@ async function review(o: Record<string, string>): Promise<void> {
   let outcome: unknown;
   // The session is kept even when the review fails, so readings already made carry on.
   try {
-    const { readings: scouts, since } = await scout({ models: lines(o["scout-models"]), request: { repo: `${owner}/${repo}`, pr, diffLines }, work, out: o.out, sessionDir, base, head: pull.head.sha, thinking: o.thinking, timeoutMs, transcript });
+    const { readings, since } = await scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript });
     // A request with text of its own goes to the review, the only role that reads it, and only readings of this head's whole diff settle one.
-    const settled = o.ask || since ? undefined : settleByScouts(scouts, diffLines);
+    const settled = o.ask || since ? undefined : settleByScouts(readings, diffLines);
     if (settled) {
-      outcome = { submission: settled, settledBy: crossChecks(scouts.length) };
+      outcome = { submission: settled, settledBy: crossChecks(readings.length) };
     } else {
       await shell.ready;
       const threads = await earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
-      const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, scouts, threads };
+      const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, scouts: readings, threads };
       const dir = path.join(o.out, "review");
       await run({ role: "review", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs, sessionDir, home: shell.home, transcript });
       const s = submitted(dir);
@@ -734,7 +748,7 @@ function cache(o: Record<string, string>): void {
 
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check",
 ];
 
 async function main(): Promise<void> {

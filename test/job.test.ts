@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { GitHub } from "../src/github.ts";
-import { besides, changedLines, changesSince, conversation, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, readAll, runsIn, saveSession, scout, scoutPlan, reviewedOf, service, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
+import { besides, changedLines, changesSince, conversation, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, service, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
 import { canSandbox } from "../src/sandbox.ts";
+import { reviewPrompt } from "../src/prompt.ts";
 import { MARKER } from "../src/render.ts";
 import { sha256 } from "../src/run.ts";
 import { guidelinesPath } from "../src/text.ts";
@@ -344,7 +345,7 @@ test("scout keeps a reading when nothing changed since it, and records the new h
   writeFileSync(path.join(sessionDir, "s.jsonl"), "{}\n");
   const reading = { read: 2, inert: false, findings: [{ file: "pr", line: 1, severity: "high" as const, detail: "wrong" }] };
   writeFileSync(path.join(sessionDir, "scouts.json"), JSON.stringify({ head: h.head, base: h.moved, readings: { "openai/m": reading, n: reading } }));
-  const got = await scout({ models: ["openai/m", "n"], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), sessionDir, base: h.moved, head: h.head, thinking: "high", timeoutMs: 1, transcript: false });
+  const got = await scout({ models: [{ model: "openai/m", thinking: "high" }, { model: "n", thinking: "high" }], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), sessionDir, base: h.moved, head: h.head, timeoutMs: 1, transcript: false });
   assert.equal(got.since, true);
   assert.deepEqual(got.readings, [{ name: "cross-check A", note: "", ...reading }, { name: "cross-check B", note: "", ...reading }]);
   assert.deepEqual(JSON.parse(readFileSync(path.join(sessionDir, "scouts.json"), "utf8")), { head: h.head, base: h.moved, readings: { "openai/m": reading, n: reading } });
@@ -359,7 +360,7 @@ test("scout leaves out a google-vertex or amazon-bedrock model the job has no fe
   const log = console.log;
   console.log = (m: string) => notices.push(m);
   try {
-    const got = await scout({ models: ["openai/m", "google-vertex/gemini-4-neon", "amazon-bedrock/global.amazon.ergo-1.0"], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), base: "b", head: "h", thinking: "high", timeoutMs: 1, transcript: false });
+    const got = await scout({ models: ["openai/m", "google-vertex/gemini-4-neon", "amazon-bedrock/global.amazon.ergo-1.0"].map((model) => ({ model, thinking: "high" })), request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), base: "b", head: "h", timeoutMs: 1, transcript: false });
     assert.deepEqual(got.readings.map((r) => r.name), ["the cross-check"]);
     assert.deepEqual(readdirSync(path.join(work, "out")), ["scout-0"]);
     assert.equal(JSON.parse(readFileSync(path.join(work, "out", "scout-0", "run.json"), "utf8")).model, "openai/m");
@@ -367,10 +368,51 @@ test("scout leaves out a google-vertex or amazon-bedrock model the job has no fe
     console.log = log;
     process.env = saved;
   }
-  assert.deepEqual(notices, [
+  assert.deepEqual(notices.filter((n) => n.includes("skipped")), [
     "::notice::scout google-vertex/gemini-4-neon is skipped: GCP workload identity federation for Vertex AI is not configured",
     "::notice::scout amazon-bedrock/global.amazon.ergo-1.0 is skipped: AWS web identity federation for Bedrock is not configured",
   ]);
+});
+
+test("scout cuts off a scout still reading after timeoutMs and goes on with the others, each at its thinking level", async () => {
+  const work = mkdtempSync(path.join(tmpdir(), "work-"));
+  const cli = path.join(work, "pi.mjs");
+  writeFileSync(cli, `import { writeFileSync } from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+writeFileSync(path.join(path.dirname(process.env.SEIDROID_OUT), "args.json"), JSON.stringify(args));
+if (args[args.indexOf("--model") + 1] === "openai/slow") setInterval(() => {}, 1000);
+else writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ read: 2, inert: true, findings: [] }));
+`);
+  const notices: string[] = [];
+  const log = console.log;
+  console.log = (m: string) => notices.push(m);
+  const started = Date.now();
+  let got;
+  try {
+    got = await scout({ models: [{ model: "openai/fast", thinking: "medium" }, { model: "openai/slow", thinking: "high" }], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), base: "b", head: "h", timeoutMs: 2000, transcript: false, cli });
+  } finally {
+    console.log = log;
+  }
+  assert.ok(Date.now() - started < 10_000);
+  assert.deepEqual(notices, ["::notice::scout openai/slow is cut off after 2s; the review goes on without it"]);
+  const runOf = (i: number) => JSON.parse(readFileSync(path.join(work, "out", `scout-${i}`, "run.json"), "utf8"));
+  assert.deepEqual([0, 1].map((i) => [runOf(i).thinking, runOf(i).submitted, runOf(i).error]), [["medium", true, ""], ["high", false, "timed out after 2s"]]);
+  const args = JSON.parse(readFileSync(path.join(work, "out", "scout-0", "args.json"), "utf8"));
+  assert.deepEqual(args.slice(args.indexOf("--model"), args.indexOf("--model") + 4), ["--model", "openai/fast", "--thinking", "medium"]);
+  assert.deepEqual(got.readings.map((r) => [r.name, r.note, r.read]), [["cross-check A", "", 2], ["cross-check B", "it was cut off for time before it finished its reading", 0]]);
+  const prompt = reviewPrompt({ repo: "o/r", pr: 7, diffLines: 2, hasTree: true, hasStandards: false, includeNits: false, scouts: got.readings, threads: [] });
+  assert.match(prompt, /cross-check B — no reading: it was cut off for time before it finished its reading/);
+  assert.doesNotMatch(prompt, /openai/);
+});
+
+test("scoutTimeout is scout-timeout-minutes within the review's time, which it is when unset", () => {
+  assert.equal(scoutTimeout("", 1_800_000), 1_800_000);
+  assert.equal(scoutTimeout(undefined, 1_800_000), 1_800_000);
+  assert.equal(scoutTimeout("10", 1_800_000), 600_000);
+  assert.equal(scoutTimeout("2.5", 1_800_000), 150_000);
+  assert.equal(scoutTimeout("45", 1_800_000), 1_800_000);
+  for (const bad of ["0", "-1", "ten"]) assert.throws(() => scoutTimeout(bad, 1_800_000), /scout-timeout-minutes must be a positive number/);
 });
 
 test("readsSince only for a change that is small next to a diff of at most FULL_READ_ABOVE lines", () => {

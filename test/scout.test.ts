@@ -1,13 +1,28 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { carriesOn, crossCheck, crossChecks, readingOf, scoutPrompt, settleByScouts } from "../src/scout.ts";
+import { carriesOn, crossCheck, crossChecks, readingOf, scoutModel, scoutPrompt, settleByScouts } from "../src/scout.ts";
 
 const inert = { read: 4, inert: true, findings: [] };
 
 test("readingOf turns a missing or unread submission into a note that names no model", () => {
   assert.equal(readingOf("the cross-check", "no model credential: openai/gpt-x").note, "it did not finish its reading");
+  assert.equal(readingOf("the cross-check", "timed out after 600s").note, "it was cut off for time before it finished its reading");
   assert.equal(readingOf("codex", { ...inert, read: 0 }).note, "it could not read the diff");
   assert.deepEqual(readingOf("codex", inert), { name: "codex", note: "", ...inert });
+});
+
+test("scoutModel reads a last :<level> as the scout's thinking level and leaves the rest of the id alone", () => {
+  for (const [entry, model, thinking] of [
+    ["openai/gpt-6.1-sol", "openai/gpt-6.1-sol", "high"],
+    ["google-vertex/gemini-4-neon:medium", "google-vertex/gemini-4-neon", "medium"],
+    ["amazon-bedrock/global.amazon.ergo-1.0", "amazon-bedrock/global.amazon.ergo-1.0", "high"],
+    ["amazon-bedrock/global.amazon.ergo-1.0:off", "amazon-bedrock/global.amazon.ergo-1.0", "off"],
+    ["amazon-bedrock/amazon.nova-2-lite-v1:0", "amazon-bedrock/amazon.nova-2-lite-v1:0", "high"],
+    ["amazon-bedrock/amazon.nova-2-lite-v1:0:xhigh", "amazon-bedrock/amazon.nova-2-lite-v1:0", "xhigh"],
+  ]) assert.deepEqual(scoutModel(entry, "high"), { model, thinking }, entry);
+  for (const entry of ["google-vertex/gemini-4-neon:hgih", "google-vertex/gemini-4-neon:Medium", "google-vertex/gemini-4-neon:", ":medium"]) {
+    assert.throws(() => scoutModel(entry, "high"), /names thinking level .*; use one of off, minimal, low, medium, high, xhigh, max/, entry);
+  }
 });
 
 test("crossCheck labels one scout alone and several by position", () => {
