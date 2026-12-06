@@ -92,7 +92,7 @@ on:
           it assumes; either is skipped with a notice elsewhere. A model may end in `:<level>`, such as
           google-vertex/gemini-4-neon:medium, to read at that thinking level rather than at thinking.
         type: string
-        default: openai/gpt-6.2-sol,google-vertex/gemini-4-hydrogen
+        default: openai/gpt-6.2-sol,google-vertex/gemini-4-hydrogen:medium
       thinking:
         description: >-
           The thinking level of the review, replies and every scout that names none: off, minimal, low,
