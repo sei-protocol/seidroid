@@ -1,10 +1,11 @@
-import { realpathSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { createBashToolDefinition, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, type ExtensionAPI, type ReadToolDetails } from "@earendil-works/pi-coding-agent";
 import { TREE } from "./prompt.ts";
 import { ReplySubmission } from "./reply.ts";
 import { commandTimeout, sandboxed } from "./sandbox.ts";
-import { ScoutSubmission } from "./scout.ts";
+import { ScoutFindings } from "./scout.ts";
+import { changes } from "./text.ts";
 import { ReviewSubmission } from "./verdict.ts";
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -18,7 +19,7 @@ const SUBMIT = {
   scout: {
     name: "submit_findings",
     description: "Submit your reading. Call it once, as your last action.",
-    parameters: ScoutSubmission,
+    parameters: ScoutFindings,
   },
   reply: {
     name: "submit_reply",
@@ -40,11 +41,23 @@ export function within(root: string, p: string): string | undefined {
 }
 
 /**
+ * shown is the range [from, to) of the 0-based lines of a file of total lines that one read call
+ * showed. A line too long for the read tool counts as shown: no tool a scout has shows more of it.
+ */
+export function shown(input: { offset?: unknown; limit?: unknown }, details: ReadToolDetails | undefined, total: number): [number, number] {
+  const from = typeof input.offset === "number" ? Math.max(0, Math.floor(input.offset) - 1) : 0;
+  const t = details?.truncation;
+  const n = t?.firstLineExceedsLimit ? 1 : t?.truncated ? t.outputLines : typeof input.limit === "number" ? input.limit : total;
+  return [from, Math.min(from + Math.max(0, n), total)];
+}
+
+/**
  * The seidroid extension gives the model one way to answer, the submit tool named by
  * SEIDROID_SUBMIT, which writes its validated arguments to SEIDROID_OUT and ends the run.
  * Every other tool is refused unless it only reads inside the working directory, or is bash
  * when SEIDROID_HOME names a home for it: then each command runs in a sandbox (see sandbox.ts),
- * for at most COMMAND_SECONDS.
+ * for at most COMMAND_SECONDS. A scout's submission carries read, the changed lines of the diff
+ * named by SEIDROID_DIFF that the read tool showed it, counted here rather than taken from the model.
  */
 export default function seidroid(pi: ExtensionAPI): void {
   const out = process.env.SEIDROID_OUT;
@@ -53,6 +66,21 @@ export default function seidroid(pi: ExtensionAPI): void {
   const tool = SUBMIT[kind as keyof typeof SUBMIT];
   const root = process.cwd();
   const home = process.env.SEIDROID_HOME;
+  const counted = kind === "scout" && process.env.SEIDROID_DIFF ? within(root, process.env.SEIDROID_DIFF) : undefined;
+  const changed = counted ? changes(readFileSync(counted, "utf8")) : [];
+  const seen = new Set<number>();
+  let reached = false;
+  if (counted) {
+    pi.on("tool_result", (event) => {
+      if (event.toolName !== "read" || event.isError || within(root, String(event.input.path ?? "")) !== counted) return undefined;
+      reached = true;
+      const [from, to] = shown(event.input, event.details as ReadToolDetails | undefined, changed.length);
+      for (let i = from; i < to; i++) if (changed[i]) seen.add(i);
+      return undefined;
+    });
+  }
+  // A diff with no changed lines, all renames say, counts as one line once read, as the job asks of it.
+  const read = () => (reached && seen.size === 0 && !changed.includes(true) ? 1 : seen.size);
 
   pi.on("tool_call", async (event) => {
     if (event.toolName === "bash" && home) {
@@ -85,7 +113,7 @@ export default function seidroid(pi: ExtensionAPI): void {
     description: tool.description,
     parameters: tool.parameters,
     async execute(_id, params) {
-      writeFileSync(out, JSON.stringify(params));
+      writeFileSync(out, JSON.stringify(kind === "scout" ? { ...(params as object), read: read() } : params));
       return { content: [{ type: "text", text: "Submitted." }], details: {}, terminate: true };
     },
   });

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -80,32 +80,39 @@ const chunk = (delta: object, finish_reason: string | null) => `data: ${JSON.str
 const sse = (res: ServerResponse, ...chunks: string[]) => res.writeHead(200, { "content-type": "text/event-stream" }).end(`${chunks.join("")}data: [DONE]\n\n`);
 const cutOff = (res: ServerResponse) => sse(res, chunk({ content: "Still reading" }, null), chunk({}, "length"));
 const submits = (res: ServerResponse) =>
-  sse(res, chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "submit_findings", arguments: JSON.stringify({ read: 1, inert: false, findings: [] }) } }] }, null), chunk({}, "tool_calls"));
+  sse(res, chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "submit_findings", arguments: JSON.stringify({ inert: false, findings: [] }) } }] }, null), chunk({}, "tool_calls"));
+const reads = (offset: number, limit: number) => (res: ServerResponse) =>
+  sse(res, chunk({ tool_calls: [{ index: 0, id: `read_${offset}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path: "pr.diff", offset, limit }) } }] }, null), chunk({}, "tool_calls"));
 const throttled = (res: ServerResponse) => res.writeHead(429, { "content-type": "application/json" }).end('{"error":{"message":"Resource exhausted","code":429}}');
 
-/** runAgainst runs role through run() against a fake OpenAI-compatible model answering with replies in turn, and returns its run.json and the requests the model saw. */
-async function runAgainst(role: "scout" | "review", replies: ((res: ServerResponse) => void)[]): Promise<{ got: Record<string, unknown>; bodies: Record<string, unknown>[] }> {
+/** runAgainst runs role through run(), in a directory holding a pr.diff of three changed lines, against a fake OpenAI-compatible model answering with replies in turn, and returns its run.json, its submission and the requests the model saw. */
+async function runAgainst(role: "scout" | "review", replies: ((res: ServerResponse) => void)[]): Promise<{ got: Record<string, unknown>; submission?: Record<string, unknown>; bodies: Record<string, unknown>[] }> {
   const model = await serve((_, n, res) => replies[Math.min(n, replies.length - 1)](res));
   const dir = mkdtempSync(path.join(tmpdir(), "settle-"));
   const agent = path.join(dir, "agent");
   mkdirSync(agent);
   writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { fake: { baseUrl: model.base, api: "openai-completions", apiKey: "fake", models: [{ id: "m" }] } } }));
   writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ retry: { baseDelayMs: 10 } }));
+  writeFileSync(path.join(dir, "pr.diff"), "@@ -1 +1,2 @@\n-a\n+b\n+c\n");
   const saved = { ...process.env };
+  const cwd = process.cwd();
   process.env.PI_CODING_AGENT_DIR = agent;
+  process.chdir(dir);
   try {
     await run({ role, request: { repo: "o/r", pr: 1, diffLines: 1, ...(role === "review" ? { hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] } : {}) }, outDir: path.join(dir, "out"), model: "fake/m", thinking: "high", timeoutMs: 60_000 });
   } finally {
     process.env = saved;
+    process.chdir(cwd);
     model.close();
   }
-  return { got: JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8")), bodies: model.bodies };
+  const submission = path.join(dir, "out", "submission.json");
+  return { got: JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8")), submission: existsSync(submission) ? JSON.parse(readFileSync(submission, "utf8")) : undefined, bodies: model.bodies };
 }
 
 test("a scout that stops without submitting is asked once to submit, and a scout that submitted is not", async () => {
   const recovered = await runAgainst("scout", [cutOff, submits]);
   assert.equal(recovered.bodies.length, 2);
-  assert.match(JSON.stringify(recovered.bodies[1].messages), /Call submit_findings now with what you have/);
+  assert.match(JSON.stringify(recovered.bodies[1].messages), /Call submit_findings now with the findings you are confident of/);
   assert.equal(recovered.got.submitted, true);
   assert.equal(recovered.got.error, "");
 
@@ -129,4 +136,10 @@ test("run.json carries no error for a request pi retried before the scout submit
   assert.equal(bodies.length, 2);
   assert.equal(got.submitted, true);
   assert.equal(got.error, "");
+});
+
+test("a scout's submission carries the changed lines pi's read tool showed it", async () => {
+  const { submission } = await runAgainst("scout", [reads(1, 2), reads(4, 9), submits]);
+  assert.deepEqual(submission, { inert: false, findings: [], read: 2 });
+  assert.equal((await runAgainst("scout", [submits])).submission?.read, 0);
 });

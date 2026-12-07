@@ -17,7 +17,7 @@ import { QUESTION, type ReplySubmission } from "./reply.ts";
 import { carriesOn, crossCheck, crossChecks, readingOf, ScoutSubmission, scoutModel, settleByScouts, type ScoutModel, type ScoutRequest } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { MAX_SESSION, pack, unpack } from "./session.ts";
-import { clip, guidelinesPath } from "./text.ts";
+import { changedLines, clip, guidelinesPath } from "./text.ts";
 
 /** Event is the part of a workflow run's trigger the guard reads. */
 export interface Event {
@@ -221,18 +221,6 @@ export async function service(url: string, route: string, body: unknown): Promis
 }
 
 const git = (dir: string, ...args: string[]): string => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
-
-/** changedLines counts the added and removed lines in a diff's hunks. */
-export function changedLines(diff: string): number {
-  let n = 0;
-  let hunk = false;
-  for (const l of diff.split("\n")) {
-    if (l.startsWith("diff --git ")) hunk = false;
-    else if (l.startsWith("@@")) hunk = true;
-    else if (hunk && (l[0] === "+" || l[0] === "-")) n++;
-  }
-  return n;
-}
 
 /** lay writes what the prompts name into work: the diff, the guidelines file at the base as the standards, and the pull request's intent. */
 function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diffLines: number; hasStandards: boolean; base: string } {

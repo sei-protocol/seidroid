@@ -16,3 +16,16 @@ export const guidelinesPath = (name: string | undefined): string =>
 
 /** byteLength is the length of s in UTF-8 bytes, the unit every budget here counts in. */
 export const byteLength = (s: string): number => Buffer.byteLength(s, "utf8");
+
+/** changes marks each line of a diff that a hunk adds or removes. */
+export function changes(diff: string): boolean[] {
+  let hunk = false;
+  return diff.split("\n").map((l) => {
+    if (l.startsWith("diff --git ")) hunk = false;
+    else if (l.startsWith("@@")) hunk = true;
+    return hunk && (l[0] === "+" || l[0] === "-");
+  });
+}
+
+/** changedLines counts the added and removed lines in a diff's hunks. */
+export const changedLines = (diff: string): number => changes(diff).filter(Boolean).length;

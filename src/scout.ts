@@ -7,7 +7,7 @@ import type { ReviewSubmission } from "./verdict.ts";
 
 export const ScoutSubmission = Type.Object(
   {
-    read: Type.Integer({ minimum: 0, description: "Line count of the diff you read; 0 if you never got it." }),
+    read: Type.Integer({ minimum: 0, description: "How many changed lines of the diff the read tool showed the scout, counted by seidroid." }),
     inert: Type.Boolean({
       description:
         "True only when every changed line is a comment no tool reads, documentation prose or whitespace. When in doubt, false.",
@@ -27,6 +27,9 @@ export const ScoutSubmission = Type.Object(
   { additionalProperties: false },
 );
 export type ScoutSubmission = Static<typeof ScoutSubmission>;
+
+/** ScoutFindings is what a scout submits: its submission without read, which seidroid counts itself. */
+export const ScoutFindings = Type.Omit(ScoutSubmission, ["read"]);
 
 export interface ScoutRequest {
   repo: string;
@@ -57,7 +60,7 @@ export function scoutPrompt(req: ScoutRequest): string {
   const step = req.since
     ? prose("scout-since", { earlier: earlier(req.since.findings), since: SINCE, sinceLines: req.since.lines, diff: DIFF, lines: req.diffLines })
     : prose("scout-diff", { diff: DIFF, lines: req.diffLines });
-  return prose("scout", { repo: req.repo, pr: req.pr, step, counted: req.since ? `${SINCE}'s` : "the diff's" });
+  return prose("scout", { repo: req.repo, pr: req.pr, step });
 }
 
 /** crossCheck is the public label of the scout at position i of n in scout-models; nothing posted names its model. */

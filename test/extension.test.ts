@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import seidroid, { within } from "../src/extension.ts";
+import seidroid, { shown, within } from "../src/extension.ts";
 import { canSandbox } from "../src/sandbox.ts";
+import type { ReadToolDetails } from "@earendil-works/pi-coding-agent";
 
 const root = mkdtempSync(path.join(tmpdir(), "seidroid-"));
 mkdirSync(path.join(root, "tree"));
@@ -75,4 +76,48 @@ test("with a home, bash is offered and runs in the sandbox", async () => {
   assert.match(text, /read=diff/);
   assert.match(text, /pr\.diff: Read-only file system/);
   assert.doesNotMatch(text, /SEIDROID_PROBE|SEIDROID_OUT/);
+});
+
+test("shown is the lines one read call showed, a line too long to show counting as shown", () => {
+  const truncation = (o: object) => ({ truncation: { truncated: true, firstLineExceedsLimit: false, outputLines: 0, ...o } }) as ReadToolDetails;
+  const cases: [object, ReadToolDetails | undefined, [number, number]][] = [
+    [{}, undefined, [0, 10]],
+    [{ offset: 4 }, undefined, [3, 10]],
+    [{ offset: 4, limit: 3 }, undefined, [3, 6]],
+    [{ offset: 8, limit: 50 }, undefined, [7, 10]],
+    [{ offset: 2 }, truncation({ outputLines: 5 }), [1, 6]],
+    [{ offset: 3, limit: 9 }, truncation({ firstLineExceedsLimit: true }), [2, 3]],
+  ];
+  for (const [input, details, want] of cases) assert.deepEqual(shown(input, details, 10), want, JSON.stringify(input));
+});
+
+test("a scout's submission carries the changed lines of the diff the read tool showed it", async () => {
+  type Handler = (e: Record<string, unknown>) => Promise<unknown> | unknown;
+  const handlers = new Map<string, Handler>();
+  let tool: { execute: (id: string, params: unknown) => Promise<unknown> } | undefined;
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-"));
+  writeFileSync(path.join(dir, "since.diff"), "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n+more\n");
+  writeFileSync(path.join(dir, "pr.diff"), "@@\n+other\n");
+  const out = path.join(dir, "submission.json");
+  const cwd = process.cwd();
+  Object.assign(process.env, { SEIDROID_OUT: out, SEIDROID_SUBMIT: "scout", SEIDROID_DIFF: "since.diff" });
+  process.chdir(dir);
+  try {
+    seidroid({ on: (name: string, h: Handler) => handlers.set(name, h), registerTool: (t: typeof tool) => (tool = t) } as never);
+  } finally {
+    process.chdir(cwd);
+    delete process.env.SEIDROID_DIFF;
+  }
+  const result = handlers.get("tool_result")!;
+  const read = (input: object, more: object = {}) => result({ toolName: "read", isError: false, input, details: undefined, ...more });
+  await read({ path: path.join(dir, "since.diff"), offset: 1, limit: 6 });
+  await read({ path: "since.diff", offset: 7, limit: 1 });
+  await read({ path: "since.diff", offset: 8 }, { isError: true });
+  await read({ path: "pr.diff" });
+  await result({ toolName: "grep", isError: false, input: { path: "since.diff" } });
+  await tool!.execute("1", { read: 99, inert: false, findings: [] });
+  assert.deepEqual(JSON.parse(readFileSync(out, "utf8")), { read: 2, inert: false, findings: [] });
+  await read({ path: "since.diff", offset: 8 });
+  await tool!.execute("2", { inert: false, findings: [] });
+  assert.equal(JSON.parse(readFileSync(out, "utf8")).read, 3);
 });
