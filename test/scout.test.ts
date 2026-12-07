@@ -51,19 +51,19 @@ test("settleByScouts approves only when every scout read an inert, clean diff", 
 });
 
 test("scoutPrompt points at the diff and the submit tool", () => {
-  const p = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10 });
+  const p = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30 });
   assert.match(p, /o\/r#3/);
-  assert.match(p, /pr\.diff in your working directory, 10 lines/);
+  assert.match(p, /pr\.diff in your working directory, 30 lines/);
   assert.match(p, /submit_findings/);
   assert.match(p, /build constraint/);
 });
 
 test("scoutPrompt with an earlier reading points at what changed and what it found then", () => {
-  const p = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, since: { lines: 4, findings: [{ file: "a.go", line: 5, severity: "high", detail: "x\ny" }] } });
-  assert.match(p, /since\.diff in your working directory, 4\s+lines/);
-  assert.match(p, /pr\.diff, 10\s+lines/);
+  const p = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30, since: { lines: 4, fileLines: 12, findings: [{ file: "a.go", line: 5, severity: "high", detail: "x\ny" }] } });
+  assert.match(p, /since\.diff in your working directory, 12\s+lines/);
+  assert.match(p, /pr\.diff, 30\s+lines/);
   assert.match(p, /^  high a\.go:5 — x y$/m);
-  assert.match(scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, since: { lines: 4, findings: [] } }), /^  \(nothing\)$/m);
+  assert.match(scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30, since: { lines: 4, fileLines: 12, findings: [] } }), /^  \(nothing\)$/m);
 });
 
 test("carriesOn lists every earlier finding or none", () => {

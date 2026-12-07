@@ -99,7 +99,7 @@ async function runAgainst(role: "scout" | "review", replies: ((res: ServerRespon
   process.env.PI_CODING_AGENT_DIR = agent;
   process.chdir(dir);
   try {
-    await run({ role, request: { repo: "o/r", pr: 1, diffLines: 1, ...(role === "review" ? { hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] } : {}) }, outDir: path.join(dir, "out"), model: "fake/m", thinking: "high", timeoutMs: 60_000 });
+    await run({ role, request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4, ...(role === "review" ? { hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] } : {}) }, outDir: path.join(dir, "out"), model: "fake/m", thinking: "high", timeoutMs: 60_000 });
   } finally {
     process.env = saved;
     process.chdir(cwd);

@@ -18,29 +18,26 @@ export const guidelinesPath = (name: string | undefined): string =>
 export const byteLength = (s: string): number => Buffer.byteLength(s, "utf8");
 
 /**
- * changes marks each line of a diff that a hunk adds or removes, and each line of a file's entry
- * that has no hunk, such as a mode change, rename or binary change, since those lines are its change.
+ * changes marks each line of a diff that changes something: each line a hunk adds or removes, and
+ * each line of a file's header that changes its mode, name or binary content, though not its
+ * `diff --git`, `index`, `---` or `+++` line.
  */
 export function changes(diff: string): boolean[] {
-  const lines = diff.split("\n");
-  const marks = lines.map(() => false);
-  let entry = -1;
-  let hunk = false;
-  const close = (end: number) => {
-    if (entry < 0 || hunk) return;
-    for (let i = entry; i < end; i++) marks[i] = lines[i] !== "";
-  };
-  lines.forEach((l, i) => {
-    if (l.startsWith("diff --git ")) {
-      close(i);
-      entry = i;
-      hunk = false;
-    } else if (l.startsWith("@@")) hunk = true;
-    else marks[i] = hunk && (l[0] === "+" || l[0] === "-");
+  let at: "none" | "header" | "hunk" = "none";
+  return diff.split("\n").map((l) => {
+    if (l.startsWith("diff --git ")) at = "header";
+    else if (l.startsWith("@@")) at = "hunk";
+    else if (at === "hunk") return l[0] === "+" || l[0] === "-";
+    else if (at === "header") return l !== "" && !/^(index |--- |\+\+\+ )/.test(l);
+    return false;
   });
-  close(lines.length);
-  return marks;
 }
+
+/** opaque is whether a diff line stands for a change no read of the diff shows: a binary file's. */
+export const opaque = (line: string): boolean => line.startsWith("Binary files ");
+
+/** lineCount is how many lines the read tool finds in text. */
+export const lineCount = (text: string): number => (text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0));
 
 /** changedLines counts the lines of a diff that changes marks. */
 export const changedLines = (diff: string): number => changes(diff).filter(Boolean).length;

@@ -35,8 +35,10 @@ export interface ScoutRequest {
   repo: string;
   pr: number;
   diffLines: number;
-  /** since is set when the scout read an earlier head: SINCE's changed lines and what it found then. */
-  since?: { lines: number; findings: readonly ScoutFinding[] };
+  /** fileLines is how many lines DIFF has, for the scout to read it in parts. */
+  fileLines: number;
+  /** since is set when the scout read an earlier head: SINCE's changed lines and lines, and what it found then. */
+  since?: { lines: number; fileLines: number; findings: readonly ScoutFinding[] };
 }
 
 const MAX_EARLIER = 25;
@@ -58,8 +60,8 @@ const earlier = (findings: readonly ScoutFinding[]): string =>
  */
 export function scoutPrompt(req: ScoutRequest): string {
   const step = req.since
-    ? prose("scout-since", { earlier: earlier(req.since.findings), since: SINCE, sinceLines: req.since.lines, diff: DIFF, lines: req.diffLines })
-    : prose("scout-diff", { diff: DIFF, lines: req.diffLines });
+    ? prose("scout-since", { earlier: earlier(req.since.findings), since: SINCE, sinceLines: req.since.fileLines, diff: DIFF, lines: req.fileLines })
+    : prose("scout-diff", { diff: DIFF, lines: req.fileLines });
   return prose("scout", { repo: req.repo, pr: req.pr, step });
 }
 

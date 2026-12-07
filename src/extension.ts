@@ -5,7 +5,7 @@ import { TREE } from "./prompt.ts";
 import { ReplySubmission } from "./reply.ts";
 import { commandTimeout, sandboxed } from "./sandbox.ts";
 import { ScoutFindings } from "./scout.ts";
-import { changes } from "./text.ts";
+import { changes, opaque } from "./text.ts";
 import { ReviewSubmission } from "./verdict.ts";
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -67,7 +67,11 @@ export default function seidroid(pi: ExtensionAPI): void {
   const root = process.cwd();
   const home = process.env.SEIDROID_HOME;
   const counted = kind === "scout" && process.env.SEIDROID_DIFF ? within(root, process.env.SEIDROID_DIFF) : undefined;
-  const changed = counted ? changes(readFileSync(counted, "utf8")) : [];
+  const text = counted ? readFileSync(counted, "utf8") : "";
+  const lines = text.split("\n");
+  // A binary file's change is counted in the diff's changed lines but can never be read, so a
+  // diff that has one is never read in full by a scout.
+  const changed = changes(text).map((c, i) => c && !opaque(lines[i]));
   const seen = new Set<number>();
   if (counted) {
     pi.on("tool_result", (event) => {

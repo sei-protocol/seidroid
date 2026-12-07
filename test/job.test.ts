@@ -8,7 +8,7 @@ import path from "node:path";
 import { test } from "node:test";
 import type { GitHub } from "../src/github.ts";
 import { besides, changesSince, conversation, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, service, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
-import { changedLines } from "../src/text.ts";
+import { changedLines, lineCount } from "../src/text.ts";
 import { canSandbox } from "../src/sandbox.ts";
 import { reviewPrompt } from "../src/prompt.ts";
 import { MARKER } from "../src/render.ts";
@@ -192,12 +192,13 @@ test("priorThreads keeps the finding threads a bot opened, with their replies", 
   assert.deepEqual(seen, [null, "c"]);
 });
 
-test("changedLines counts hunk lines and every line of an entry without a hunk, not other file headers", () => {
+test("changedLines counts hunk lines and the header lines that change a file's mode, name or binary content", () => {
   const diff = ["diff --git a/x b/x", "--- a/x", "+++ b/x", "@@ -1,2 +1,2 @@", " same", "-old", "+-- new", "diff --git a/y b/y", "--- /dev/null", "+++ b/y", "@@ -0,0 +1 @@", "+y", ""].join("\n");
   assert.equal(changedLines(diff), 3);
-  const metadata = ["diff --git a/m b/m", "old mode 100644", "new mode 100755", "diff --git a/a b/b", "similarity index 100%", "rename from a", "rename to b", "diff --git a/z b/z", "index 1..2 100644", "Binary files a/z and b/z differ", ""].join("\n");
-  assert.equal(changedLines(diff + metadata), 13);
+  const metadata = ["diff --git a/m b/m", "old mode 100644", "new mode 100755", "diff --git a/a b/b", "similarity index 100%", "rename from a", "rename to b", "diff --git a/z b/z", "index 1..2 100644", "Binary files a/z and b/z differ", "diff --git a/s b/s", "old mode 100644", "new mode 100755", "index 1..2", "--- a/s", "+++ b/s", "@@ -1 +1 @@", "-a", "+b", ""].join("\n");
+  assert.equal(changedLines(diff + metadata), 3 + 2 + 3 + 1 + 4);
   assert.equal(changedLines(""), 0);
+  assert.deepEqual(["", "a", "a\n", "a\nb"].map(lineCount), [0, 1, 1, 2]);
 });
 
 test("guidelinesPath keeps a plain path inside the repository and reads REVIEW.md otherwise", () => {
@@ -349,7 +350,7 @@ test("scout keeps a reading at the same thinking level when nothing changed sinc
   writeFileSync(path.join(sessionDir, "s.jsonl"), "{}\n");
   const reading = { read: 2, inert: false, findings: [{ file: "pr", line: 1, severity: "high" as const, detail: "wrong" }] };
   writeFileSync(path.join(sessionDir, "scouts.json"), JSON.stringify({ head: h.head, base: h.moved, readings: { "openai/m:high": reading, "n:high": reading } }));
-  const got = await scout({ models: [{ model: "openai/m", thinking: "high" }, { model: "n", thinking: "medium" }], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), sessionDir, base: h.moved, head: h.head, timeoutMs: 1, transcript: false });
+  const got = await scout({ models: [{ model: "openai/m", thinking: "high" }, { model: "n", thinking: "medium" }], request: { repo: "o/r", pr: 7, diffLines: 2, fileLines: 9 }, work, out: path.join(work, "out"), sessionDir, base: h.moved, head: h.head, timeoutMs: 1, transcript: false });
   assert.equal(got.since, true);
   assert.deepEqual(got.readings[0], { name: "cross-check A", note: "", ...reading });
   assert.equal(got.readings[1]!.read, 0);
@@ -365,7 +366,7 @@ test("scout leaves out a google-vertex or amazon-bedrock model the job has no fe
   const log = console.log;
   console.log = (m: string) => notices.push(m);
   try {
-    const got = await scout({ models: ["openai/m", "google-vertex/gemini-4-neon", "amazon-bedrock/global.amazon.ergo-1.0"].map((model) => ({ model, thinking: "high" })), request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), base: "b", head: "h", timeoutMs: 1, transcript: false });
+    const got = await scout({ models: ["openai/m", "google-vertex/gemini-4-neon", "amazon-bedrock/global.amazon.ergo-1.0"].map((model) => ({ model, thinking: "high" })), request: { repo: "o/r", pr: 7, diffLines: 2, fileLines: 9 }, work, out: path.join(work, "out"), base: "b", head: "h", timeoutMs: 1, transcript: false });
     assert.deepEqual(got.readings.map((r) => r.name), ["the cross-check"]);
     assert.deepEqual(readdirSync(path.join(work, "out")), ["scout-0"]);
     assert.equal(JSON.parse(readFileSync(path.join(work, "out", "scout-0", "run.json"), "utf8")).model, "openai/m");
@@ -395,7 +396,7 @@ else writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ read: 2, inert: tr
   const started = Date.now();
   let got;
   try {
-    got = await scout({ models: [{ model: "openai/fast", thinking: "medium" }, { model: "openai/slow", thinking: "high" }], request: { repo: "o/r", pr: 7, diffLines: 2 }, work, out: path.join(work, "out"), base: "b", head: "h", timeoutMs: 2000, transcript: false, cli });
+    got = await scout({ models: [{ model: "openai/fast", thinking: "medium" }, { model: "openai/slow", thinking: "high" }], request: { repo: "o/r", pr: 7, diffLines: 2, fileLines: 9 }, work, out: path.join(work, "out"), base: "b", head: "h", timeoutMs: 2000, transcript: false, cli });
   } finally {
     console.log = log;
   }

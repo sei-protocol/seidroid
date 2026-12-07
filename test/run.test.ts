@@ -76,7 +76,7 @@ test("run records a failed credential request in run.json without starting pi", 
     ACTIONS_ID_TOKEN_REQUEST_URL: "http://127.0.0.1:1/token?x=1",
     ACTIONS_ID_TOKEN_REQUEST_TOKEN: "bearer-held-by-the-runner",
   });
-  const request = { repo: "o/r", pr: 1, diffLines: 1 };
+  const request = { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4 };
   const second = path.join(dir, "second");
   try {
     await run({ role: "scout", request, outDir: dir, model: "m", thinking: "high", timeoutMs: 1000 });
@@ -224,7 +224,7 @@ test("identityTokens keeps the GCP token fresh only for a google-vertex model, a
 
 test("run records a google-vertex model without its GCP federation as a credential failure", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "run-"));
-  await withEnv({}, () => run({ role: "scout", request: { repo: "o/r", pr: 1, diffLines: 1 }, outDir: dir, model: "google-vertex/gemini-4-neon", thinking: "high", timeoutMs: 1000 }));
+  await withEnv({}, () => run({ role: "scout", request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4 }, outDir: dir, model: "google-vertex/gemini-4-neon", thinking: "high", timeoutMs: 1000 }));
   const got = JSON.parse(readFileSync(path.join(dir, "run.json"), "utf8"));
   assert.equal(got.model, "google-vertex/gemini-4-neon");
   assert.equal(got.exitCode, null);
@@ -293,6 +293,6 @@ test("identityTokens keeps the AWS token fresh only for an amazon-bedrock model,
 
 test("run records an amazon-bedrock model without its AWS federation as a credential failure", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "run-"));
-  await withEnv({}, () => run({ role: "scout", request: { repo: "o/r", pr: 1, diffLines: 1 }, outDir: dir, model: "amazon-bedrock/global.amazon.ergo-1.0", thinking: "high", timeoutMs: 1000 }));
+  await withEnv({}, () => run({ role: "scout", request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4 }, outDir: dir, model: "amazon-bedrock/global.amazon.ergo-1.0", thinking: "high", timeoutMs: 1000 }));
   assert.equal(JSON.parse(readFileSync(path.join(dir, "run.json"), "utf8")).error, "no model credential: AWS web identity federation for Bedrock is not configured");
 });

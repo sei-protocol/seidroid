@@ -17,7 +17,7 @@ import { QUESTION, type ReplySubmission } from "./reply.ts";
 import { carriesOn, crossCheck, crossChecks, readingOf, ScoutSubmission, scoutModel, settleByScouts, type ScoutModel, type ScoutRequest } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { MAX_SESSION, pack, unpack } from "./session.ts";
-import { changedLines, clip, guidelinesPath } from "./text.ts";
+import { changedLines, clip, guidelinesPath, lineCount } from "./text.ts";
 
 /** Event is the part of a workflow run's trigger the guard reads. */
 export interface Event {
@@ -223,7 +223,7 @@ export async function service(url: string, route: string, body: unknown): Promis
 const git = (dir: string, ...args: string[]): string => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
 
 /** lay writes what the prompts name into work: the diff, the guidelines file at the base as the standards, and the pull request's intent. */
-function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diffLines: number; hasStandards: boolean; base: string } {
+function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diffLines: number; fileLines: number; hasStandards: boolean; base: string } {
   const tree = path.join(work, TREE);
   const base = git(tree, "merge-base", pull.base.sha, pull.head.sha).trim();
   const diff = git(tree, "diff", "--no-ext-diff", `${base}..${pull.head.sha}`);
@@ -234,7 +234,7 @@ function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diffLines: nu
   } catch {}
   if (standards) writeFileSync(path.join(work, STANDARDS), standards);
   writeFileSync(path.join(work, INTENT), `# ${pull.title}\n\n${pull.body ?? ""}\n`);
-  return { diffLines: changedLines(diff), hasStandards: standards !== "", base };
+  return { diffLines: changedLines(diff), fileLines: lineCount(diff), hasStandards: standards !== "", base };
 }
 
 /** SCOUTED is the file in a review session that records what each scout last read. */
@@ -319,7 +319,7 @@ export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; wo
       const earlier = plan === "whole" ? undefined : last!.readings[`${model}:${thinking}`];
       if (earlier && plan === "keep") return { got: earlier, asked: earlier.read, since: true };
       const sinceLines = earlier && carriesOn(earlier.findings) ? Math.max(1, changedLines(diff!)) : undefined;
-      const request = sinceLines === undefined ? o.request : { ...o.request, since: { lines: sinceLines, findings: earlier!.findings } };
+      const request = sinceLines === undefined ? o.request : { ...o.request, since: { lines: sinceLines, fileLines: lineCount(diff!), findings: earlier!.findings } };
       const dir = path.join(o.out, `scout-${i}`);
       await run({ role: "scout", request, outDir: dir, model, thinking, timeoutMs: o.timeoutMs, transcript: o.transcript, cli: o.cli });
       const got = (submitted(dir) as ScoutSubmission | undefined) ?? failed(dir);
@@ -610,7 +610,7 @@ async function review(o: Record<string, string>): Promise<void> {
   const work = path.resolve(o.work);
   const guidelines = guidelinesPath(o["guidelines-file"]);
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
-  const { diffLines, hasStandards, base } = lay(work, pull, guidelines);
+  const { diffLines, fileLines, hasStandards, base } = lay(work, pull, guidelines);
   recordInputs(o.out, work, pull);
   const timeoutMs = Number(o["timeout-seconds"]) * 1000;
   const scouts = lines(o["scout-models"]).map((m) => scoutModel(m, o.thinking));
@@ -627,7 +627,7 @@ async function review(o: Record<string, string>): Promise<void> {
   let outcome: unknown;
   // The session is kept even when the review fails, so readings already made carry on.
   try {
-    const { readings, since } = await scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript });
+    const { readings, since } = await scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript });
     // A request with text of its own goes to the review, the only role that reads it, and only readings of this head's whole diff settle one.
     const settled = o.ask || since ? undefined : settleByScouts(readings, diffLines);
     if (settled) {
