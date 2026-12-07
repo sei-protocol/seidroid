@@ -78,15 +78,16 @@ test("with a home, bash is offered and runs in the sandbox", async () => {
   assert.doesNotMatch(text, /SEIDROID_PROBE|SEIDROID_OUT/);
 });
 
-test("shown is the lines one read call showed, a line too long to show counting as shown", () => {
+test("shown is the lines one read call showed, none when the first is too long to show", () => {
   const truncation = (o: object) => ({ truncation: { truncated: true, firstLineExceedsLimit: false, outputLines: 0, ...o } }) as ReadToolDetails;
   const cases: [object, ReadToolDetails | undefined, [number, number]][] = [
     [{}, undefined, [0, 10]],
     [{ offset: 4 }, undefined, [3, 10]],
     [{ offset: 4, limit: 3 }, undefined, [3, 6]],
     [{ offset: 8, limit: 50 }, undefined, [7, 10]],
+    [{ limit: 2.5 }, undefined, [0, 2]],
     [{ offset: 2 }, truncation({ outputLines: 5 }), [1, 6]],
-    [{ offset: 3, limit: 9 }, truncation({ firstLineExceedsLimit: true }), [2, 3]],
+    [{ offset: 3, limit: 9 }, truncation({ firstLineExceedsLimit: true }), [2, 2]],
   ];
   for (const [input, details, want] of cases) assert.deepEqual(shown(input, details, 10), want, JSON.stringify(input));
 });

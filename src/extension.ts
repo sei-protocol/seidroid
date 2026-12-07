@@ -42,12 +42,12 @@ export function within(root: string, p: string): string | undefined {
 
 /**
  * shown is the range [from, to) of the 0-based lines of a file of total lines that one read call
- * showed. A line too long for the read tool counts as shown: no tool a scout has shows more of it.
+ * showed. A line too long for the read tool is not shown: pi returns only a notice of its size.
  */
 export function shown(input: { offset?: unknown; limit?: unknown }, details: ReadToolDetails | undefined, total: number): [number, number] {
   const from = typeof input.offset === "number" ? Math.max(0, Math.floor(input.offset) - 1) : 0;
   const t = details?.truncation;
-  const n = t?.firstLineExceedsLimit ? 1 : t?.truncated ? t.outputLines : typeof input.limit === "number" ? input.limit : total;
+  const n = t?.firstLineExceedsLimit ? 0 : t?.truncated ? t.outputLines : typeof input.limit === "number" ? Math.floor(input.limit) : total;
   return [from, Math.min(from + Math.max(0, n), total)];
 }
 
