@@ -91,13 +91,13 @@ test("shown is the lines one read call showed, a line too long to show counting 
   for (const [input, details, want] of cases) assert.deepEqual(shown(input, details, 10), want, JSON.stringify(input));
 });
 
-test("a scout's submission carries the changed lines of the diff the read tool showed it", async () => {
+/** scoutOn loads the extension as a scout counting its reads of since.diff in a directory holding files, and returns how to report a read and to submit. */
+function scoutOn(files: Record<string, string>) {
   type Handler = (e: Record<string, unknown>) => Promise<unknown> | unknown;
   const handlers = new Map<string, Handler>();
   let tool: { execute: (id: string, params: unknown) => Promise<unknown> } | undefined;
   const dir = mkdtempSync(path.join(tmpdir(), "scout-"));
-  writeFileSync(path.join(dir, "since.diff"), "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n+more\n");
-  writeFileSync(path.join(dir, "pr.diff"), "@@\n+other\n");
+  for (const [name, text] of Object.entries(files)) writeFileSync(path.join(dir, name), text);
   const out = path.join(dir, "submission.json");
   const cwd = process.cwd();
   Object.assign(process.env, { SEIDROID_OUT: out, SEIDROID_SUBMIT: "scout", SEIDROID_DIFF: "since.diff" });
@@ -109,15 +109,33 @@ test("a scout's submission carries the changed lines of the diff the read tool s
     delete process.env.SEIDROID_DIFF;
   }
   const result = handlers.get("tool_result")!;
-  const read = (input: object, more: object = {}) => result({ toolName: "read", isError: false, input, details: undefined, ...more });
+  return {
+    dir,
+    result,
+    read: (input: object, more: object = {}) => result({ toolName: "read", isError: false, input, details: undefined, ...more }),
+    submit: async (params: object) => (await tool!.execute("1", params), JSON.parse(readFileSync(out, "utf8"))),
+  };
+}
+
+test("a scout's submission carries the changed lines of the diff the read tool showed it", async () => {
+  const { dir, result, read, submit } = scoutOn({
+    "since.diff": "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n+more\n",
+    "pr.diff": "@@\n+other\n",
+  });
   await read({ path: path.join(dir, "since.diff"), offset: 1, limit: 6 });
   await read({ path: "since.diff", offset: 7, limit: 1 });
   await read({ path: "since.diff", offset: 8 }, { isError: true });
   await read({ path: "pr.diff" });
   await result({ toolName: "grep", isError: false, input: { path: "since.diff" } });
-  await tool!.execute("1", { read: 99, inert: false, findings: [] });
-  assert.deepEqual(JSON.parse(readFileSync(out, "utf8")), { read: 2, inert: false, findings: [] });
+  assert.deepEqual(await submit({ read: 99, inert: false, findings: [] }), { read: 2, inert: false, findings: [] });
   await read({ path: "since.diff", offset: 8 });
-  await tool!.execute("2", { inert: false, findings: [] });
-  assert.equal(JSON.parse(readFileSync(out, "utf8")).read, 3);
+  assert.equal((await submit({ inert: false, findings: [] })).read, 3);
+});
+
+test("a diff with no changed lines counts as one line read only once all of it was shown", async () => {
+  const { read, submit } = scoutOn({ "since.diff": "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n" });
+  await read({ path: "since.diff", limit: 1 });
+  assert.equal((await submit({ inert: false, findings: [] })).read, 0);
+  await read({ path: "since.diff", offset: 2 });
+  assert.equal((await submit({ inert: false, findings: [] })).read, 1);
 });
