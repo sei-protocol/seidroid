@@ -33,8 +33,7 @@ point at is not a finding.
 
 Finish by calling submit_findings once, with one entry per observation.
 Severity is high, medium or low. Report no decision — merging these into a
-verdict is not your job. read is {{counted}} line count, not an estimate: it is
-how the review after you tells a clean reading from a failed one.
+verdict is not your job.
 
 inert is true only when every changed line is a comment, documentation prose
 (Markdown, plain text) or whitespace, so that nothing a machine executes, parses

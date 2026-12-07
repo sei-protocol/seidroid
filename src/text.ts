@@ -16,3 +16,28 @@ export const guidelinesPath = (name: string | undefined): string =>
 
 /** byteLength is the length of s in UTF-8 bytes, the unit every budget here counts in. */
 export const byteLength = (s: string): number => Buffer.byteLength(s, "utf8");
+
+/**
+ * changes marks each line of a diff that changes something: each line a hunk adds or removes, and
+ * each line of a file's header that changes its mode, name or binary content, though not its
+ * `diff --git`, `index`, `---` or `+++` line.
+ */
+export function changes(diff: string): boolean[] {
+  let at: "none" | "header" | "hunk" = "none";
+  return diff.split("\n").map((l) => {
+    if (l.startsWith("diff --git ")) at = "header";
+    else if (l.startsWith("@@")) at = "hunk";
+    else if (at === "hunk") return l[0] === "+" || l[0] === "-";
+    else if (at === "header") return l !== "" && !/^(index |--- |\+\+\+ )/.test(l);
+    return false;
+  });
+}
+
+/** opaque is whether a diff line stands for a change no read of the diff shows: a binary file's. */
+export const opaque = (line: string): boolean => line.startsWith("Binary files ");
+
+/** lineCount is how many lines the read tool finds in text. */
+export const lineCount = (text: string): number => (text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0));
+
+/** changedLines counts the lines of a diff that changes marks. */
+export const changedLines = (diff: string): number => changes(diff).filter(Boolean).length;

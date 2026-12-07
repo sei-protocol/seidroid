@@ -13,7 +13,7 @@ the changes touch, call or depend on, and the parts each earlier finding is
 about. The diffs are all you get: there is no checkout here, so read the hunks
 and their context lines closely rather than looking for the files around them.
 
-If {{since}} cannot be read, submit with read set to 0. Do not report from the
+If {{since}} cannot be read, submit no findings. Do not report from the
 title, the description or a list of file names.
 
 Your report replaces the earlier one. Keep each earlier finding that still

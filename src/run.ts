@@ -4,7 +4,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { followUpPrompt, reviewPrompt, type Request } from "./prompt.ts";
+import { DIFF, followUpPrompt, reviewPrompt, SINCE, type Request } from "./prompt.ts";
 import { replyPrompt, type ReplyRequest } from "./reply.ts";
 import { scoutPrompt, type ScoutRequest } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
@@ -302,9 +302,9 @@ function promptFor(role: Role, request: unknown, sessionDir?: string): string {
   return sessionDir && hasSession(sessionDir) ? followUpPrompt(request as Request) : reviewPrompt(request as Request);
 }
 
-/** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus an amazon-bedrock model's AWS federation. */
-export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string }): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, SEIDROID_THINKING: o.thinking, ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
+/** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus the diff a scout's reading is counted on and an amazon-bedrock model's AWS federation. */
+export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string; diff?: string }): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, SEIDROID_THINKING: o.thinking, ...(o.diff ? { SEIDROID_DIFF: o.diff } : {}), ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
   for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV]) delete env[k];
   if (!o.model.startsWith(BEDROCK)) return env;
   const bedrock = bedrockFederation();
@@ -333,7 +333,8 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
 
   let stopRefresh: () => void;
   try {
-    env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home });
+    const diff = o.role === "scout" ? ((o.request as ScoutRequest).since ? SINCE : DIFF) : undefined;
+    env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home, diff });
     if (o.model.startsWith("openai/")) {
       const token = await openAIAccessToken();
       if (token) env.OPENAI_API_KEY = token;
