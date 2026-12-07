@@ -133,10 +133,10 @@ test("a scout's submission carries the changed lines of the diff the read tool s
   assert.equal((await submit({ inert: false, findings: [] })).read, 3);
 });
 
-test("a diff with no changed lines counts as one line read only once all of it was shown", async () => {
+test("a scout reads a file's entry without a hunk only by reading every line of it", async () => {
   const { read, submit } = scoutOn({ "since.diff": "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n" });
   await read({ path: "since.diff", limit: 1 });
-  assert.equal((await submit({ inert: false, findings: [] })).read, 0);
-  await read({ path: "since.diff", offset: 2 });
   assert.equal((await submit({ inert: false, findings: [] })).read, 1);
+  await read({ path: "since.diff", offset: 2 });
+  assert.equal((await submit({ inert: false, findings: [] })).read, 3);
 });

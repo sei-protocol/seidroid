@@ -67,25 +67,16 @@ export default function seidroid(pi: ExtensionAPI): void {
   const root = process.cwd();
   const home = process.env.SEIDROID_HOME;
   const counted = kind === "scout" && process.env.SEIDROID_DIFF ? within(root, process.env.SEIDROID_DIFF) : undefined;
-  const text = counted ? readFileSync(counted, "utf8") : "";
-  const changed = changes(text);
-  // A diff with no changed lines, all renames or mode changes say, counts as the one line the job
-  // asks of it once every line of it was shown.
-  const bare = !changed.includes(true);
-  const needed = bare ? text.split("\n").map((l) => l !== "") : changed;
-  const total = needed.filter(Boolean).length;
+  const changed = counted ? changes(readFileSync(counted, "utf8")) : [];
   const seen = new Set<number>();
-  let reached = false;
   if (counted) {
     pi.on("tool_result", (event) => {
       if (event.toolName !== "read" || event.isError || within(root, String(event.input.path ?? "")) !== counted) return undefined;
-      reached = true;
-      const [from, to] = shown(event.input, event.details as ReadToolDetails | undefined, needed.length);
-      for (let i = from; i < to; i++) if (needed[i]) seen.add(i);
+      const [from, to] = shown(event.input, event.details as ReadToolDetails | undefined, changed.length);
+      for (let i = from; i < to; i++) if (changed[i]) seen.add(i);
       return undefined;
     });
   }
-  const read = () => (bare ? (reached && seen.size === total ? 1 : 0) : seen.size);
 
   pi.on("tool_call", async (event) => {
     if (event.toolName === "bash" && home) {
@@ -118,7 +109,7 @@ export default function seidroid(pi: ExtensionAPI): void {
     description: tool.description,
     parameters: tool.parameters,
     async execute(_id, params) {
-      writeFileSync(out, JSON.stringify(kind === "scout" ? { ...(params as object), read: read() } : params));
+      writeFileSync(out, JSON.stringify(kind === "scout" ? { ...(params as object), read: seen.size } : params));
       return { content: [{ type: "text", text: "Submitted." }], details: {}, terminate: true };
     },
   });

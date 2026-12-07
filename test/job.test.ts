@@ -192,9 +192,12 @@ test("priorThreads keeps the finding threads a bot opened, with their replies", 
   assert.deepEqual(seen, [null, "c"]);
 });
 
-test("changedLines counts hunk lines, not file headers", () => {
+test("changedLines counts hunk lines and every line of an entry without a hunk, not other file headers", () => {
   const diff = ["diff --git a/x b/x", "--- a/x", "+++ b/x", "@@ -1,2 +1,2 @@", " same", "-old", "+-- new", "diff --git a/y b/y", "--- /dev/null", "+++ b/y", "@@ -0,0 +1 @@", "+y", ""].join("\n");
   assert.equal(changedLines(diff), 3);
+  const metadata = ["diff --git a/m b/m", "old mode 100644", "new mode 100755", "diff --git a/a b/b", "similarity index 100%", "rename from a", "rename to b", "diff --git a/z b/z", "index 1..2 100644", "Binary files a/z and b/z differ", ""].join("\n");
+  assert.equal(changedLines(diff + metadata), 13);
+  assert.equal(changedLines(""), 0);
 });
 
 test("guidelinesPath keeps a plain path inside the repository and reads REVIEW.md otherwise", () => {
@@ -428,7 +431,7 @@ test("scoutPlan builds on a reading only on the same base", () => {
   const rename = "diff --git a/x b/y\nold mode 100644\nnew mode 100755\nsimilarity index 100%\nrename from x\nrename to y\n";
   const edit = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
   for (const [diff, sameBase, want] of [[undefined, true, "whole"], ["", true, "keep"], ["", false, "whole"], [rename, true, "since"], [edit, true, "since"], [edit, false, "whole"], [edit.repeat(30), true, "whole"]] as const) {
-    assert.equal(scoutPlan(diff, sameBase, 10), want, `${JSON.stringify(diff)?.slice(0, 20)} sameBase=${sameBase}`);
+    assert.equal(scoutPlan(diff, sameBase, 40), want, `${JSON.stringify(diff)?.slice(0, 20)} sameBase=${sameBase}`);
   }
   assert.equal(scoutPlan("", true, FULL_READ_ABOVE + 1), "keep");
   assert.equal(scoutPlan(edit, true, FULL_READ_ABOVE + 1), "whole");
