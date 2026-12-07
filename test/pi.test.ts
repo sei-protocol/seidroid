@@ -25,7 +25,7 @@ async function serve(reply: (body: Record<string, unknown>, n: number, res: Serv
   return { base: `http://127.0.0.1:${(server.address() as { port: number }).port}`, bodies, close: () => server.close() };
 }
 
-test("ergoPayload caps Ergo's output and sends its effort nested, without the sampling fields Ergo rejects", () => {
+test("ergoPayload caps Ergo's output and sends its effort as reasoning_config, without the sampling fields Ergo rejects", () => {
   const built = {
     modelId: "global.amazon.ergo-1.0",
     messages: [{ role: "user", content: [{ text: "hi" }] }],
@@ -36,9 +36,9 @@ test("ergoPayload caps Ergo's output and sends its effort nested, without the sa
     modelId: "global.amazon.ergo-1.0",
     messages: built.messages,
     inferenceConfig: { maxTokens: MAX_OUTPUT },
-    additionalModelRequestFields: { other: 1, reasoning: { effort: "high" } },
+    additionalModelRequestFields: { other: 1, reasoning_config: "high" },
   });
-  const effort = (level: string, modelId = "us.amazon.ergo-1.0") => (ergoPayload({ modelId }, level)?.additionalModelRequestFields as { reasoning: { effort: string } }).reasoning.effort;
+  const effort = (level: string, modelId = "us.amazon.ergo-1.0") => (ergoPayload({ modelId }, level)?.additionalModelRequestFields as { reasoning_config: string }).reasoning_config;
   for (const [level, want] of [["off", "low"], ["minimal", "low"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"], ["", "medium"], ["constructor", "medium"]]) {
     assert.equal(effort(level), want, level);
   }
@@ -69,7 +69,7 @@ test("pi sends Ergo the request ergoPayload builds, through seidroid's arguments
       await new Promise((r) => child.on("close", r));
       const { messages, system, toolConfig, ...rest } = bedrock.bodies.pop()!;
       assert.ok(messages && system && toolConfig, model);
-      assert.deepEqual(rest, { inferenceConfig: { maxTokens: MAX_OUTPUT }, additionalModelRequestFields: { reasoning: { effort } } }, model);
+      assert.deepEqual(rest, { inferenceConfig: { maxTokens: MAX_OUTPUT }, additionalModelRequestFields: { reasoning_config: effort } }, model);
     }
   } finally {
     bedrock.close();

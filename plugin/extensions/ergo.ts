@@ -17,8 +17,8 @@ interface Converse {
 
 /**
  * ergoPayload is the Converse request pi built for an Ergo model, with its output capped at
- * MAX_OUTPUT and the effort of level as the nested reasoning.effort Ergo reads; undefined for
- * any other request. Only maxTokens is kept of inferenceConfig: Ergo rejects temperature, topP
+ * MAX_OUTPUT and the effort of level as the reasoning_config Converse reads for Ergo; undefined
+ * for any other request. Only maxTokens is kept of inferenceConfig: Ergo rejects temperature, topP
  * and stopSequences. An unknown level gets Ergo's default, medium.
  */
 export function ergoPayload(payload: unknown, level: string): Converse | undefined {
@@ -26,7 +26,7 @@ export function ergoPayload(payload: unknown, level: string): Converse | undefin
   if (typeof p?.modelId !== "string" || !ERGO.has(p.modelId)) return undefined;
   const maxTokens = Math.min(p.inferenceConfig?.maxTokens ?? MAX_OUTPUT, MAX_OUTPUT);
   const { reasoning_effort: _, ...fields } = p.additionalModelRequestFields ?? {};
-  return { ...p, inferenceConfig: { maxTokens }, additionalModelRequestFields: { ...fields, reasoning: { effort: EFFORT.get(level) ?? "medium" } } };
+  return { ...p, inferenceConfig: { maxTokens }, additionalModelRequestFields: { ...fields, reasoning_config: EFFORT.get(level) ?? "medium" } };
 }
 
 /**
