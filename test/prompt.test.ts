@@ -106,3 +106,41 @@ test("the checklist asks for the callee's ordering requirement when a call moves
     assert.ok(p.includes(want), want);
   }
 });
+
+test("action pin verification results appear in review and follow-up prompts and are omitted when empty", () => {
+  assert.doesNotMatch(reviewPrompt(req()), /GitHub Actions SHA pin/);
+  assert.doesNotMatch(reviewPrompt(req({ actionPins: { pins: [], omitted: 0 } })), /GitHub Actions SHA pin/);
+  const sha = "11d5960a326750d5838078e36cf38b85af677262";
+  const actionPins = {
+    pins: [
+      {
+        repo: "actions/checkout",
+        sha,
+        ref: "v4.4.0\nforged",
+        status: "verified" as const,
+        detail: "matches refs/tags/v4.4.0",
+        locations: [
+          { file: ".github/workflows/ci.yml", line: 10 },
+          { file: ".github/workflows/ci.yml", line: 20 },
+          { file: ".github/workflows/ci.yml", line: 30 },
+          { file: ".github/workflows/ci.yml", line: 40 },
+        ],
+      },
+      {
+        repo: "dtolnay/rust-toolchain",
+        sha,
+        ref: "master",
+        status: "mismatch" as const,
+        detail: "refs/heads/master resolves to aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        locations: [{ file: ".github/workflows/ci.yml", line: 12 }],
+      },
+    ],
+    omitted: 2,
+  };
+  for (const p of [reviewPrompt(req({ actionPins })), followUpPrompt(req({ actionPins }))]) {
+    assert.match(p, /checked each added GitHub Actions SHA pin/);
+    assert.match(p, /  verified actions\/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\.4\.0 forged \(tree\/\.github\/workflows\/ci\.yml:10, tree\/\.github\/workflows\/ci\.yml:20, tree\/\.github\/workflows\/ci\.yml:30 \(\+1 more\)\) — matches refs\/tags\/v4\.4\.0/);
+    assert.match(p, /  mismatch dtolnay\/rust-toolchain@11d5960a326750d5838078e36cf38b85af677262 # master \(tree\/\.github\/workflows\/ci\.yml:12\) — refs\/heads\/master resolves to/);
+    assert.match(p, /  \(2 additional pin\(s\) were not checked, past the 30-pin cap\)/);
+  }
+});

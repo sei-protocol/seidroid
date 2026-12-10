@@ -9,6 +9,7 @@ import { Value } from "typebox/value";
 import { cacheConfig, cacheTar, resolveCachePaths } from "./cache.ts";
 import { all, client, type GitHub } from "./github.ts";
 import type { PriorThread } from "./history.ts";
+import { verifyActionPins } from "./pins.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
 import { MARKER } from "./render.ts";
 import { hasSession, run, sha256, unavailable } from "./run.ts";
@@ -223,7 +224,7 @@ export async function service(url: string, route: string, body: unknown): Promis
 const git = (dir: string, ...args: string[]): string => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
 
 /** lay writes what the prompts name into work: the diff, the guidelines file at the base as the standards, and the pull request's intent. */
-function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diffLines: number; fileLines: number; hasStandards: boolean; base: string } {
+function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: string; diffLines: number; fileLines: number; hasStandards: boolean; base: string } {
   const tree = path.join(work, TREE);
   const base = git(tree, "merge-base", pull.base.sha, pull.head.sha).trim();
   const diff = git(tree, "diff", "--no-ext-diff", `${base}..${pull.head.sha}`);
@@ -234,7 +235,7 @@ function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diffLines: nu
   } catch {}
   if (standards) writeFileSync(path.join(work, STANDARDS), standards);
   writeFileSync(path.join(work, INTENT), `# ${pull.title}\n\n${pull.body ?? ""}\n`);
-  return { diffLines: changedLines(diff), fileLines: lineCount(diff), hasStandards: standards !== "", base };
+  return { diff, diffLines: changedLines(diff), fileLines: lineCount(diff), hasStandards: standards !== "", base };
 }
 
 /** SCOUTED is the file in a review session that records what each scout last read. */
@@ -610,7 +611,7 @@ async function review(o: Record<string, string>): Promise<void> {
   const work = path.resolve(o.work);
   const guidelines = guidelinesPath(o["guidelines-file"]);
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
-  const { diffLines, fileLines, hasStandards, base } = lay(work, pull, guidelines);
+  const { diff, diffLines, fileLines, hasStandards, base } = lay(work, pull, guidelines);
   recordInputs(o.out, work, pull);
   const timeoutMs = Number(o["timeout-seconds"]) * 1000;
   const scouts = lines(o["scout-models"]).map((m) => scoutModel(m, o.thinking));
@@ -627,15 +628,17 @@ async function review(o: Record<string, string>): Promise<void> {
   let outcome: unknown;
   // The session is kept even when the review fails, so readings already made carry on.
   try {
+    const actionPins = await verifyActionPins(diff);
     const { readings, since } = await scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript });
-    // A request with text of its own goes to the review, the only role that reads it, and only readings of this head's whole diff settle one.
-    const settled = o.ask || since ? undefined : settleByScouts(readings, diffLines);
+    // A request with text of its own or checked action pins goes to the review, the only role that reads them, and only readings of this head's whole diff settle one.
+    const hasPins = actionPins.pins.length > 0 || actionPins.omitted > 0;
+    const settled = o.ask || since || hasPins ? undefined : settleByScouts(readings, diffLines);
     if (settled) {
       outcome = { submission: settled, settledBy: crossChecks(readings.length) };
     } else {
       await shell.ready;
       const threads = await earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
-      const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, scouts: readings, threads };
+      const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, actionPins, scouts: readings, threads };
       const dir = path.join(o.out, "review");
       await run({ role: "review", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs, sessionDir, home: shell.home, transcript });
       const s = submitted(dir);
