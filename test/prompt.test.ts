@@ -130,8 +130,8 @@ test("action pin verification results appear in review and follow-up prompts and
         repo: "dtolnay/rust-toolchain",
         sha,
         ref: "master",
-        status: "mismatch" as const,
-        detail: "refs/heads/master resolves to aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        status: "moved" as const,
+        detail: "branch refs/heads/master now points to aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         locations: [{ file: ".github/workflows/ci.yml", line: 12 }],
       },
     ],
@@ -140,7 +140,8 @@ test("action pin verification results appear in review and follow-up prompts and
   for (const p of [reviewPrompt(req({ actionPins })), followUpPrompt(req({ actionPins }))]) {
     assert.match(p, /checked each added GitHub Actions SHA pin/);
     assert.match(p, /  verified actions\/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\.4\.0 forged \(tree\/\.github\/workflows\/ci\.yml:10, tree\/\.github\/workflows\/ci\.yml:20, tree\/\.github\/workflows\/ci\.yml:30 \(\+1 more\)\) — matches refs\/tags\/v4\.4\.0/);
-    assert.match(p, /  mismatch dtolnay\/rust-toolchain@11d5960a326750d5838078e36cf38b85af677262 # master \(tree\/\.github\/workflows\/ci\.yml:12\) — refs\/heads\/master resolves to/);
+    assert.match(p, /  moved dtolnay\/rust-toolchain@11d5960a326750d5838078e36cf38b85af677262 # master \(tree\/\.github\/workflows\/ci\.yml:12\) — branch refs\/heads\/master now points to/);
+    assert.match(p, /treat it as a non-blocking note, not a blocker/);
     assert.match(p, /  \(2 additional pin\(s\) were not checked, past the 30-pin cap\)/);
   }
 });

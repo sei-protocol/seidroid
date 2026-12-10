@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 export interface PinLocation {
   file: string;
@@ -16,7 +18,7 @@ export interface ActionPin {
   locations: PinLocation[];
 }
 
-export type PinStatus = "verified" | "mismatch" | "missing-ref" | "unverified";
+export type PinStatus = "verified" | "moved" | "mismatch" | "missing-ref" | "unverified";
 
 export interface ActionPinResult extends ActionPin {
   status: PinStatus;
@@ -53,6 +55,14 @@ const USES_LINE =
   /^\s*(?:-\s+)?uses:[ \t]+(['"]?)([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]+)(?:\/[^\s@'"#]+)?@([0-9a-fA-F]{40})\1(?:[ \t]*(?:#[ \t]*(.*))?)?$/;
 
 const PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
+
+/**
+ * isFloatingTag reports whether tag is a floating major or major.minor version tag
+ * (such as `v4`, `v4.4`, `4`, `4.4`) rather than an exact release tag (such as `v4.4.0`
+ * or `v2.9.3-rc.1`). Floating tags are expected to advance to newer patch releases, so a
+ * SHA pinned when the tag was written is reported as `moved` rather than a blocking `mismatch`.
+ */
+export const isFloatingTag = (tag: string): boolean => /^v?\d+(?:\.\d+)?$/.test(tag);
 
 /** isValidRef reports whether ref is a safe git ref name without globs or control characters. */
 export function isValidRef(ref: string): boolean {
@@ -195,14 +205,17 @@ export function evaluatePin(pin: ActionPin, remote: RemoteRefs): ActionPinResult
     const name = pin.ref.slice("refs/tags/".length);
     const sha = tagCommit(remote, name);
     if (sha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/tags/${name}` };
-    if (sha !== undefined) return { ...pin, status: "mismatch", detail: `refs/tags/${name} resolves to ${sha}` };
+    if (sha !== undefined) {
+      if (isFloatingTag(name)) return { ...pin, status: "moved", detail: `floating tag refs/tags/${name} now points to ${sha}` };
+      return { ...pin, status: "mismatch", detail: `refs/tags/${name} resolves to ${sha}` };
+    }
     return { ...pin, status: "missing-ref", detail: `refs/tags/${name} does not exist on github.com/${pin.repo}` };
   }
   if (pin.ref.startsWith("refs/heads/")) {
     const name = pin.ref.slice("refs/heads/".length);
     const sha = remote.heads.get(name);
     if (sha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/heads/${name}` };
-    if (sha !== undefined) return { ...pin, status: "mismatch", detail: `refs/heads/${name} resolves to ${sha}` };
+    if (sha !== undefined) return { ...pin, status: "moved", detail: `branch refs/heads/${name} now points to ${sha}` };
     return { ...pin, status: "missing-ref", detail: `refs/heads/${name} does not exist on github.com/${pin.repo}` };
   }
   const tagSha = tagCommit(remote, pin.ref);
@@ -210,10 +223,14 @@ export function evaluatePin(pin: ActionPin, remote: RemoteRefs): ActionPinResult
   if (tagSha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/tags/${pin.ref}` };
   if (headSha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/heads/${pin.ref}` };
   if (tagSha !== undefined && headSha !== undefined) {
-    return { ...pin, status: "mismatch", detail: `refs/tags/${pin.ref} resolves to ${tagSha} and refs/heads/${pin.ref} resolves to ${headSha}` };
+    const status = isFloatingTag(pin.ref) ? "moved" : "mismatch";
+    return { ...pin, status, detail: `refs/tags/${pin.ref} resolves to ${tagSha} and refs/heads/${pin.ref} resolves to ${headSha}` };
   }
-  if (tagSha !== undefined) return { ...pin, status: "mismatch", detail: `refs/tags/${pin.ref} resolves to ${tagSha}` };
-  if (headSha !== undefined) return { ...pin, status: "mismatch", detail: `refs/heads/${pin.ref} resolves to ${headSha}` };
+  if (tagSha !== undefined) {
+    if (isFloatingTag(pin.ref)) return { ...pin, status: "moved", detail: `floating tag refs/tags/${pin.ref} now points to ${tagSha}` };
+    return { ...pin, status: "mismatch", detail: `refs/tags/${pin.ref} resolves to ${tagSha}` };
+  }
+  if (headSha !== undefined) return { ...pin, status: "moved", detail: `branch refs/heads/${pin.ref} now points to ${headSha}` };
   return { ...pin, status: "missing-ref", detail: `no tag or branch named ${pin.ref} on github.com/${pin.repo}` };
 }
 
@@ -231,16 +248,30 @@ function lsRemoteEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * runLsRemote runs `git ls-remote` from the filesystem root with system and global git config
+ * disabled and no credentials in the environment, so no repository-local config (such as
+ * `http.<url>.extraheader` written by actions/checkout) can apply.
+ */
+export function runLsRemote(url: string, patterns: readonly string[], timeoutMs: number): Promise<string> {
+  const args = ["-c", "credential.helper=", "ls-remote", ...(patterns.length === 0 ? ["--heads", "--tags"] : []), "--", url, ...patterns];
+  return new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      args,
+      { cwd: path.parse(tmpdir()).root, encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: MAX_OUTPUT_BYTES, env: lsRemoteEnv() },
+      (err, stdout) => {
+        if (err) reject(err);
+        else resolve(stdout);
+      },
+    );
+  });
+}
+
 /** defaultLsRemote queries public github.com without credentials or interactive prompts. */
 export function defaultLsRemote(repo: string, patterns: readonly string[], timeoutMs: number): Promise<string> {
   const url = `https://github.com/${repo.endsWith(".git") ? repo : `${repo}.git`}`;
-  const args = ["-c", "credential.helper=", "ls-remote", ...(patterns.length === 0 ? ["--heads", "--tags"] : []), "--", url, ...patterns];
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: MAX_OUTPUT_BYTES, env: lsRemoteEnv() }, (err, stdout) => {
-      if (err) reject(err);
-      else resolve(stdout);
-    });
-  });
+  return runLsRemote(url, patterns, timeoutMs);
 }
 
 function patternsFor(pins: readonly ActionPin[]): string[] {

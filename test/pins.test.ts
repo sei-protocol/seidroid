@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { evaluatePin, extractActionPins, isValidRef, parseLsRemote, verifyActionPins } from "../src/pins.ts";
+import { evaluatePin, extractActionPins, isFloatingTag, isValidRef, parseLsRemote, runLsRemote, verifyActionPins } from "../src/pins.ts";
 
 const SHA_A = "11d5960a326750d5838078e36cf38b85af677262";
 const SHA_B = "df2a88e9fe4098bad09cb42c3dec7187f15861fc";
@@ -89,15 +89,27 @@ test("isValidRef rejects globs, control chars and invalid git ref syntax", () =>
   }
 });
 
-test("evaluatePin handles lightweight tags, peeled annotated tags, branches, mismatches and commentless pins", () => {
+test("isFloatingTag distinguishes floating major/minor tags from exact release tags", () => {
+  for (const floating of ["v4", "v4.4", "4", "4.4", "v0", "v0.4"]) {
+    assert.equal(isFloatingTag(floating), true, floating);
+  }
+  for (const exact of ["v4.4.0", "2.9.3", "v4.4.0-rc.1", "v1.0.0+build", "release-2026", "master"]) {
+    assert.equal(isFloatingTag(exact), false, exact);
+  }
+});
+
+test("evaluatePin handles lightweight tags, peeled annotated tags, branches, moved refs, mismatches and commentless pins", () => {
   const remote = parseLsRemote(
     [
       `${SHA_A}\trefs/tags/v4.4.0`,
+      `${SHA_A}\trefs/tags/v4`,
+      `${SHA_A}\trefs/tags/v4.4`,
       `${SHA_TAG_OBJ}\trefs/tags/v2.9.3`,
       `${SHA_C}\trefs/tags/v2.9.3^{}`,
       `${SHA_B}\trefs/heads/master`,
       `${SHA_A}\trefs/heads/dual`,
       `${SHA_B}\trefs/tags/dual`,
+      `${SHA_A}\trefs/heads/v4`,
     ].join("\n"),
   );
   const loc = [{ file: ".github/workflows/ci.yml", line: 1 }];
@@ -112,8 +124,32 @@ test("evaluatePin handles lightweight tags, peeled annotated tags, branches, mis
   assert.equal(branchPin.status, "verified");
   assert.match(branchPin.detail, /refs\/heads\/master/);
 
+  // Moving refs (branches and floating major/minor tags) report `moved`, not blocking `mismatch`.
+  const movedBranch = evaluatePin({ repo: "o/r", sha: SHA_OTHER, ref: "master", locations: loc }, remote);
+  assert.equal(movedBranch.status, "moved");
+  assert.match(movedBranch.detail, new RegExp(`refs/heads/master now points to ${SHA_B}`));
+
+  const movedExplicitBranch = evaluatePin({ repo: "o/r", sha: SHA_OTHER, ref: "refs/heads/master", locations: loc }, remote);
+  assert.equal(movedExplicitBranch.status, "moved");
+
+  const movedMinor = evaluatePin({ repo: "o/r", sha: SHA_OTHER, ref: "v4.4", locations: loc }, remote);
+  assert.equal(movedMinor.status, "moved");
+  assert.match(movedMinor.detail, new RegExp(`refs/tags/v4\\.4 now points to ${SHA_A}`));
+
+  const movedMajor = evaluatePin({ repo: "o/r", sha: SHA_OTHER, ref: "refs/tags/v4", locations: loc }, remote);
+  assert.equal(movedMajor.status, "moved");
+
+  // Dual tag+branch: floating tag + branch -> moved; exact tag + branch -> mismatch.
+  const movedDual = evaluatePin({ repo: "o/r", sha: SHA_OTHER, ref: "v4", locations: loc }, remote);
+  assert.equal(movedDual.status, "moved");
+
   assert.equal(evaluatePin({ repo: "o/r", sha: SHA_A, ref: "refs/tags/v4.4.0", locations: loc }, remote).status, "verified");
   assert.equal(evaluatePin({ repo: "o/r", sha: SHA_B, ref: "refs/heads/master", locations: loc }, remote).status, "verified");
+
+  const exactMismatch = evaluatePin({ repo: "o/r", sha: SHA_OTHER, ref: "v4.4.0", locations: loc }, remote);
+  assert.equal(exactMismatch.status, "mismatch");
+  const explicitExactMismatch = evaluatePin({ repo: "o/r", sha: SHA_OTHER, ref: "refs/tags/v4.4.0", locations: loc }, remote);
+  assert.equal(explicitExactMismatch.status, "mismatch");
 
   const mismatch = evaluatePin({ repo: "o/r", sha: SHA_OTHER, ref: "dual", locations: loc }, remote);
   assert.equal(mismatch.status, "mismatch");
@@ -121,6 +157,7 @@ test("evaluatePin handles lightweight tags, peeled annotated tags, branches, mis
 
   const missing = evaluatePin({ repo: "o/r", sha: SHA_A, ref: "v9.9.9", locations: loc }, remote);
   assert.equal(missing.status, "missing-ref");
+  assert.equal(evaluatePin({ repo: "o/r", sha: SHA_A, ref: "v9", locations: loc }, remote).status, "missing-ref");
 
   const noCommentTag = evaluatePin({ repo: "o/r", sha: SHA_C, locations: loc }, remote);
   assert.equal(noCommentTag.status, "verified");
@@ -163,7 +200,7 @@ test("verifyActionPins batches per repo, reports ls-remote failures as unverifie
     report.pins.map((p) => [p.repo, p.ref ?? null, p.status]),
     [
       ["actions/checkout", "v4.4.0", "verified"],
-      ["actions/checkout", "v4", "mismatch"],
+      ["actions/checkout", "v4", "moved"],
       ["dtolnay/rust-toolchain", "master", "verified"],
       ["private/action", "v1", "unverified"],
       ["actions/setup-node", "https://example.com", "unverified"],
@@ -212,10 +249,12 @@ test("verifyActionPins batches per repo, reports ls-remote failures as unverifie
   assert.match(timedOut.pins[2]?.detail ?? "", /timed out/);
 });
 
-test("parseLsRemote works with real git ls-remote output on lightweight, annotated and branch refs", () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "seidroid-pins-"));
+test("runLsRemote ignores repo-local git config when called from inside a checkout", async () => {
+  const target = mkdtempSync(path.join(tmpdir(), "seidroid-pins-target-"));
+  const checkout = mkdtempSync(path.join(tmpdir(), "seidroid-pins-checkout-"));
+  const prevCwd = process.cwd();
   try {
-    const git = (...args: string[]) =>
+    const gitIn = (dir: string, ...args: string[]) =>
       execFileSync("git", ["-C", dir, ...args], {
         encoding: "utf8",
         env: {
@@ -226,21 +265,30 @@ test("parseLsRemote works with real git ls-remote output on lightweight, annotat
           GIT_COMMITTER_EMAIL: "t@example.com",
         },
       }).trim();
-    git("init", "-b", "main");
-    writeFileSync(path.join(dir, "a.txt"), "hello\n");
-    git("add", "a.txt");
-    git("commit", "-m", "init");
-    const commitSha = git("rev-parse", "HEAD");
-    git("tag", "v1.0.0");
-    git("tag", "-a", "v1.1.0", "-m", "annotated release");
+    gitIn(target, "init", "-b", "main");
+    writeFileSync(path.join(target, "a.txt"), "hello\n");
+    gitIn(target, "add", "a.txt");
+    gitIn(target, "commit", "-m", "init");
+    const commitSha = gitIn(target, "rev-parse", "HEAD");
+    gitIn(target, "tag", "v1.0.0");
+    gitIn(target, "tag", "-a", "v1.1.0", "-m", "annotated release");
 
-    const stdout = execFileSync("git", ["ls-remote", "--", dir, "refs/tags/v1.0.0", "refs/tags/v1.0.0^{}", "refs/tags/v1.1.0", "refs/tags/v1.1.0^{}", "refs/heads/main"], { encoding: "utf8" });
+    // Poison a separate checkout's local .git/config to redirect target's URL to a broken path,
+    // simulating actions/checkout writing http.<url>.extraheader into the workspace repo config.
+    gitIn(checkout, "init", "-b", "main");
+    gitIn(checkout, "config", `url./nonexistent-redirect/.insteadOf`, target);
+    assert.throws(() => execFileSync("git", ["ls-remote", "--", target], { cwd: checkout, stdio: "pipe" }));
+
+    process.chdir(checkout);
+    const stdout = await runLsRemote(target, ["refs/tags/v1.0.0", "refs/tags/v1.0.0^{}", "refs/tags/v1.1.0", "refs/tags/v1.1.0^{}", "refs/heads/main"], 5_000);
     const remote = parseLsRemote(stdout);
     const loc = [{ file: ".github/workflows/ci.yml", line: 1 }];
     assert.equal(evaluatePin({ repo: "o/r", sha: commitSha, ref: "v1.0.0", locations: loc }, remote).status, "verified");
     assert.equal(evaluatePin({ repo: "o/r", sha: commitSha, ref: "v1.1.0", locations: loc }, remote).status, "verified");
     assert.equal(evaluatePin({ repo: "o/r", sha: commitSha, ref: "main", locations: loc }, remote).status, "verified");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    process.chdir(prevCwd);
+    rmSync(target, { recursive: true, force: true });
+    rmSync(checkout, { recursive: true, force: true });
   }
 });
