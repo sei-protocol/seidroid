@@ -9,7 +9,7 @@ import { Value } from "typebox/value";
 import { cacheConfig, cacheTar, resolveCachePaths } from "./cache.ts";
 import { all, client, type GitHub } from "./github.ts";
 import type { PriorThread } from "./history.ts";
-import { verifyActionPins } from "./pins.ts";
+import { verifyActionPins, type ActionPinReport } from "./pins.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
 import { MARKER } from "./render.ts";
 import { hasSession, run, sha256, unavailable } from "./run.ts";
@@ -628,8 +628,12 @@ async function review(o: Record<string, string>): Promise<void> {
   let outcome: unknown;
   // The session is kept even when the review fails, so readings already made carry on.
   try {
-    const actionPins = await verifyActionPins(diff);
+    const pinsCheck = verifyActionPins(diff).catch((e): ActionPinReport => {
+      console.log(`::warning::could not check GitHub Actions pins: ${e instanceof Error ? e.message : String(e)}`);
+      return { pins: [], omitted: 0 };
+    });
     const { readings, since } = await scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript });
+    const actionPins = await pinsCheck;
     // A request with text of its own or checked action pins goes to the review, the only role that reads them, and only readings of this head's whole diff settle one.
     const hasPins = actionPins.pins.length > 0 || actionPins.omitted > 0;
     const settled = o.ask || since || hasPins ? undefined : settleByScouts(readings, diffLines);
