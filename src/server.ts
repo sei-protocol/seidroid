@@ -54,10 +54,17 @@ class HttpError extends Error {
   readonly status: number;
   /** Why a caller was refused, as a metric label. */
   readonly reason?: string;
-  constructor(status: number, message: string, reason?: string) {
+  /** Machine-readable code returned in the error body when callers need to distinguish a status. */
+  readonly code?: string;
+  constructor(status: number, message: string, opts?: string | { reason?: string; code?: string }) {
     super(message);
     this.status = status;
-    this.reason = reason;
+    if (typeof opts === "string") {
+      this.reason = opts;
+    } else {
+      this.reason = opts?.reason;
+      this.code = opts?.code;
+    }
   }
 }
 
@@ -287,10 +294,10 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (!asked || cfg.bots.includes(claims.actor)) throw new HttpError(403, "only a person's comment is answered", "bot");
       const base = `/repos/${owner}/${repo}`;
       const pull = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
-      if (pull.state !== "open") throw new HttpError(409, `pull request ${pr} is ${pull.state}`);
       await admitted(gh, claims, pr, pull);
       const c = await must(gh.rest<Asked>("GET", asked.read(base, pr, id)), "read the comment");
       if (c.user.login !== claims.actor || !asked.on(c, base, pr)) throw new HttpError(403, `comment ${id} is not ${claims.actor}'s on pull request ${pr}`, "asker");
+      if (pull.state !== "open") throw new HttpError(409, `pull request ${pr} is ${pull.state}`, { code: "pr_closed" });
       const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
       const text = replyBody(body.body, runUrl);
       if (scanSecrets(text)) throw new HttpError(422, "the reply carries a credential");
@@ -362,8 +369,8 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (typeof body.head !== "string" || !SHA.test(body.head)) throw new HttpError(400, "head must be a commit sha");
       const base = `/repos/${owner}/${repo}`;
       const pull = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
-      if (pull.state !== "open") throw new HttpError(409, `pull request ${pr} is ${pull.state}`);
       await admitted(gh, claims, pr, pull);
+      if (pull.state !== "open") throw new HttpError(409, `pull request ${pr} is ${pull.state}`, { code: "pr_closed" });
       if (pull.head.sha !== body.head) {
         const cmp = await gh.rest<{ status: string }>("GET", `${base}/compare/${body.head}...${pull.head.sha}`);
         if (cmp.data?.status !== "ahead") throw new HttpError(409, `${body.head} is not on pull request ${pr}`);
@@ -402,7 +409,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       out = await serve(req);
     } catch (e) {
       status = e instanceof HttpError ? e.status : 502;
-      out = { error: e instanceof Error ? e.message : String(e) };
+      out = { error: e instanceof Error ? e.message : String(e), ...(e instanceof HttpError && e.code ? { code: e.code } : {}) };
       if (e instanceof HttpError && e.reason) m.refusals.inc({ route, reason: e.reason });
     }
     const known = routes[route] ? route : "other";
