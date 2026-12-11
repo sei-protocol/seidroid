@@ -12,8 +12,10 @@ export interface ActionPin {
   repo: string;
   /** 40-character lowercase hex commit SHA. */
   sha: string;
-  /** Named ref from an inline `# <ref>` comment, if present. */
+  /** Named ref parsed from an inline `# <ref>` comment, if the comment looks like a ref. */
   ref?: string;
+  /** Full trimmed inline comment after `#`, if present. */
+  comment?: string;
   /** Diff locations (file and new-file line number) where this pin was added. */
   locations: PinLocation[];
 }
@@ -56,11 +58,14 @@ const USES_LINE =
 
 const PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"] as const;
 
+const VERSION_REF = /^v?\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
 /**
  * isFloatingTag reports whether tag is a floating major or major.minor version tag
  * (such as `v4`, `v4.4`, `4`, `4.4`) rather than an exact release tag (such as `v4.4.0`
  * or `v2.9.3-rc.1`). Floating tags are expected to advance to newer patch releases, so a
- * SHA pinned when the tag was written is reported as `moved` rather than a blocking `mismatch`.
+ * SHA pinned to an earlier release in the same series is reported as `moved` rather than
+ * a blocking `mismatch`.
  */
 export const isFloatingTag = (tag: string): boolean => /^v?\d+(?:\.\d+)?$/.test(tag);
 
@@ -77,8 +82,25 @@ export function isValidRef(ref: string): boolean {
 }
 
 /**
+ * parseCommentRef extracts a git ref from a trimmed inline comment only when it looks like a ref:
+ * a version tag (`v4`, `v4.4.0`, `4.1.2`), an explicit `refs/tags/...` or `refs/heads/...` path
+ * (each allowing trailing commentary), or a single valid git ref token (such as `master` or `main`)
+ * with nothing after it. Multi-word prose comments return undefined.
+ */
+export function parseCommentRef(comment: string): string | undefined {
+  if (comment === "") return undefined;
+  const tokens = comment.split(/\s+/);
+  const first = tokens[0]!;
+  if (!isValidRef(first)) return undefined;
+  if (VERSION_REF.test(first) || first.startsWith("refs/tags/") || first.startsWith("refs/heads/")) {
+    return first;
+  }
+  return tokens.length === 1 ? first : undefined;
+}
+
+/**
  * extractActionPins scans a unified diff for added GitHub Actions `uses: owner/repo[/path]@<40-hex>`
- * lines in workflow and composite action files, deduplicated by (repo, sha, ref) in first-seen order.
+ * lines in workflow and composite action files, deduplicated by (repo, sha, comment) in first-seen order.
  */
 export function extractActionPins(diff: string): ActionPin[] {
   let state: "none" | "header" | "hunk" = "none";
@@ -133,14 +155,20 @@ export function extractActionPins(diff: string): ActionPin[] {
     const repo = `${owner}/${repoName}`;
     const sha = m[4]!.toLowerCase();
     const comment = m[5]?.trim() ?? "";
-    const ref = comment === "" ? undefined : comment.split(/\s+/)[0];
+    const ref = parseCommentRef(comment);
 
-    const key = `${repo}\0${sha}\0${ref ?? ""}`;
+    const key = `${repo}\0${sha}\0${comment}`;
     const existing = byKey.get(key);
     if (existing) {
       existing.locations.push({ file, line: lineNo });
     } else {
-      byKey.set(key, { repo, sha, ...(ref !== undefined ? { ref } : {}), locations: [{ file, line: lineNo }] });
+      byKey.set(key, {
+        repo,
+        sha,
+        ...(ref !== undefined ? { ref } : {}),
+        ...(comment !== "" ? { comment } : {}),
+        locations: [{ file, line: lineNo }],
+      });
     }
   }
   return [...byKey.values()];
@@ -178,35 +206,70 @@ export function parseLsRemote(stdout: string): RemoteRefs {
 
 const tagCommit = (remote: RemoteRefs, name: string): string | undefined => remote.peeledTags.get(name) ?? remote.tags.get(name);
 
-function findAdvertisedRef(remote: RemoteRefs, sha: string): string | undefined {
+function findMatchingTag(remote: RemoteRefs, sha: string, seriesPrefix?: string): string | undefined {
   for (const name of remote.tags.keys()) {
+    if (seriesPrefix !== undefined && !name.startsWith(seriesPrefix)) continue;
     if (tagCommit(remote, name) === sha) return `refs/tags/${name}`;
   }
   for (const [name, peeled] of remote.peeledTags) {
+    if (seriesPrefix !== undefined && !name.startsWith(seriesPrefix)) continue;
     if (peeled === sha) return `refs/tags/${name}`;
   }
+  return undefined;
+}
+
+function findAdvertisedRef(remote: RemoteRefs, sha: string): string | undefined {
+  const tag = findMatchingTag(remote, sha);
+  if (tag !== undefined) return tag;
   for (const [name, head] of remote.heads) {
     if (head === sha) return `refs/heads/${name}`;
   }
   return undefined;
 }
 
+function evaluateMovedTag(pin: ActionPin, name: string, currentSha: string, remote: RemoteRefs): ActionPinResult {
+  const matched = findMatchingTag(remote, pin.sha, `${name}.`);
+  if (matched !== undefined) {
+    return { ...pin, status: "moved", detail: `floating tag refs/tags/${name} now points to ${currentSha}; pinned SHA matches ${matched}` };
+  }
+  return {
+    ...pin,
+    status: "unverified",
+    detail: `floating tag refs/tags/${name} now points to ${currentSha}; pinned SHA does not match any advertised ${name}.* tag and ref history was not checked`,
+  };
+}
+
+function evaluateMovedBranch(pin: ActionPin, name: string, currentSha: string, remote: RemoteRefs): ActionPinResult {
+  const matched = findMatchingTag(remote, pin.sha);
+  if (matched !== undefined) {
+    return { ...pin, status: "moved", detail: `branch refs/heads/${name} now points to ${currentSha}; pinned SHA matches ${matched}` };
+  }
+  return {
+    ...pin,
+    status: "unverified",
+    detail: `branch refs/heads/${name} now points to ${currentSha}; pinned SHA does not match any advertised tag and ref history was not checked`,
+  };
+}
+
 /** evaluatePin compares one pin against the refs advertised by github.com/<pin.repo>. */
 export function evaluatePin(pin: ActionPin, remote: RemoteRefs): ActionPinResult {
   if (pin.ref === undefined) {
+    if (pin.comment !== undefined) {
+      return { ...pin, status: "unverified", detail: "comment is not a ref" };
+    }
     const matched = findAdvertisedRef(remote, pin.sha);
     if (matched) return { ...pin, status: "verified", detail: `matches ${matched} (no ref comment)` };
     return { ...pin, status: "unverified", detail: "no ref comment; SHA does not match any advertised branch or tag" };
   }
   if (!isValidRef(pin.ref)) {
-    return { ...pin, status: "unverified", detail: "comment does not name a git ref" };
+    return { ...pin, status: "unverified", detail: "comment is not a ref" };
   }
   if (pin.ref.startsWith("refs/tags/")) {
     const name = pin.ref.slice("refs/tags/".length);
     const sha = tagCommit(remote, name);
     if (sha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/tags/${name}` };
     if (sha !== undefined) {
-      if (isFloatingTag(name)) return { ...pin, status: "moved", detail: `floating tag refs/tags/${name} now points to ${sha}` };
+      if (isFloatingTag(name)) return evaluateMovedTag(pin, name, sha, remote);
       return { ...pin, status: "mismatch", detail: `refs/tags/${name} resolves to ${sha}` };
     }
     return { ...pin, status: "missing-ref", detail: `refs/tags/${name} does not exist on github.com/${pin.repo}` };
@@ -215,22 +278,21 @@ export function evaluatePin(pin: ActionPin, remote: RemoteRefs): ActionPinResult
     const name = pin.ref.slice("refs/heads/".length);
     const sha = remote.heads.get(name);
     if (sha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/heads/${name}` };
-    if (sha !== undefined) return { ...pin, status: "moved", detail: `branch refs/heads/${name} now points to ${sha}` };
+    if (sha !== undefined) return evaluateMovedBranch(pin, name, sha, remote);
     return { ...pin, status: "missing-ref", detail: `refs/heads/${name} does not exist on github.com/${pin.repo}` };
   }
+  // GitHub gives tags precedence over branches when both share the same name.
   const tagSha = tagCommit(remote, pin.ref);
-  const headSha = remote.heads.get(pin.ref);
-  if (tagSha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/tags/${pin.ref}` };
-  if (headSha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/heads/${pin.ref}` };
-  if (tagSha !== undefined && headSha !== undefined) {
-    const status = isFloatingTag(pin.ref) ? "moved" : "mismatch";
-    return { ...pin, status, detail: `refs/tags/${pin.ref} resolves to ${tagSha} and refs/heads/${pin.ref} resolves to ${headSha}` };
-  }
   if (tagSha !== undefined) {
-    if (isFloatingTag(pin.ref)) return { ...pin, status: "moved", detail: `floating tag refs/tags/${pin.ref} now points to ${tagSha}` };
+    if (tagSha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/tags/${pin.ref}` };
+    if (isFloatingTag(pin.ref)) return evaluateMovedTag(pin, pin.ref, tagSha, remote);
     return { ...pin, status: "mismatch", detail: `refs/tags/${pin.ref} resolves to ${tagSha}` };
   }
-  if (headSha !== undefined) return { ...pin, status: "moved", detail: `branch refs/heads/${pin.ref} now points to ${headSha}` };
+  const headSha = remote.heads.get(pin.ref);
+  if (headSha !== undefined) {
+    if (headSha === pin.sha) return { ...pin, status: "verified", detail: `matches refs/heads/${pin.ref}` };
+    return evaluateMovedBranch(pin, pin.ref, headSha, remote);
+  }
   return { ...pin, status: "missing-ref", detail: `no tag or branch named ${pin.ref} on github.com/${pin.repo}` };
 }
 
@@ -275,19 +337,24 @@ export function defaultLsRemote(repo: string, patterns: readonly string[], timeo
 }
 
 function patternsFor(pins: readonly ActionPin[]): string[] {
-  if (pins.some((p) => p.ref === undefined)) return [];
+  if (pins.some((p) => p.ref === undefined && p.comment === undefined)) return [];
   const patterns = new Set<string>();
   for (const pin of pins) {
     if (!pin.ref || !isValidRef(pin.ref)) continue;
     if (pin.ref.startsWith("refs/tags/")) {
+      const name = pin.ref.slice("refs/tags/".length);
       patterns.add(pin.ref);
       patterns.add(`${pin.ref}^{}`);
+      if (isFloatingTag(name)) patterns.add(`refs/tags/${name}.*`);
     } else if (pin.ref.startsWith("refs/heads/")) {
       patterns.add(pin.ref);
+      patterns.add("refs/tags/*");
     } else {
       patterns.add(`refs/tags/${pin.ref}`);
       patterns.add(`refs/tags/${pin.ref}^{}`);
       patterns.add(`refs/heads/${pin.ref}`);
+      if (isFloatingTag(pin.ref)) patterns.add(`refs/tags/${pin.ref}.*`);
+      else if (!VERSION_REF.test(pin.ref)) patterns.add("refs/tags/*");
     }
   }
   return [...patterns];
@@ -315,8 +382,8 @@ export async function verifyActionPins(diff: string, o: VerifyOptions = {}): Pro
   const byRepo = new Map<string, { index: number; pin: ActionPin }[]>();
   for (let i = 0; i < checked.length; i++) {
     const pin = checked[i]!;
-    if (pin.ref !== undefined && !isValidRef(pin.ref)) {
-      results[i] = { ...pin, status: "unverified", detail: "comment does not name a git ref" };
+    if ((pin.ref === undefined && pin.comment !== undefined) || (pin.ref !== undefined && !isValidRef(pin.ref))) {
+      results[i] = { ...pin, status: "unverified", detail: "comment is not a ref" };
       continue;
     }
     const group = byRepo.get(pin.repo);
