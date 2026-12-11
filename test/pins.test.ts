@@ -51,7 +51,7 @@ test("extractActionPins parses workflow and composite action pins and tracks loc
       repo: "actions/checkout",
       sha: SHA_A,
       ref: "v4.4.0",
-      comment: "v4.4.0",
+      hasComment: true,
       locations: [
         { file: ".github/workflows/ci.yml", line: 11 },
         { file: ".github/workflows/ci.yml", line: 45 },
@@ -61,14 +61,14 @@ test("extractActionPins parses workflow and composite action pins and tracks loc
       repo: "dtolnay/rust-toolchain",
       sha: SHA_B,
       ref: "master",
-      comment: "master",
+      hasComment: true,
       locations: [{ file: ".github/workflows/ci.yml", line: 12 }],
     },
     {
       repo: "actions/cache",
       sha: SHA_C,
       ref: "v2.9.3",
-      comment: "v2.9.3 (pinned)",
+      hasComment: true,
       locations: [{ file: ".github/workflows/ci.yml", line: 13 }],
     },
     {
@@ -79,7 +79,7 @@ test("extractActionPins parses workflow and composite action pins and tracks loc
     {
       repo: "actions/checkout",
       sha: SHA_A,
-      comment: "required for checkout",
+      hasComment: true,
       locations: [{ file: ".github/workflows/ci.yml", line: 15 }],
     },
     {
@@ -118,7 +118,7 @@ test("parseCommentRef accepts version tags, explicit refs and single-token names
   assert.equal(parseCommentRef("master"), "master");
   assert.equal(parseCommentRef("main"), "main");
   assert.equal(parseCommentRef("release/v1.2"), "release/v1.2");
-  for (const prose of ["", "required for checkout", "pinned for reproducibility", "master (nightly pin)", "https://example.com", "v4.*"]) {
+  for (const prose of ["", "required for checkout", "pinned for reproducibility", "master (nightly pin)", "2024-01-15 snapshot", "v4-beta extra", "https://example.com", "v4.*"]) {
     assert.equal(parseCommentRef(prose), undefined, prose);
   }
 });
@@ -132,6 +132,8 @@ test("evaluatePin handles lightweight tags, peeled annotated tags, branches, mov
       `${SHA_C}\trefs/tags/v4.3.0`,
       `${SHA_C}\trefs/tags/v4.4.1`,
       `${SHA_OTHER}\trefs/tags/v3.0.0`,
+      `${SHA_B}\trefs/tags/v4.experimental`,
+      `${SHA_TAG_OBJ}\trefs/tags/ci-test`,
       `${SHA_TAG_OBJ}\trefs/tags/v2.9.3`,
       `${SHA_C}\trefs/tags/v2.9.3^{}`,
       `${SHA_B}\trefs/heads/master`,
@@ -164,16 +166,20 @@ test("evaluatePin handles lightweight tags, peeled annotated tags, branches, mov
   assert.equal(movedMinor.status, "moved");
   assert.match(movedMinor.detail, /matches refs\/tags\/v4\.4\.1/);
 
-  // Floating tag whose SHA only matches a different series (v3.0.0) or no tag at all -> unverified.
+  // Floating tag whose SHA only matches a different series (v3.0.0), a non-release tag (v4.experimental), or no tag -> unverified.
   const wrongSeries = evaluatePin({ repo: "o/r", sha: SHA_OTHER, ref: "v4", locations: loc }, remote);
   assert.equal(wrongSeries.status, "unverified");
   assert.match(wrongSeries.detail, /history was not checked/);
+
+  const nonReleaseSeries = evaluatePin({ repo: "o/r", sha: SHA_B, ref: "v4", locations: loc }, remote);
+  assert.equal(nonReleaseSeries.status, "unverified");
+  assert.match(nonReleaseSeries.detail, /history was not checked/);
 
   const unknownFloating = evaluatePin({ repo: "o/r", sha: SHA_B, ref: "v4.4", locations: loc }, remote);
   assert.equal(unknownFloating.status, "unverified");
   assert.match(unknownFloating.detail, /history was not checked/);
 
-  // Branch moved: SHA matching an advertised tag -> moved; SHA matching no tag -> unverified.
+  // Branch moved: SHA matching an advertised release tag -> moved; SHA matching only a non-release tag (ci-test) -> unverified.
   const movedBranchWithTag = evaluatePin({ repo: "o/r", sha: SHA_C, ref: "master", locations: loc }, remote);
   assert.equal(movedBranchWithTag.status, "moved");
   assert.match(movedBranchWithTag.detail, new RegExp(`refs/heads/master now points to ${SHA_B}; pinned SHA matches refs/tags/`));
@@ -205,8 +211,16 @@ test("evaluatePin handles lightweight tags, peeled annotated tags, branches, mov
   const missing = evaluatePin({ repo: "o/r", sha: SHA_A, ref: "v9.9.9", locations: loc }, remote);
   assert.equal(missing.status, "missing-ref");
   assert.equal(evaluatePin({ repo: "o/r", sha: SHA_A, ref: "v9", locations: loc }, remote).status, "missing-ref");
+  assert.equal(evaluatePin({ repo: "o/r", sha: SHA_A, ref: "refs/tags/v9.9.9", locations: loc }, remote).status, "missing-ref");
+  assert.equal(evaluatePin({ repo: "o/r", sha: SHA_A, ref: "refs/heads/missing", locations: loc }, remote).status, "missing-ref");
 
-  const prose = evaluatePin({ repo: "o/r", sha: SHA_A, comment: "required for checkout", locations: loc }, remote);
+  // Unresolved bare single-word tokens (e.g. `# pinned`, `# nonexistent`) stay `unverified`, not `missing-ref`.
+  const pinnedWord = evaluatePin({ repo: "o/r", sha: SHA_A, ref: "pinned", hasComment: true, locations: loc }, remote);
+  assert.equal(pinnedWord.status, "unverified");
+  assert.match(pinnedWord.detail, /did not match any tag or branch/);
+  assert.equal(evaluatePin({ repo: "o/r", sha: SHA_A, ref: "nonexistent", hasComment: true, locations: loc }, remote).status, "unverified");
+
+  const prose = evaluatePin({ repo: "o/r", sha: SHA_A, hasComment: true, locations: loc }, remote);
   assert.equal(prose.status, "unverified");
   assert.equal(prose.detail, "comment is not a ref");
 
@@ -214,7 +228,7 @@ test("evaluatePin handles lightweight tags, peeled annotated tags, branches, mov
   assert.equal(noCommentTag.status, "verified");
   assert.match(noCommentTag.detail, /refs\/tags\//);
 
-  const noCommentMiss = evaluatePin({ repo: "o/r", sha: SHA_TAG_OBJ, locations: loc }, remote);
+  const noCommentMiss = evaluatePin({ repo: "o/r", sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", locations: loc }, remote);
   assert.equal(noCommentMiss.status, "unverified");
 });
 
@@ -252,16 +266,36 @@ test("verifyActionPins batches per repo, reports ls-remote failures as unverifie
     ["refs/tags/master", "refs/tags/master^{}", "refs/heads/master", "refs/tags/*"],
   );
   assert.deepEqual(
-    report.pins.map((p) => [p.repo, p.ref ?? null, p.comment ?? null, p.status]),
+    report.pins.map((p) => [p.repo, p.ref ?? null, p.status]),
     [
-      ["actions/checkout", "v4.4.0", "v4.4.0", "verified"],
-      ["actions/checkout", "v4", "v4", "moved"],
-      ["dtolnay/rust-toolchain", "master", "master", "verified"],
-      ["private/action", "v1", "v1", "unverified"],
-      ["actions/setup-node", null, "required for node", "unverified"],
+      ["actions/checkout", "v4.4.0", "verified"],
+      ["actions/checkout", "v4", "moved"],
+      ["dtolnay/rust-toolchain", "master", "verified"],
+      ["private/action", "v1", "unverified"],
+      ["actions/setup-node", null, "unverified"],
     ],
   );
   assert.equal(report.pins[4]?.detail, "comment is not a ref");
+
+  // Single-word non-ref (`# pinned`) and date-like comment (`# 2024-01-15 snapshot`) never become `missing-ref`.
+  const nonRefDiff = [
+    "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml",
+    "--- a/.github/workflows/ci.yml",
+    "+++ b/.github/workflows/ci.yml",
+    "@@ -1,0 +1,2 @@",
+    `+      - uses: actions/checkout@${SHA_A} # pinned`,
+    `+      - uses: actions/checkout@${SHA_A} # 2024-01-15 snapshot`,
+  ].join("\n");
+  const nonRefReport = await verifyActionPins(nonRefDiff, {
+    lsRemote: async () => `${SHA_A}\trefs/tags/v4.1.0\n`,
+  });
+  assert.deepEqual(
+    nonRefReport.pins.map((p) => [p.ref ?? null, p.status]),
+    [
+      ["pinned", "unverified"],
+      [null, "unverified"],
+    ],
+  );
 
   // Cap on distinct pins.
   const capped = await verifyActionPins(diff, {

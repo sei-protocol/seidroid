@@ -95,8 +95,7 @@ function pinsStep(req: Request): string[] {
   const lines = report.pins.map((p) => {
     const shown = p.locations.slice(0, 3).map((l) => location(l.file, l.line));
     const more = p.locations.length > 3 ? ` (+${p.locations.length - 3} more)` : "";
-    const label = p.comment ?? p.ref;
-    const ref = label !== undefined ? ` # ${clip(oneLine(label), MAX_FIELD)}` : "";
+    const ref = p.ref !== undefined ? ` # ${clip(oneLine(p.ref), MAX_FIELD)}` : "";
     return `  ${p.status} ${p.repo}@${p.sha}${ref} (${shown.join(", ")}${more}) — ${clip(oneLine(p.detail), MAX_DETAIL)}`;
   });
   if (report.omitted > 0) {
