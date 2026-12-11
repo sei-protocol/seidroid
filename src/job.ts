@@ -207,6 +207,17 @@ async function oidc(audience: string): Promise<string> {
   return ((await res.json()) as { value: string }).value;
 }
 
+/** ServiceError is a non-OK response from the seidroid service, carrying its HTTP status and any machine-readable code. */
+export class ServiceError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(route: string, status: number, error: string, code?: string) {
+    super(`seidroid ${route} answered ${status}: ${error}`);
+    this.status = status;
+    this.code = code;
+  }
+}
+
 /** service calls a seidroid service route under a fresh OIDC token issued for the service's origin, and returns its answer. */
 export async function service(url: string, route: string, body: unknown): Promise<any> {
   const res = await fetch(new URL(route, url), {
@@ -215,9 +226,20 @@ export async function service(url: string, route: string, body: unknown): Promis
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(120_000),
   });
-  const got: any = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`seidroid ${route} answered ${res.status}: ${got.error ?? ""}`);
+  const got = await res.json().catch(() => undefined);
+  const obj = typeof got === "object" && got !== null ? (got as Record<string, unknown>) : {};
+  if (!res.ok) throw new ServiceError(route, res.status, typeof obj.error === "string" ? obj.error : "", typeof obj.code === "string" ? obj.code : undefined);
   return got;
+}
+
+/** send calls /publish or /reply on the seidroid service, returning undefined when the pull request is no longer open. */
+export async function send(url: string, route: "/publish" | "/reply", body: unknown): Promise<any | undefined> {
+  try {
+    return await service(url, route, body);
+  } catch (e) {
+    if (e instanceof ServiceError && e.status === 409 && e.code === "pr_closed") return undefined;
+    throw e;
+  }
 }
 
 const git = (dir: string, ...args: string[]): string => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
@@ -606,7 +628,13 @@ async function review(o: Record<string, string>): Promise<void> {
   const gh = client(process.env.GITHUB_TOKEN!);
   const started = Date.now();
   const pr = Number(o.pr);
+  const skipped = (reason: string) => {
+    console.log(`::notice::skipping review: ${reason}`);
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, "conclusion=skipped\n");
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `seidroid: skipped (${reason})\n`);
+  };
   const pull = await pullAt(gh, `/repos/${owner}/${repo}`, pr, o.head);
+  if (pull.state !== "open") return skipped(`pull request ${pr} is ${pull.state}`);
   const work = path.resolve(o.work);
   const guidelines = guidelinesPath(o["guidelines-file"]);
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
@@ -647,7 +675,8 @@ async function review(o: Record<string, string>): Promise<void> {
     await shell.ready;
     if (sessionDir && session !== "off") await saveSession(o.service, of, sessionDir);
   }
-  const report = await service(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session });
+  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session });
+  if (report === undefined) return skipped(`pull request ${pr} closed before publishing`);
   console.log(JSON.stringify(report));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `conclusion=${report.conclusion}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `seidroid: ${report.conclusion}\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\`\n`);
@@ -661,7 +690,12 @@ async function reply(o: Record<string, string>): Promise<void> {
   const pr = Number(o.pr);
   const comment = Number(o.comment);
   const work = path.resolve(o.work);
+  const skipped = (reason: string) => {
+    console.log(`::notice::skipping reply: ${reason}`);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `seidroid: skipped (${reason})\n`);
+  };
   const pull = await pullAt(gh, base, pr, o.head);
+  if (pull.state !== "open") return skipped(`pull request ${pr} is ${pull.state}`);
   const { diffLines } = lay(work, pull);
   writeFileSync(path.join(work, QUESTION), await conversation(gh, base, pr, process.env.GITHUB_EVENT_NAME!, comment));
   recordInputs(o.out, work, pull);
@@ -679,7 +713,9 @@ async function reply(o: Record<string, string>): Promise<void> {
   let body = s ? s.body : `I could not answer this: ${failed(dir)}.`;
   if (scanSecrets(body, held())) body = "My answer carried a credential, so I withheld it.";
   writeFileSync(path.join(dir, "reply.md"), body);
-  console.log((await service(o.service, "/reply", { pr, comment, body, runs: runsIn(o.out) })).url);
+  const posted = await send(o.service, "/reply", { pr, comment, body, runs: runsIn(o.out) });
+  if (posted === undefined) return skipped(`pull request ${pr} closed before replying`);
+  console.log(posted.url);
 }
 
 /** react sets the App's reaction on the comment that started the run, and only warns when it cannot; a conclusion other than success or failure clears it. */

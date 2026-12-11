@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { GitHub } from "../src/github.ts";
-import { besides, changesSince, conversation, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, service, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
+import { besides, changesSince, conversation, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, send, service, ServiceError, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
 import { changedLines, lineCount } from "../src/text.ts";
 import { canSandbox } from "../src/sandbox.ts";
 import { reviewPrompt } from "../src/prompt.ts";
@@ -226,6 +226,51 @@ test("service shows each service a token issued for that service's origin", asyn
   await service(`${origin}/base/`, "/allow", {});
   await service(origin, "/allow", {});
   assert.deepEqual(audiences, [origin, origin]);
+});
+
+test("send skips cleanly on 409 pr_closed and still fails on any other 409 or error", async (t) => {
+  let replyStatus = 200;
+  let replyBody: unknown = { conclusion: "success" };
+  const srv = createServer((req, res) => {
+    const url = new URL(req.url!, "http://x");
+    if (url.pathname === "/token") {
+      res.setHeader("Content-Type", "application/json").end('{"value":"t"}');
+      return;
+    }
+    res.statusCode = replyStatus;
+    res.setHeader("Content-Type", "application/json").end(JSON.stringify(replyBody));
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => srv.close());
+  const origin = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  Object.assign(process.env, { ACTIONS_ID_TOKEN_REQUEST_URL: `${origin}/token?x=1`, ACTIONS_ID_TOKEN_REQUEST_TOKEN: "bearer" });
+  t.after(() => {
+    delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+    delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  });
+
+  for (const [route, okBody] of [["/publish", { conclusion: "success" }], ["/reply", { url: "https://example/c" }]] as const) {
+    replyStatus = 200;
+    replyBody = okBody;
+    assert.deepEqual(await send(origin, route, { pr: 7 }), okBody);
+
+    replyStatus = 409;
+    replyBody = { error: "pull request 7 is closed", code: "pr_closed" };
+    assert.equal(await send(origin, route, { pr: 7 }), undefined);
+
+    for (const [status, body, code] of [
+      [409, { error: "abc is not on pull request 7" }, undefined],
+      [409, { error: "conflict", code: "other" }, "other"],
+      [500, { error: "boom", code: "pr_closed" }, "pr_closed"],
+    ] as const) {
+      replyStatus = status;
+      replyBody = body;
+      await assert.rejects(
+        send(origin, route, { pr: 7 }),
+        (e: unknown) => e instanceof ServiceError && e.status === status && e.code === code,
+      );
+    }
+  }
 });
 
 test("earlierFindings reads the service's record in shadow, never the threads on the pull request", async (t) => {

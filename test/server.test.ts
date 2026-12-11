@@ -134,12 +134,51 @@ test("publish refuses tokens and requests it cannot trust", async () => {
       const r = await s.call("/publish", body, c);
       assert.equal(r.status, status, JSON.stringify(r.body));
       assert.match(r.body.error, err);
+      assert.equal(r.body.code, undefined);
     }
     assert.equal(s.published.length, 1);
     const m = await s.metrics();
     for (const [reason, n] of [["token", 1], ["replay", 1], ["owner", 1], ["workflow", 1], ["trunk", 1], ["ref", 1], ["workflow_changed", 4], ["team", 1]] as const) {
       assert.match(m, new RegExp(`seidroid_refusals_total\\{route="POST /publish",reason="${reason}"\\} ${n}\n`));
     }
+  } finally {
+    s.close();
+  }
+});
+
+test("publish and reply return 409 pr_closed on a closed pull request, after admission checks", async () => {
+  let posted = 0;
+  const s = await serve({
+    ...base,
+    [`GET ${repo}/pulls/7`]: ok({ state: "closed", head: { sha: HEAD, repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
+    [`GET ${repo}/issues/comments/5`]: ok({ id: 5, user: { login: "alice" }, issue_url: `https://api.github.com${repo}/issues/7` }),
+    [`GET ${repo}/issues/comments/6`]: ok({ id: 6, user: { login: "bob" }, issue_url: `https://api.github.com${repo}/issues/7` }),
+    [`POST ${repo}/issues/7/comments`]: () => (posted++, { status: 201, data: { html_url: "conversation" } }),
+  });
+  try {
+    const pub = await s.call("/publish", { pr: 7, head: HEAD, outcome: { submission } });
+    assert.equal(pub.status, 409);
+    assert.deepEqual(pub.body, { error: "pull request 7 is closed", code: "pr_closed" });
+    assert.equal(s.published.length, 0);
+
+    const badRef = await s.call("/publish", { pr: 7, head: HEAD, outcome: { submission } }, claims({ ref: "refs/pull/8/merge" }));
+    assert.equal(badRef.status, 403);
+    assert.equal(badRef.body.code, undefined);
+
+    const ask = claims({ event_name: "issue_comment", ref: "refs/heads/main" });
+    const rep = await s.call("/reply", { pr: 7, comment: 5, body: "Because." }, ask);
+    assert.equal(rep.status, 409);
+    assert.deepEqual(rep.body, { error: "pull request 7 is closed", code: "pr_closed" });
+    assert.equal(posted, 0);
+
+    const badAsker = await s.call("/reply", { pr: 7, comment: 6, body: "Because." }, claims({ event_name: "issue_comment", ref: "refs/heads/main" }));
+    assert.equal(badAsker.status, 403);
+    assert.equal(badAsker.body.code, undefined);
+
+    const m = await s.metrics();
+    assert.match(m, /seidroid_refusals_total\{route="POST \/publish",reason="ref"\} 1\n/);
+    assert.match(m, /seidroid_refusals_total\{route="POST \/reply",reason="asker"\} 1\n/);
+    assert.doesNotMatch(m, /pr_closed/);
   } finally {
     s.close();
   }
