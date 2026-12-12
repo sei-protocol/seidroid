@@ -1,4 +1,5 @@
 import { MAX_DETAIL, MAX_FIELD, historyStep, openThreadsStep, threadUpdateStep, type PriorThread } from "./history.ts";
+import { MAX_PINS, type ActionPinReport } from "./pins.ts";
 import { block, prose } from "./prose.ts";
 import { COMMAND_SECONDS } from "./sandbox.ts";
 import { clip, oneLine } from "./text.ts";
@@ -43,6 +44,8 @@ export interface Request {
   extraInstructions?: string;
   /** ask is what the person who asked for this review added to the request. */
   ask?: string;
+  /** actionPins is the pre-review check of added GitHub Actions SHA pins against public github.com. */
+  actionPins?: ActionPinReport;
   scouts: readonly ScoutReading[];
   threads: readonly PriorThread[];
 }
@@ -86,6 +89,21 @@ function askStep(req: Request): string[] {
   return block("ask", { text: clip(text, MAX_EXTRA_INSTRUCTIONS) });
 }
 
+function pinsStep(req: Request): string[] {
+  const report = req.actionPins;
+  if (!report || (report.pins.length === 0 && report.omitted === 0)) return [];
+  const lines = report.pins.map((p) => {
+    const shown = p.locations.slice(0, 3).map((l) => location(l.file, l.line));
+    const more = p.locations.length > 3 ? ` (+${p.locations.length - 3} more)` : "";
+    const ref = p.ref !== undefined ? ` # ${clip(oneLine(p.ref), MAX_FIELD)}` : "";
+    return `  ${p.status} ${p.repo}@${p.sha}${ref} (${shown.join(", ")}${more}) — ${clip(oneLine(p.detail), MAX_DETAIL)}`;
+  });
+  if (report.omitted > 0) {
+    lines.push(`  (${report.omitted} additional pin(s) were not checked, past the ${MAX_PINS}-pin cap)`);
+  }
+  return block("pins", { results: lines.join("\n") });
+}
+
 function reconcileStep(req: Request): string[] {
   if (req.scouts.length === 0) return [];
   const readings = req.scouts.flatMap((s) => {
@@ -117,6 +135,7 @@ export function reviewPrompt(req: Request): string {
     ...repoContextStep(req),
     ...extraInstructionsStep(req),
     ...askStep(req),
+    ...pinsStep(req),
     ...historyStep(req.threads, location),
     ...block("checklist"),
     ...reconcileStep(req),
@@ -133,6 +152,7 @@ export function followUpPrompt(req: Request): string {
     ...repoContextStep(req),
     ...extraInstructionsStep(req),
     ...askStep(req),
+    ...pinsStep(req),
     ...openThreadsStep(req.threads, location),
     ...threadUpdateStep(req.threads, location),
     ...block("follow-up-review"),
