@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { GitHub } from "../src/github.ts";
-import { besides, changesSince, conversation, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, send, service, ServiceError, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
+import { besides, changesSince, conversation, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, requestedTier, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, send, service, ServiceError, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
 import { changedLines, lineCount } from "../src/text.ts";
 import { canSandbox } from "../src/sandbox.ts";
 import { reviewPrompt } from "../src/prompt.ts";
@@ -97,8 +97,9 @@ test("reviewedOf reads whether seidroid reviewed from the service's history and 
 });
 
 test("besides keeps a review request's text without its command lines", () => {
-  assert.equal(besides("Please look at x.\n  @Seidroid REVIEW \nRun go test.\nseidroid review", "@seidroid"), "Please look at x.\nRun go test.");
+  assert.equal(besides("Please look at x.\n  @Seidroid REVIEW \nRun go test.\nseidroid review\n@seidroid review deep", "@seidroid"), "Please look at x.\nRun go test.");
   assert.equal(besides("@seidroid review", "@seidroid"), "");
+  assert.equal(besides("@seidroid review deep", "@seidroid"), "");
   assert.equal(besides(`@seidroid review\n${"x".repeat(5000)}`, "@seidroid").length, 4001);
 });
 
@@ -167,6 +168,69 @@ test("requested wants the phrase and review alone on a line", () => {
   assert.ok(requested("Seidroid review", "@seidroid"));
   assert.ok(requested("@seidroid review", "seidroid"));
   assert.ok(!requested("please seidroid review", "@seidroid"));
+  assert.equal(requestedTier("@seidroid review", "@seidroid"), "standard");
+  assert.equal(requestedTier("  @Seidroid  REVIEW   DEEP \n", "@seidroid"), "deep");
+  assert.equal(requestedTier("seidroid review deep", "@seidroid"), "deep");
+  assert.equal(requestedTier("@seidroid review\n@seidroid review deep", "@seidroid"), "deep");
+  assert.equal(requestedTier("@seidroid review deep dive why?", "@seidroid"), undefined);
+  assert.equal(requestedTier("@seidroid review deeper", "@seidroid"), undefined);
+});
+
+test("guard routes deep review requests through allow and denies when over cap or ineligible", async () => {
+  const calls: [number, number | undefined, string | undefined][] = [];
+  const allow = async (pr: number, comment?: number, tier?: "standard" | "deep") => {
+    calls.push([pr, comment, tier]);
+    return { actor: true, author: true };
+  };
+  const deep = await guard(ask("@seidroid review deep\nCheck locking."), opts, gh(), allow, unread);
+  assert.equal(deep.run, true);
+  assert.equal(deep.tier, "deep");
+  assert.equal(deep.ask, "Check locking.");
+  assert.deepEqual(calls, [[7, 5, "deep"]]);
+
+  const standard = await guard(ask("@seidroid review"), opts, gh(), allow, unread);
+  assert.equal(standard.run, true);
+  assert.equal(standard.tier, "standard");
+
+  const botCalls: [number, number | undefined, string | undefined][] = [];
+  const botDeep = await guard(
+    ask("@seidroid review deep", "renovate[bot]", "Bot"),
+    opts,
+    gh(),
+    async (pr, comment, tier) => (botCalls.push([pr, comment, tier]), { actor: true, author: true }),
+    unread,
+  );
+  assert.equal(botDeep.run, true);
+  assert.equal(botDeep.tier, "deep");
+  assert.deepEqual(botCalls, [[7, 5, "deep"]]);
+
+  const capped = await guard(
+    ask("@seidroid review deep"),
+    opts,
+    gh(),
+    async () => {
+      throw new ServiceError("/allow", 429, "o/r has reached its daily limit of 10 deep reviews", "deep_cap");
+    },
+    unread,
+  );
+  assert.equal(capped.run, false);
+  assert.match(capped.reason, /daily limit of 10 deep reviews/);
+
+  const denied = await guard(ask("@seidroid review deep", "mallory"), opts, gh(), outsider, unread);
+  assert.equal(denied.run, false);
+  assert.match(denied.reason, /mallory may not/);
+
+  const skippedCalls: unknown[] = [];
+  const neverCalled = async () => (skippedCalls.push(1), { actor: true, author: true });
+  for (const [name, pull] of [
+    ["closed", { state: "closed" }],
+    ["fork", { head: { sha: "h", repo: { id: 2 } } }],
+    ["skip label", { labels: [{ name: "ai: skip-review" }] }],
+  ] as const) {
+    const g = await guard(ask("@seidroid review deep"), opts, gh(pull), neverCalled, unread);
+    assert.equal(g.run, false, name);
+  }
+  assert.equal(skippedCalls.length, 0);
 });
 
 test("priorThreads keeps the finding threads a bot opened, with their replies", async () => {

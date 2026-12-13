@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseSubmission, verdictOf, type Verdict } from "../src/verdict.ts";
-import { checkOutput, defuse, findingComment, fit, MARKER, noVerdict, reviewBody, summaryComment } from "../src/render.ts";
+import { checkOutput, deepHeading, defuse, findingComment, fit, MARKER, noVerdict, reviewBody, summaryComment } from "../src/render.ts";
 
 function verdict(raw: object, accepted: string[] = []): Verdict {
   const parsed = parseSubmission({ read: 10, decision: "approve", summary: "Adds a thing.", ...raw });
@@ -98,4 +98,22 @@ test("checkOutput concludes and counts the verdict", () => {
   const nv = noVerdict("pi exited with 1\n# boom", "https://run");
   assert.match(nv.comment, /^<!-- seidroid-review:no-verdict -->\n\*\*This review did not complete\.\*\*.*pi exited with 1 # boom\./);
   assert.deepEqual(nv.check, { conclusion: "failure", title: "No verdict", summary: "pi exited with 1 # boom" });
+});
+
+test("deep reviews open with a Deep review heading carrying time and cost", () => {
+  assert.equal(deepHeading(), "");
+  assert.equal(deepHeading({ tier: "standard", durationSeconds: 90, cost: 2.5 }), "");
+  assert.equal(deepHeading({ tier: "deep" }), "**Deep review**");
+  assert.equal(deepHeading({ tier: "deep", durationSeconds: 45, cost: 1.2 }), "**Deep review** · 45s · $1.20");
+  assert.equal(deepHeading({ tier: "deep", durationSeconds: 120, cost: 2.55 }), "**Deep review** · 2m · $2.55");
+  assert.equal(deepHeading({ tier: "deep", durationSeconds: 252, cost: 3.1 }), "**Deep review** · 4m 12s · $3.10");
+
+  const meta = { tier: "deep" as const, durationSeconds: 252, cost: 2.55 };
+  const s = summaryComment(verdict({}), false, "https://run", [], undefined, undefined, meta);
+  assert.match(s, /^<!-- seidroid-review -->\n\*\*Deep review\*\* · 4m 12s · \$2\.55\n\nAdds a thing\./);
+  const c = checkOutput(verdict({}), false, [], meta);
+  assert.equal(c.title, "0 findings");
+  assert.match(c.summary, /^\*\*Deep review\*\* · 4m 12s · \$2\.55\n\nAdds a thing\./);
+  const nv = noVerdict("timed out", "https://run", meta);
+  assert.match(nv.comment, /^<!-- seidroid-review:no-verdict -->\n\*\*Deep review\*\* · 4m 12s · \$2\.55\n\n\*\*This review did not complete\.\*\*/);
 });

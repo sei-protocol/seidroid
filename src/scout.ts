@@ -67,10 +67,25 @@ export const crossCheck = (i: number, n: number): string =>
 /** THINKING_LEVELS are the thinking levels pi takes. */
 export const THINKING_LEVELS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/** Tier is the review tier: standard uses the workflow's configured models; deep uses fixed models in seidroid's code. */
+export type Tier = "standard" | "deep";
+
 /** ScoutModel is a scout model with the thinking level it reads at. */
 export interface ScoutModel {
   model: string;
   thinking: string;
+}
+
+/** DEEP_SCOUTS is the fixed scout list for a deep review, not configurable by callers. */
+export const DEEP_SCOUTS: readonly ScoutModel[] = [{ model: "openai/gpt-6.3-astra", thinking: "medium" }];
+
+/** DEEP_REVIEW is the fixed review model and thinking level for a deep review, not configurable by callers. */
+export const DEEP_REVIEW = { model: "anthropic/claude-opus-5-5", thinking: "high" } as const;
+
+/** scoutsFor returns the scouts for a review tier: fixed for deep, configured for standard. */
+export function scoutsFor(tier: Tier, configured: readonly string[], thinking: string): ScoutModel[] {
+  if (tier === "deep") return DEEP_SCOUTS.map((s) => ({ ...s }));
+  return configured.map((m) => scoutModel(m, thinking));
 }
 
 /**

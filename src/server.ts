@@ -6,9 +6,10 @@ import { all, type GitHub } from "./github.ts";
 import { githubKeys, verifyToken, type Claims } from "./oidc.ts";
 import { parseAccepted } from "./accepted.ts";
 import { comparer, pending, type CompareConfig } from "./compare.ts";
-import { failureReason, metrics, recordRuns, runStats, type Metrics } from "./metrics.ts";
+import { failureReason, metrics, recordRuns, runStats, type Metrics, type RunStats } from "./metrics.ts";
 import { publish, recordedHistory, type Outcome, type Report } from "./publish.ts";
 import { replyBody, type Unapproved } from "./render.ts";
+import type { Tier } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { files, MAX_SESSION } from "./session.ts";
 import { clip, guidelinesPath, oneLine } from "./text.ts";
@@ -25,6 +26,8 @@ export interface Config {
   /** Bot logins that may ask for a review without being on the team. */
   bots: string[];
   checkName: string;
+  /** Maximum deep reviews allowed per repository per UTC day. Defaults to 10. */
+  deepDailyCap?: number;
   /** Where to find v1's verdict on a commit reviewed in shadow; without it nothing is compared. */
   compare?: CompareConfig;
   /** The key prefix every review session is kept under, as slash-separated segments. */
@@ -42,6 +45,8 @@ export interface Deps {
   schedule?(tick: () => Promise<void>): void;
   /** sessions keeps each pull request's review session; without it the service keeps none. */
   sessions?: Sessions;
+  /** now returns the current epoch time in milliseconds, for testing daily caps. */
+  now?: () => number;
 }
 
 /** Sessions is a store of packed review sessions by key. */
@@ -114,6 +119,25 @@ const COMPARE_EVERY_MS = 2 * 60_000;
 const SHA = /^[0-9a-f]{40}$/;
 const CALLER = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 const COMMITS_MS = 30_000;
+const DAY_MS = 86_400_000;
+
+export const DEFAULT_DEEP_DAILY_CAP = 10;
+
+/** parseDeepDailyCap parses SEIDROID_DEEP_DAILY_CAP as a non-negative integer. */
+export function parseDeepDailyCap(raw: string): number {
+  if (!/^\d+$/.test(raw)) throw new Error(`SEIDROID_DEEP_DAILY_CAP must be a non-negative integer, not ${JSON.stringify(raw)}`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n)) throw new Error(`SEIDROID_DEEP_DAILY_CAP must be a non-negative integer, not ${JSON.stringify(raw)}`);
+  return n;
+}
+
+function parseTier(raw: unknown): Tier {
+  if (raw === undefined || raw === "standard") return "standard";
+  if (raw === "deep") return "deep";
+  throw new HttpError(400, "tier must be standard or deep");
+}
+
+const utcDay = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 
 interface Signed {
   sha: string;
@@ -124,10 +148,31 @@ interface Signed {
 /** handler serves the seidroid service: the runner proves which workflow run it is with its OIDC token, and the service acts as the App. */
 export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const prefix = sessionPrefix(cfg.sessionPrefix ?? "");
+  const now = deps.now ?? Date.now;
+  const deepCap = cfg.deepDailyCap ?? DEFAULT_DEEP_DAILY_CAP;
+  if (!Number.isSafeInteger(deepCap) || deepCap < 0) throw new Error(`deepDailyCap must be a non-negative integer, not ${deepCap}`);
+  const deepRuns = new Map<string, Map<string, Set<string>>>();
   const used = new Map<string, number>();
   const m = metrics();
   const cmp = cfg.compare && comparer(m, { ...cfg.compare, checkName: cfg.checkName }, deps);
   if (cmp) deps.schedule?.(() => cmp.tick());
+
+  /** admitDeep enforces that a deep review comes from a comment and fits within the repository's UTC daily cap. */
+  const admitDeep = (claims: Claims): void => {
+    if (!Object.hasOwn(ASKED, claims.event_name)) throw new HttpError(403, "only a comment may ask for a deep review", "deep_event");
+    const t = now();
+    const today = utcDay(t);
+    const yesterday = utcDay(t - DAY_MS);
+    for (const day of deepRuns.keys()) if (day !== today && day !== yesterday) deepRuns.delete(day);
+    const runKey = `${claims.run_id}:${claims.run_attempt}`;
+    if (deepRuns.get(today)?.get(claims.repository)?.has(runKey) || deepRuns.get(yesterday)?.get(claims.repository)?.has(runKey)) return;
+    if ((deepRuns.get(today)?.get(claims.repository)?.size ?? 0) >= deepCap) {
+      throw new HttpError(429, `${claims.repository} has reached its daily limit of ${deepCap} deep reviews`, { reason: "deep_cap", code: "deep_cap" });
+    }
+    const repos = deepRuns.get(today) ?? (deepRuns.set(today, new Map()), deepRuns.get(today)!);
+    const runs = repos.get(claims.repository) ?? (repos.set(claims.repository, new Set()), repos.get(claims.repository)!);
+    runs.add(runKey);
+  };
 
   const authorize = async (req: IncomingMessage): Promise<{ claims: Claims; gh: GitHub; owner: string; repo: string }> => {
     const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
@@ -268,12 +313,16 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const { claims, gh, owner, repo } = await authorize(req);
       const body = await json(req);
       const pr = positive(body.pr, "pr");
+      const tier = parseTier(body.tier);
+      const commentId = body.comment !== undefined ? positive(body.comment, "comment") : undefined;
       const author = (await must(gh.rest<{ user: { login: string } }>("GET", `/repos/${owner}/${repo}/pulls/${pr}`), "read the pull request")).user.login;
       const actor = await admits(gh, claims.actor);
-      if (actor && body.comment !== undefined) {
-        const path = `/repos/${owner}/${repo}/issues/comments/${positive(body.comment, "comment")}`;
-        const comment = await must(gh.rest<{ user: { login: string } }>("GET", path), "read the comment");
-        if (comment.user.login === claims.actor) await gh.rest("POST", `${path}/reactions`, { content: "eyes" });
+      const comment = actor && commentId !== undefined
+        ? await must(gh.rest<{ user: { login: string } }>("GET", `/repos/${owner}/${repo}/issues/comments/${commentId}`), "read the comment")
+        : undefined;
+      if (actor && tier === "deep") admitDeep(claims);
+      if (comment && comment.user.login === claims.actor) {
+        await gh.rest("POST", `/repos/${owner}/${repo}/issues/comments/${commentId}/reactions`, { content: "eyes" });
       }
       return { actor, author: await admits(gh, author) };
     },
@@ -366,6 +415,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const { claims, gh, owner, repo } = await authorize(req);
       const body = await json(req);
       const pr = positive(body.pr, "pr");
+      const tier = parseTier(body.tier);
       if (typeof body.head !== "string" || !SHA.test(body.head)) throw new HttpError(400, "head must be a commit sha");
       const base = `/repos/${owner}/${repo}`;
       const pull = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
@@ -375,17 +425,21 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
         const cmp = await gh.rest<{ status: string }>("GET", `${base}/compare/${body.head}...${pull.head.sha}`);
         if (cmp.data?.status !== "ahead") throw new HttpError(409, `${body.head} is not on pull request ${pr}`);
       }
+      if (tier === "deep") admitDeep(claims);
       const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
       const shadow = body.shadow !== false;
-      const compared = cmp && shadow;
+      const compared = cmp && shadow && tier === "standard";
       // A push run approves only the head it was started for, which a re-run or a later push may have moved past.
       const asked = body.approve === true && (claims.event_name !== "pull_request" || (await mergeParents(gh, claims))[1] === body.head);
       const unapproved = asked ? await withholds(gh, claims, base, pr, pull, body.head, body.requireVerifiedCommits === true) : undefined;
       const approve = asked && !unapproved;
-      const target = { owner, repo, pr, head: body.head, bot: await deps.bot(), runUrl, checkName: cfg.checkName, includeNits: body.includeNits === true, shadow, aiReviewCheck: !shadow && body.aiReviewCheck === true, approve, unapproved, externalId: compared ? pending(seconds(body.durationMs)) : undefined };
+      const durationSeconds = seconds(body.durationMs);
+      const runs = runStats(body.runs);
+      const cost = runs.length > 0 ? runs.reduce((sum, r) => sum + r.cost, 0) : undefined;
+      const target = { owner, repo, pr, head: body.head, bot: await deps.bot(), runUrl, checkName: cfg.checkName, includeNits: body.includeNits === true, shadow, aiReviewCheck: !shadow && body.aiReviewCheck === true, approve, unapproved, externalId: compared ? pending(durationSeconds) : undefined, tier, durationSeconds, cost };
       const outcome = await outcomeOf(gh, base, pull.base.sha, body.outcome, guidelinesPath(body.guidelines));
       const report = await deps.publish(gh, target, outcome);
-      observe(m, claims, target.shadow, target.includeNits, outcome, report, body);
+      observe(m, claims, target.shadow, target.includeNits, tier, outcome, report, body, durationSeconds, runs);
       if (compared) {
         cmp.add(owner, repo, body.head);
       }
@@ -441,21 +495,20 @@ const seconds = (ms: unknown): number | undefined => (typeof ms === "number" && 
 const SESSION_STATES = ["restored", "none", "off", "unavailable"];
 
 /** observe records a published review in m: its verdict, its findings and the model runs the job reports. */
-function observe(m: Metrics, claims: Claims, shadow: boolean, includeNits: boolean, outcome: Outcome, report: Report, body: any): void {
+function observe(m: Metrics, claims: Claims, shadow: boolean, includeNits: boolean, tier: Tier, outcome: Outcome, report: Report, body: any, took: number | undefined, runs: readonly RunStats[]): void {
   const repo = claims.repository;
   const mode = shadow ? "shadow" : "live";
   const v: Verdict | undefined = "verdict" in outcome ? outcome.verdict : undefined;
-  m.reviews.inc({ repo, mode, trigger: claims.event_name === "pull_request" ? "push" : "comment", conclusion: report.conclusion, settled: !v ? "none" : v.settledBy ? "scouts" : "review" });
-  if ("failure" in outcome) m.reviewFailures.inc({ repo, reason: failureReason(outcome.failure) });
-  const took = seconds(body.durationMs);
-  if (took !== undefined) m.reviewSeconds.observe({ repo, mode }, took);
+  m.reviews.inc({ repo, mode, trigger: claims.event_name === "pull_request" ? "push" : "comment", tier, conclusion: report.conclusion, settled: !v ? "none" : v.settledBy ? "scouts" : "review" });
+  if ("failure" in outcome) m.reviewFailures.inc({ repo, tier, reason: failureReason(outcome.failure) });
+  if (took !== undefined) m.reviewSeconds.observe({ repo, mode, tier }, took);
   if (v) {
     const severity = { blocker: blockers(v).length, suggestion: nonBlockers(v).length, nit: 0, pre_existing: preExisting(v).length };
     for (const f of reportedFindings(v)) if (f.severity !== "nit" || includeNits) severity[f.severity]++;
-    for (const [s, n] of Object.entries(severity)) m.findings.inc({ repo, mode, severity: s }, n);
+    for (const [s, n] of Object.entries(severity)) m.findings.inc({ repo, mode, tier, severity: s }, n);
   }
   for (const [placement, n] of [["inline", report.inline], ["file", report.file], ["reply", report.replied], ["unplaced", report.unplaced]] as const) m.placed.inc({ repo, placement }, n);
-  recordRuns(m, repo, runStats(body.runs));
+  recordRuns(m, repo, runs, tier);
   m.sessions.inc({ repo, mode, session: SESSION_STATES.includes(body.session) ? body.session : "unknown" });
 }
 
@@ -567,6 +620,7 @@ if (import.meta.main) {
     team: env("SEIDROID_TEAM"),
     bots: env("SEIDROID_BOTS", "").split(",").filter((b) => b !== ""),
     checkName: env("SEIDROID_CHECK_NAME", "Seidroid Review"),
+    deepDailyCap: parseDeepDailyCap(env("SEIDROID_DEEP_DAILY_CAP", String(DEFAULT_DEEP_DAILY_CAP))),
     sessionPrefix: env("SEIDROID_SESSION_PREFIX", ""),
   };
   const v1Check = env("SEIDROID_COMPARE_CHECK", "review");

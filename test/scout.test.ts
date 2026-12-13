@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { carriesOn, crossCheck, readingOf, scoutModel, scoutPrompt } from "../src/scout.ts";
+import { carriesOn, crossCheck, DEEP_REVIEW, DEEP_SCOUTS, readingOf, scoutModel, scoutPrompt, scoutsFor } from "../src/scout.ts";
 
 const clean = { read: 4, findings: [] };
 
@@ -50,4 +50,16 @@ test("carriesOn lists every earlier finding or none", () => {
   const f = { file: "a.go", line: 1, severity: "low" as const, detail: "d" };
   assert.equal(carriesOn(Array(25).fill(f)), true);
   assert.equal(carriesOn(Array(26).fill(f)), false);
+});
+
+test("scoutsFor fixes the deep scout list and review model regardless of caller settings", () => {
+  const deep = scoutsFor("deep", ["openai/gpt-6.2-sol", "google-vertex/gemini-4-neon:xhigh"], "xhigh");
+  assert.deepEqual(deep, [{ model: "openai/gpt-6.3-astra", thinking: "medium" }]);
+  deep[0]!.thinking = "max";
+  assert.deepEqual(DEEP_SCOUTS, [{ model: "openai/gpt-6.3-astra", thinking: "medium" }]);
+  assert.deepEqual(DEEP_REVIEW, { model: "anthropic/claude-opus-5-5", thinking: "high" });
+  assert.deepEqual(scoutsFor("standard", ["openai/gpt-6.2-sol", "google-vertex/gemini-4-neon:low"], "high"), [
+    { model: "openai/gpt-6.2-sol", thinking: "high" },
+    { model: "google-vertex/gemini-4-neon", thinking: "low" },
+  ]);
 });

@@ -1,7 +1,8 @@
 import { all, type GitHub, type Response } from "./github.ts";
 import { recordedThreads, recordFindings, type PriorThread } from "./history.ts";
 import { partition, type DiffFile } from "./place.ts";
-import { checkOutput, findingComment, findingDetail, MARKER, noVerdict, repeatComment, summaryComment, type CheckOutput, type Moved, type Unapproved } from "./render.ts";
+import { checkOutput, findingComment, findingDetail, MARKER, noVerdict, repeatComment, summaryComment, type CheckOutput, type Moved, type ReviewMeta, type Unapproved } from "./render.ts";
+import type { Tier } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { buildThreadPlan, placeableFindings, standing, type Finding, type ThreadPlan, type Verdict } from "./verdict.ts";
 
@@ -27,6 +28,12 @@ export interface Target {
   unapproved?: Unapproved;
   /** The check run's external_id, if any. */
   externalId?: string;
+  /** Review tier; deep reviews open with a Deep review heading and their time and cost. */
+  tier?: Tier;
+  /** Review wall time in seconds, shown on deep reviews. */
+  durationSeconds?: number;
+  /** Total model cost in USD, shown on deep reviews. */
+  cost?: number;
 }
 
 export type Outcome = { verdict: Verdict } | { failure: string };
@@ -58,10 +65,11 @@ const MAX_HISTORY_COMMITS = 30;
 /** publish posts a review outcome on the pull request as the App, and reports what landed. */
 export async function publish(gh: GitHub, t: Target, outcome: Outcome, literals: readonly string[] = []): Promise<Report> {
   const base = `/repos/${t.owner}/${t.repo}`;
+  const meta: ReviewMeta = { tier: t.tier, durationSeconds: t.durationSeconds, cost: t.cost };
   const report: Report = { conclusion: "failure", title: "", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "" };
   const secret = "verdict" in outcome ? scanSecrets(JSON.stringify(outcome.verdict), literals) : "";
   if ("failure" in outcome || secret) {
-    const nv = noVerdict("failure" in outcome ? outcome.failure : `the review names something shaped like a ${secret}, so none of it was posted`, t.runUrl);
+    const nv = noVerdict("failure" in outcome ? outcome.failure : `the review names something shaped like a ${secret}, so none of it was posted`, t.runUrl, meta);
     report.conclusion = nv.check.conclusion;
     report.title = nv.check.title;
     await check(gh, base, t, nv.check);
@@ -102,7 +110,7 @@ export async function publish(gh: GitHub, t: Target, outcome: Outcome, literals:
       const res = await gh.rest("POST", `${base}/pulls/${t.pr}/reviews`, {
         commit_id: t.head,
         event,
-        body: summaryComment(v, t.includeNits, t.runUrl, unplaced, moved, decision === "approve" ? t.unapproved : undefined),
+        body: summaryComment(v, t.includeNits, t.runUrl, unplaced, moved, decision === "approve" ? t.unapproved : undefined, meta),
         comments: comments.map((f) => ({ path: f.file, line: f.line, side: f.side, body: findingComment(f) })),
       });
       return res.status >= 500 || res.status === 0 ? landedAnyway(gh, base, t, res) : res;
@@ -123,7 +131,7 @@ export async function publish(gh: GitHub, t: Target, outcome: Outcome, literals:
     await clearNotices(gh, base, t);
   }
 
-  const out = { ...checkOutput(v, t.includeNits, unplaced), text: recordFindings(t.pr, placeableFindings(v, t.includeNits, new Set())) };
+  const out = { ...checkOutput(v, t.includeNits, unplaced, meta), text: recordFindings(t.pr, placeableFindings(v, t.includeNits, new Set())) };
   report.conclusion = out.conclusion;
   report.title = out.title;
   report.unplaced = unplaced.length;
