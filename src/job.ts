@@ -496,6 +496,13 @@ async function pullAt(gh: GitHub, base: string, pr: number, head: string): Promi
   return { ...got.data, head: { ...got.data.head, sha: head } };
 }
 
+/** pullLabels reads the pull request's current label names from GitHub. */
+export async function pullLabels(gh: GitHub, base: string, pr: number): Promise<string[]> {
+  const got = await gh.rest<{ labels?: { name: string }[] }>("GET", `${base}/pulls/${pr}`);
+  if (got.status !== 200) throw new Error(`could not read pull request ${pr}: ${got.status}`);
+  return (got.data.labels ?? []).map((l) => l.name);
+}
+
 const PREPARE_MS = 15 * 60_000;
 /** WARM_MS bounds warm as PREPARE_MS bounds prepare; a review also ends warm when its scouts must have ended, so waiting for warm never takes the review's own time. */
 const WARM_MS = 15 * 60_000;
@@ -735,13 +742,21 @@ function deepCapNote(cap?: number): string {
 
 /**
  * decideReply turns the reply model's submission into the comment body to post and whether to
- * start a review in the same workflow run, enforcing skip-review-label, team membership and the
- * deep daily cap through allow.
+ * start a review in the same workflow run, re-reading the pull request's labels before starting
+ * a review and enforcing team membership and the deep daily cap through allow.
  */
 export async function decideReply(
   raw: unknown,
   failure: string,
-  opts: { pr: number; labels: readonly string[]; skipLabel: string; allow: Allow; secrets: readonly string[] },
+  opts: {
+    pr: number;
+    commentBody: string;
+    phrase: string;
+    readLabels: () => Promise<readonly string[]>;
+    skipLabel: string;
+    allow: Allow;
+    secrets: readonly string[];
+  },
 ): Promise<ReplyDecision> {
   const plain = (body: string): ReplyDecision => ({ body, run: false, tier: "standard", deepCapped: false, ask: "" });
   const s = parseReplySubmission(raw);
@@ -753,7 +768,7 @@ export async function decideReply(
   if (s.action === "answer") {
     return plain(scanSecrets(s.body, opts.secrets) ? "My answer carried a credential, so I withheld it." : s.body);
   }
-  if (opts.skipLabel && opts.labels.includes(opts.skipLabel)) {
+  if (opts.skipLabel && (await opts.readLabels()).includes(opts.skipLabel)) {
     return plain(`This pull request has the \`${opts.skipLabel}\` label, so I did not start a review.`);
   }
   const want: Tier = s.action === "deep_review" ? "deep" : "standard";
@@ -763,7 +778,8 @@ export async function decideReply(
   const tier: Tier = deepCapped ? "standard" : want;
   const fallback = tier === "deep" ? "Starting a deep review." : "Starting a review.";
   const body = deepCapped ? deepCapNote(res.deepCap) : scanSecrets(s.body, opts.secrets) ? fallback : s.body;
-  const rawAsk = clip((s.ask ?? "").trim(), MAX_ASK);
+  const hint = (s.ask ?? "").trim();
+  const rawAsk = hint && opts.commentBody.includes(hint) ? clip(hint, MAX_ASK) : besides(opts.commentBody, opts.phrase);
   const ask = rawAsk && !scanSecrets(rawAsk, opts.secrets) ? rawAsk : "";
   return { body, run: true, tier, deepCapped, ask };
 }
@@ -795,10 +811,14 @@ async function reply(o: Record<string, string>): Promise<void> {
   const sessionDir = o["session-dir"] || undefined;
   if (sessionDir) await loadSession(o.service, { pr, comment, shadow: o.shadow !== "false" }, sessionDir);
   await run({ role: "reply", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs: Number(o["timeout-seconds"]) * 1000, sessionDir, home, transcript: keepsTranscripts(o) });
-  const labels = (pull.labels ?? []).map((l: { name: string }) => l.name);
+  const commentBody = process.env.GITHUB_EVENT_PATH
+    ? commentOf({ name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR ?? "", payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")) })?.body ?? ""
+    : "";
   const decision = await decideReply(submitted(dir), failed(dir), {
     pr,
-    labels,
+    commentBody,
+    phrase: o["trigger-phrase"] || "@seidroid",
+    readLabels: () => pullLabels(gh, base, pr),
     skipLabel: o["skip-review-label"],
     allow: (p, c, t) => service(o.service, "/allow", { pr: p, ...(c !== undefined ? { comment: c } : {}), ...(t === "deep" ? { tier: t } : {}) }),
     secrets: held(),
