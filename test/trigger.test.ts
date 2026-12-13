@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import test from "node:test";
 import { runCli } from "../src/cli.ts";
@@ -7,7 +8,7 @@ import type { GitHub } from "../src/github.ts";
 import { guard } from "../src/job.ts";
 import type { Claims } from "../src/oidc.ts";
 import { handler, type Config, type Sessions } from "../src/server.ts";
-import { hmacTicketSigner, rsaTicketSigner } from "../src/ticket.ts";
+import { DEFAULT_TICKET_TTL_SECONDS, hmacTicketSigner, rsaTicketSigner } from "../src/ticket.ts";
 import { formatTriggerResult, parsePrArg, triggerExitCode, triggerReview } from "../src/trigger.ts";
 
 const HEAD = "a".repeat(40);
@@ -438,4 +439,401 @@ test("CLI and trigger client parse PR args, call POST /trigger, and poll with --
   assert.equal(code, 0);
   assert.equal(err, "");
   assert.equal(JSON.parse(out).runUrl, "https://github.com/sei-protocol/seidroid/actions/runs/123");
+});
+
+test("dispatch tickets are single-use per run, survive restarts in sessions, and stay out of workflow step env", async () => {
+  const signer = hmacTicketSigner(randomBytes(32));
+  const store = new Map<string, Buffer>();
+  const sessions: Sessions = {
+    get: async (k) => store.get(k),
+    put: async (k, v) => { store.set(k, v); },
+  };
+  let nextClaims = claims({ run_id: "100", run_attempt: "1" });
+  const makeServer = () => start(handler(cfg({ sessionPrefix: "review/dev" }), {
+    verify: async () => ({ ...nextClaims, jti: Math.random().toString(36).slice(2) }),
+    github: async () => fakeGitHub(),
+    bot: async () => "seidroid[bot]",
+    tickets: signer,
+    sessions,
+    publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+  }));
+
+  const ticket = signer.sign({ id: "single-use-1", repo: "sei-protocol/seidroid", pr: 7, head: HEAD, tier: "standard", deepCapped: false, requester: "alice" });
+  const srv1 = await makeServer();
+  try {
+    // Unbound ticket is refused on /session and /publish before /allow.
+    const unboundSession = await fetch(`${srv1.url}/session?pr=7&mode=review`, {
+      headers: { Authorization: "Bearer oidc", "X-Seidroid-Ticket": ticket },
+    });
+    assert.equal(unboundSession.status, 403);
+    const unboundPublish = await fetch(`${srv1.url}/publish`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, head: HEAD, tier: "standard", ticket, outcome: { failure: "x" } }),
+    });
+    assert.equal(unboundPublish.status, 403);
+
+    // First run binds the ticket at /allow and can use /session and /publish.
+    const allow1 = await fetch(`${srv1.url}/allow`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, ticket }),
+    });
+    assert.equal(allow1.status, 200);
+    assert.ok(store.has("review/dev/tickets/single-use-1"));
+
+    const session1 = await fetch(`${srv1.url}/session?pr=7&mode=review`, {
+      headers: { Authorization: "Bearer oidc", "X-Seidroid-Ticket": ticket },
+    });
+    assert.equal(session1.status, 404);
+    const pub1 = await fetch(`${srv1.url}/publish`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, head: HEAD, tier: "standard", ticket, outcome: { failure: "x" } }),
+    });
+    assert.equal(pub1.status, 200);
+
+    // A different run_attempt or run_id is rejected on /allow, /session, and /publish.
+    for (const replay of [claims({ run_id: "100", run_attempt: "2" }), claims({ run_id: "101", run_attempt: "1" })]) {
+      nextClaims = replay;
+      const rAllow = await fetch(`${srv1.url}/allow`, {
+        method: "POST",
+        headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+        body: JSON.stringify({ pr: 7, ticket }),
+      });
+      assert.equal(rAllow.status, 403);
+      const rSess = await fetch(`${srv1.url}/session?pr=7&mode=review`, {
+        headers: { Authorization: "Bearer oidc", "X-Seidroid-Ticket": ticket },
+      });
+      assert.equal(rSess.status, 403);
+      const rPub = await fetch(`${srv1.url}/publish`, {
+        method: "POST",
+        headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+        body: JSON.stringify({ pr: 7, head: HEAD, tier: "standard", ticket, outcome: { failure: "x" } }),
+      });
+      assert.equal(rPub.status, 403);
+    }
+  } finally {
+    await srv1.close();
+  }
+
+  // After restart (fresh handler with same sessions store), replay from another run is still rejected.
+  const srv2 = await makeServer();
+  try {
+    nextClaims = claims({ run_id: "200", run_attempt: "1" });
+    const afterRestart = await fetch(`${srv2.url}/allow`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, ticket }),
+    });
+    assert.equal(afterRestart.status, 403);
+
+    // Original run still matches its persisted binding.
+    nextClaims = claims({ run_id: "100", run_attempt: "1" });
+    const sameRun = await fetch(`${srv2.url}/publish`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, head: HEAD, tier: "standard", ticket, outcome: { failure: "x" } }),
+    });
+    assert.equal(sameRun.status, 200);
+  } finally {
+    await srv2.close();
+  }
+
+  // Workflow must not expose the ticket in step env, and guard masks it in Actions.
+  const reviewYml = readFileSync(new URL("../.github/workflows/review.yml", import.meta.url), "utf8");
+  assert.doesNotMatch(reviewYml, /SEIDROID_TICKET\s*:/);
+
+  const prevActions = process.env.GITHUB_ACTIONS;
+  let masked = "";
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.env.GITHUB_ACTIONS = "true";
+  (process.stdout.write as any) = (chunk: string | Uint8Array) => {
+    masked += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  };
+  try {
+    await guard(
+      {
+        name: "workflow_dispatch",
+        actor: "seidroid[bot]",
+        payload: { repository: { full_name: "sei-protocol/seidroid" }, inputs: { pr: "7", ticket: "secret-ticket-value" } },
+      },
+      { phrase: "@seidroid", skipLabel: "ai: skip-review", reReviewOnPush: false, allowedBots: [], shadow: false },
+      fakeGitHub(),
+      async () => ({ actor: true, author: true, tier: "standard", head: HEAD, requester: "alice" }),
+      async () => false,
+    );
+  } finally {
+    process.stdout.write = origWrite;
+    if (prevActions === undefined) delete process.env.GITHUB_ACTIONS;
+    else process.env.GITHUB_ACTIONS = prevActions;
+  }
+  assert.match(masked, /::add-mask::secret-ticket-value/);
+});
+
+test("deep cap is charged per run and refuses a ticket already claimed by another run", async () => {
+  const signer = hmacTicketSigner(randomBytes(32));
+  let nextClaims = claims({ run_id: "300", run_attempt: "1" });
+  const dispatches: { path: string; body: any }[] = [];
+  const srv = await start(handler(cfg({ deepDailyCap: 1 }), {
+    verify: async () => ({ ...nextClaims, jti: Math.random().toString(36).slice(2) }),
+    github: async () => fakeGitHub({ dispatches }),
+    bot: async () => "seidroid[bot]",
+    tickets: signer,
+    user: async () => ({ status: 200, data: { login: "alice", type: "User" } }),
+    publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+  }));
+  try {
+    // Trigger reserves the single deep slot and mints a deep ticket.
+    const trig = await fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7, tier: "deep" }),
+    });
+    assert.equal(trig.status, 200);
+    const ticket1 = dispatches[0]!.body.inputs.ticket as string;
+
+    // Run 300:1 takes over the reservation at /allow and publishes deep.
+    const a1 = await fetch(`${srv.url}/allow`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, ticket: ticket1 }),
+    });
+    assert.equal(a1.status, 200);
+    assert.equal((await a1.json() as any).tier, "deep");
+
+    const p1 = await fetch(`${srv.url}/publish`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, head: HEAD, tier: "deep", ticket: ticket1, outcome: { failure: "x" } }),
+    });
+    assert.equal(p1.status, 200);
+
+    // Run 301:1 replaying ticket1 is rejected (403), not admitted as deep.
+    nextClaims = claims({ run_id: "301", run_attempt: "1" });
+    const replay = await fetch(`${srv.url}/allow`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, ticket: ticket1 }),
+    });
+    assert.equal(replay.status, 403);
+
+    // A second distinct deep ticket on run 302:1 is downgraded because run 300:1 consumed the cap.
+    const ticket2 = signer.sign({ id: "deep-2", repo: "sei-protocol/seidroid", pr: 7, head: HEAD, tier: "deep", deepCapped: false, requester: "alice" });
+    nextClaims = claims({ run_id: "302", run_attempt: "1" });
+    const a2 = await fetch(`${srv.url}/allow`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, ticket: ticket2 }),
+    });
+    assert.equal(a2.status, 200);
+    const a2Body = (await a2.json()) as any;
+    assert.equal(a2Body.tier, "standard");
+    assert.equal(a2Body.deepCapped, true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("POST /trigger reserves in-flight synchronously, clears on failure, never guesses runId, queries pull_request runs, canonicalizes repo, and echoes actual tier", async () => {
+  const signer = hmacTicketSigner(randomBytes(32));
+  const dispatches: { path: string; body: any }[] = [];
+  const runQueries: string[] = [];
+  let releaseChecks!: () => void;
+  let checksGate = new Promise<void>((r) => { releaseChecks = r; });
+  let failDispatch = false;
+  let dispatchReturnRunDetails = false;
+  let checks: unknown[] = [];
+
+  const gh: GitHub = {
+    async rest<T = unknown>(method: string, path: string, body?: unknown): Promise<{ status: number; data: T }> {
+      if (method === "GET" && /\/orgs\/[^/]+\/teams\/[^/]+\/memberships\//.test(path)) {
+        return { status: 200, data: { state: "active" } as T };
+      }
+      if (method === "GET" && /^\/repos\/[^/]+\/[^/]+$/i.test(path)) {
+        return { status: 200, data: { default_branch: "main", full_name: "sei-protocol/seidroid" } as T };
+      }
+      if (method === "GET" && /\/pulls\/7$/i.test(path)) {
+        return {
+          status: 200,
+          data: { state: "open", head: { sha: HEAD, repo: { id: 1 } }, base: { sha: BASE_SHA, repo: { id: 1 } }, user: { login: "alice" }, labels: [] } as T,
+        };
+      }
+      if (method === "GET" && path.includes("/check-runs")) {
+        await checksGate;
+        return { status: 200, data: { check_runs: checks } as T };
+      }
+      if (method === "GET" && path.includes("/actions/workflows/")) {
+        runQueries.push(path);
+        return {
+          status: 200,
+          data: {
+            workflow_runs: [{ id: 888, status: "in_progress", head_sha: BASE_SHA, created_at: new Date().toISOString(), html_url: "https://github.com/sei-protocol/seidroid/actions/runs/888" }],
+          } as T,
+        };
+      }
+      if (method === "POST" && path.endsWith("/dispatches")) {
+        if (failDispatch) return { status: 500, data: {} as T };
+        dispatches.push({ path, body });
+        return {
+          status: dispatchReturnRunDetails ? 200 : 204,
+          data: (dispatchReturnRunDetails ? { workflow_run_id: 777, html_url: "https://github.com/sei-protocol/seidroid/actions/runs/777" } : {}) as T,
+        };
+      }
+      return { status: 404, data: {} as T };
+    },
+    async graphql<T = unknown>(): Promise<T> { return {} as T; },
+  };
+
+  const srv = await start(handler(cfg({ deepDailyCap: 2 }), {
+    verify: async () => claims(),
+    github: async () => gh,
+    bot: async () => "seidroid[bot]",
+    tickets: signer,
+    user: async () => ({ status: 200, data: { login: "alice", type: "User" } }),
+    publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+  }));
+
+  try {
+    // 1. Concurrent overlapping requests: synchronous reservation ensures only one dispatches,
+    //    and canonicalization of SEI-PROTOCOL/SEIDROID matches sei-protocol/seidroid.
+    const req1 = fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/SEIDROID", pr: 7 }),
+    });
+    const req2 = fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7 }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    releaseChecks();
+    const [r1, r2] = await Promise.all([req1, req2]);
+    const [b1, b2] = (await Promise.all([r1.json(), r2.json()])) as any[];
+    assert.equal(dispatches.length, 1);
+    const dispatched = b1.dispatched ? b1 : b2;
+    const skipped = b1.dispatched ? b2 : b1;
+    assert.equal(dispatched.repo, "sei-protocol/seidroid");
+    assert.equal(skipped.skipped, true);
+    assert.equal(skipped.reason, "in_flight");
+    // 2. When dispatch returns 204 without workflow_run_id, never guess an uncorrelated runId.
+    assert.equal(dispatched.runId, undefined);
+    assert.equal(dispatched.runUrl, undefined);
+    // 3. Minted ticket uses canonical repo and TTL >= 3h (covers queueing + 60m timeout).
+    const parsedTicket = signer.verify(dispatches[0]!.body.inputs.ticket);
+    assert.equal(parsedTicket.repo, "sei-protocol/seidroid");
+    assert.ok(parsedTicket.exp - parsedTicket.iat >= 3 * 3600);
+    assert.ok(DEFAULT_TICKET_TTL_SECONDS >= 3 * 3600);
+    // 4. Workflow runs query targets pull_request events explicitly.
+    assert.ok(runQueries.some((q) => q.includes("event=pull_request")));
+  } finally {
+    await srv.close();
+  }
+
+  // 5. Failed dispatch clears the synchronous in-flight reservation so a retry succeeds.
+  checksGate = Promise.resolve();
+  failDispatch = true;
+  dispatchReturnRunDetails = true;
+  const srv2 = await start(handler(cfg(), {
+    verify: async () => claims(),
+    github: async () => gh,
+    bot: async () => "seidroid[bot]",
+    tickets: signer,
+    user: async () => ({ status: 200, data: { login: "alice", type: "User" } }),
+    publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+  }));
+  try {
+    const failed = await fetch(`${srv2.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7 }),
+    });
+    assert.equal(failed.status, 502);
+
+    failDispatch = false;
+    const retried = await fetch(`${srv2.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7 }),
+    });
+    assert.equal(retried.status, 200);
+    assert.equal((await retried.json() as any).dispatched, true);
+  } finally {
+    await srv2.close();
+  }
+
+  // 6. Skip response echoes the tier actually running on the check run, not the requested tier.
+  checks = [{ name: "Seidroid Review", status: "in_progress", app: { slug: "seidroid" }, details_url: "https://github.com/sei-protocol/seidroid/actions/runs/555", output: { summary: "Standard review" } }];
+  const srv3 = await start(handler(cfg(), {
+    verify: async () => claims(),
+    github: async () => gh,
+    bot: async () => "seidroid[bot]",
+    tickets: signer,
+    user: async () => ({ status: 200, data: { login: "alice", type: "User" } }),
+    publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+  }));
+  try {
+    const skipDeep = await fetch(`${srv3.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7, tier: "deep" }),
+    });
+    assert.equal(skipDeep.status, 200);
+    const skipBody = (await skipDeep.json()) as any;
+    assert.equal(skipBody.reason, "in_flight");
+    assert.equal(skipBody.tier, "standard");
+
+    checks = [{ name: "Seidroid Review", status: "in_progress", app: { slug: "seidroid" }, details_url: "https://github.com/sei-protocol/seidroid/actions/runs/556", output: { summary: "**Deep review** in progress" } }];
+    const skipStd = await fetch(`${srv3.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7, tier: "standard" }),
+    });
+    assert.equal(skipStd.status, 200);
+    assert.equal((await skipStd.json() as any).tier, "deep");
+  } finally {
+    await srv3.close();
+  }
+});
+
+test("triggerReview --wait fails non-zero when no runId is returned, but allows already_reviewed", async () => {
+  await assert.rejects(
+    triggerReview({
+      repo: "sei-protocol/seidroid",
+      pr: 42,
+      wait: true,
+      token: "pat-alice",
+      serviceUrl: "https://seidroid.example",
+      fetch: async () => new Response(JSON.stringify({
+        dispatched: true,
+        skipped: false,
+        repo: "sei-protocol/seidroid",
+        pr: 42,
+        head: HEAD,
+        tier: "standard",
+      }), { status: 200, headers: { "Content-Type": "application/json" } }),
+    }),
+    /workflow run ID/,
+  );
+
+  const already = await triggerReview({
+    repo: "sei-protocol/seidroid",
+    pr: 42,
+    wait: true,
+    token: "pat-alice",
+    serviceUrl: "https://seidroid.example",
+    fetch: async () => new Response(JSON.stringify({
+      dispatched: false,
+      skipped: true,
+      reason: "already_reviewed",
+      repo: "sei-protocol/seidroid",
+      pr: 42,
+      head: HEAD,
+      tier: "standard",
+    }), { status: 200, headers: { "Content-Type": "application/json" } }),
+  });
+  assert.equal(already.reason, "already_reviewed");
+  assert.equal(triggerExitCode(already), 0);
 });

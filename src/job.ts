@@ -124,6 +124,7 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
     if (!Number.isSafeInteger(dispatchPr) || dispatchPr <= 0) return deny(0, "workflow_dispatch requires a positive integer pr input");
     const rawTicket = typeof inputs.ticket === "string" ? inputs.ticket.trim() : "";
     if (!rawTicket) return deny(dispatchPr, "workflow_dispatch requires a signed trigger ticket");
+    if (process.env.GITHUB_ACTIONS === "true") process.stdout.write(`::add-mask::${rawTicket}\n`);
     let res: Awaited<ReturnType<Allow>>;
     try {
       res = await allow(dispatchPr, undefined, undefined, rawTicket);
@@ -722,7 +723,16 @@ async function review(o: Record<string, string>): Promise<void> {
   process.chdir(work);
   const transcript = keepsTranscripts(o);
 
-  const ticket = o.ticket || process.env.SEIDROID_TICKET || undefined;
+  let ticket = o.ticket || process.env.SEIDROID_TICKET || undefined;
+  if (!ticket && process.env.GITHUB_EVENT_NAME === "workflow_dispatch" && process.env.GITHUB_EVENT_PATH) {
+    try {
+      const ev = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+      if (typeof ev?.inputs?.ticket === "string" && ev.inputs.ticket.trim()) ticket = ev.inputs.ticket.trim();
+    } catch {
+      // ignore malformed event payload
+    }
+  }
+  if (ticket && process.env.GITHUB_ACTIONS === "true") process.stdout.write(`::add-mask::${ticket}\n`);
   const sessionDir = o["session-dir"] || undefined;
   const of = { pr, comment: Number(o.comment) || 0, shadow: o.shadow !== "false", ...(ticket ? { ticket } : {}) };
   const session = sessionDir ? await loadSession(o.service, of, sessionDir) : "off";

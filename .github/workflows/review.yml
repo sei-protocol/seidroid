@@ -343,7 +343,6 @@ jobs:
           AWS_BEDROCK_ROLE_ARN: ${{ vars.PLATFORM_CODE_AGENT_AWS_BEDROCK_ROLE_ARN }}
           AWS_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/aws-identity-token
           SERVICE: ${{ inputs.service-url }}
-          SEIDROID_TICKET: ${{ github.event.inputs.ticket }}
           PR: ${{ needs.guard.outputs.pr }}
           HEAD: ${{ needs.guard.outputs.head }}
           COMMENT: ${{ needs.guard.outputs.comment }}

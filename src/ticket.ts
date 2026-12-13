@@ -1,8 +1,8 @@
 import { createHmac, createPrivateKey, createPublicKey, sign, timingSafeEqual, verify, type KeyObject } from "node:crypto";
 import type { Tier } from "./scout.ts";
 
-/** DEFAULT_TICKET_TTL_SECONDS is how long a signed workflow_dispatch trigger ticket stays valid. */
-export const DEFAULT_TICKET_TTL_SECONDS = 3600;
+/** DEFAULT_TICKET_TTL_SECONDS is how long a signed workflow_dispatch trigger ticket stays valid (3h covers queueing plus the 60m job timeout). */
+export const DEFAULT_TICKET_TTL_SECONDS = 3 * 3600;
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA = /^[0-9a-f]{40}$/;

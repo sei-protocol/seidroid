@@ -121,7 +121,10 @@ export async function triggerReview(opts: TriggerOptions): Promise<TriggerResult
   }
   const result = data as TriggerResult;
 
-  if (opts.wait && result.runId !== undefined) {
+  if (opts.wait && result.reason !== "already_reviewed") {
+    if (result.runId === undefined) {
+      throw new Error(`cannot wait for review: service did not return a workflow run ID${result.runUrl ? ` (${result.runUrl})` : ""}`);
+    }
     const api = (opts.githubApi ?? "https://api.github.com").replace(/\/+$/, "");
     const pollMs = opts.pollIntervalMs ?? 5_000;
     const deadline = Date.now() + (opts.waitTimeoutMs ?? 45 * 60_000);
