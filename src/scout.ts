@@ -106,13 +106,17 @@ export function readingOf(name: string, got: ScoutSubmission | string): ScoutRea
   return { name, note: "", read: got.read, inert: got.inert, findings: got.findings };
 }
 
+/** MIN_SETTLING_SCOUTS is the fewest scouts that may approve an inert diff without a review turn. */
+export const MIN_SETTLING_SCOUTS = 2;
+
 /**
- * settleByScouts approves without a review turn when every scout read the whole diff,
- * found nothing and called it inert; otherwise it returns undefined.
+ * settleByScouts approves without a review turn when every scout (and at least
+ * MIN_SETTLING_SCOUTS of them) read the whole diff, found nothing and called it inert;
+ * otherwise it returns undefined.
  */
 export function settleByScouts(scouts: readonly ScoutReading[], diffLines: number): ReviewSubmission | undefined {
   const clean = (s: ScoutReading) => s.note === "" && s.read >= diffLines && s.inert && s.findings.length === 0;
-  if (diffLines <= 0 || scouts.length === 0 || !scouts.every(clean)) {
+  if (diffLines <= 0 || scouts.length < MIN_SETTLING_SCOUTS || !scouts.every(clean)) {
     return undefined;
   }
   return {

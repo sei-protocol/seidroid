@@ -26,14 +26,16 @@ for each review by commenting `@seidroid review`, unless the caller sets
 
 ## The scouts
 
-Before the review, each model in `scout-models` reads the diff on its own as a cross-check. A
-scout reads at `thinking` unless its entry ends in a level, as in
-`google-vertex/gemini-4-neon:medium`. Only a last `:` part that is a pi thinking level counts as
-one, since model ids such as Bedrock's `...-v1:0` hold `:` too, and a last part of letters that is
-no level fails the job. Each scout may read for `scout-timeout-minutes`, 10 by default and never
+Before the review, each model in `scout-models` reads the diff on its own as a cross-check
+(`openai/gpt-6.1-terra` by default). A scout reads at `thinking` unless its entry ends in a level,
+as in `google-vertex/gemini-4-neon:medium`. Only a last `:` part that is a pi thinking level counts
+as one, since model ids such as Bedrock's `...-v1:0` hold `:` too, and a last part of letters that
+is no level fails the job. Each scout may read for `scout-timeout-minutes`, 10 by default and never
 more than the review may take; one still reading then is stopped, and the review goes on with the
-others, saying that cross-check was cut off for time. Each scout's `run.json` records its
-thinking level and, when it was cut off, that it timed out.
+others, saying that cross-check was cut off for time. When every scout — and at least two of
+them — reads the whole diff, finds nothing and reports every changed line inert, they settle the
+pull request without a review turn; with fewer scouts, the review always runs. Each scout's
+`run.json` records its thinking level and, when it was cut off, that it timed out.
 
 ## The review's shell
 

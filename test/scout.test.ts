@@ -32,22 +32,48 @@ test("crossCheck labels one scout alone and several by position", () => {
   assert.deepEqual([1, 2, 3].map(crossChecks), ["the cross-check", "both cross-checks", "all 3 cross-checks"]);
 });
 
-test("settleByScouts approves only when every scout read an inert, clean diff", () => {
-  const settled = settleByScouts([readingOf("cross-check A", inert), readingOf("cross-check B", { ...inert, read: 9 })], 4);
-  assert.equal(settled?.decision, "approve");
-  assert.equal(settled?.read, 4);
-  assert.match(settled!.summary, /^Settled by both cross-checks without a review turn: /);
-  assert.match(settleByScouts([readingOf("openai/gpt-x", inert)], 4)!.summary, /^Settled by the cross-check without a review turn: /);
-  assert.doesNotMatch(settleByScouts([readingOf("openai/gpt-x", inert)], 4)!.summary, /gpt|openai/);
-  for (const other of [
-    readingOf("b", "failed"),
-    readingOf("b", { ...inert, inert: false }),
-    readingOf("b", { ...inert, findings: [{ file: "a", line: 1, severity: "low", detail: "x" }] }),
-  ]) {
-    assert.equal(settleByScouts([readingOf("a", inert), other], 4), undefined);
+test("settleByScouts approves only when at least two scouts read an inert, clean diff", () => {
+  const cases: {
+    name: string;
+    scouts: ReturnType<typeof readingOf>[];
+    diffLines: number;
+    want?: { read: number; summary: RegExp };
+  }[] = [
+    { name: "no scouts", scouts: [], diffLines: 4 },
+    { name: "one clean scout", scouts: [readingOf("openai/gpt-x", inert)], diffLines: 4 },
+    {
+      name: "two clean scouts",
+      scouts: [readingOf("openai/gpt-x", inert), readingOf("google-vertex/gemini-x", { ...inert, read: 9 })],
+      diffLines: 4,
+      want: { read: 4, summary: /^Settled by both cross-checks without a review turn: / },
+    },
+    {
+      name: "three clean scouts",
+      scouts: [readingOf("a", inert), readingOf("b", inert), readingOf("c", inert)],
+      diffLines: 4,
+      want: { read: 4, summary: /^Settled by all 3 cross-checks without a review turn: / },
+    },
+    { name: "one scout failed", scouts: [readingOf("a", inert), readingOf("b", "failed")], diffLines: 4 },
+    { name: "one scout reported non-inert", scouts: [readingOf("a", inert), readingOf("b", { ...inert, inert: false })], diffLines: 4 },
+    {
+      name: "one scout reported a finding",
+      scouts: [readingOf("a", inert), readingOf("b", { ...inert, findings: [{ file: "a", line: 1, severity: "low", detail: "x" }] })],
+      diffLines: 4,
+    },
+    { name: "read part of the diff", scouts: [readingOf("a", { ...inert, read: 5 }), readingOf("b", inert)], diffLines: 5 },
+    { name: "empty diff", scouts: [readingOf("a", inert), readingOf("b", inert)], diffLines: 0 },
+  ];
+  for (const c of cases) {
+    const got = settleByScouts(c.scouts, c.diffLines);
+    if (!c.want) {
+      assert.equal(got, undefined, c.name);
+      continue;
+    }
+    assert.equal(got?.decision, "approve", c.name);
+    assert.equal(got?.read, c.want.read, c.name);
+    assert.match(got!.summary, c.want.summary, c.name);
+    assert.doesNotMatch(got!.summary, /gpt|openai|gemini|vertex/, c.name);
   }
-  assert.equal(settleByScouts([readingOf("a", inert)], 5), undefined, "read part of the diff");
-  assert.equal(settleByScouts([], 4), undefined);
 });
 
 test("scoutPrompt points at the diff and the submit tool", () => {
