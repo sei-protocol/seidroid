@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { GitHub } from "../src/github.ts";
-import { besides, changesSince, conversation, decideReply, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, pullLabels, readsSince, recordInputs, requested, requestedTier, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, send, service, ServiceError, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
+import { besides, changesSince, conversation, decideReply, earlierFindings, finishReply, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, pullLabels, readsSince, recordInputs, requested, requestedTier, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, send, service, ServiceError, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
 import { changedLines, lineCount } from "../src/text.ts";
 import { canSandbox } from "../src/sandbox.ts";
 import { reviewPrompt } from "../src/prompt.ts";
@@ -350,6 +350,73 @@ test("decideReply derives ask from the triggering comment, re-reads labels, and 
     { ...baseOpts, commentBody: "@seidroid review Check super-secret-token" },
   );
   assert.deepEqual(leaked, { body: "Starting a review.", run: true, tier: "standard", deepCapped: false, ask: "" });
+});
+
+test("finishReply writes review outputs before posting and tolerates a failed acknowledgement, while pr_closed still skips", async () => {
+  const admitted = { body: "Starting a deep review.", run: true, tier: "deep" as const, deepCapped: false, ask: "Check locking." };
+
+  // Failed acknowledgement on an admitted review: outputs were written first, error is warned, review still starts.
+  const events: string[] = [];
+  const warnings: string[] = [];
+  const failedAck = await finishReply(
+    admitted,
+    async () => {
+      events.push("post");
+      throw new ServiceError("/reply", 500, "boom");
+    },
+    (chunk) => events.push(`out:${chunk}`),
+    () => events.push("skip"),
+    (msg) => warnings.push(msg),
+  );
+  assert.deepEqual(failedAck, { started: true });
+  assert.equal(events.length, 2);
+  assert.match(events[0]!, /^out:run=true\ntier=deep\ndeep_capped=false\nask<<.+\nCheck locking\.\n.+\n$/);
+  assert.equal(events[1], "post");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /500.*boom/);
+
+  // 409 pr_closed on an admitted review still skips and overrides run to false.
+  const closedOut: string[] = [];
+  let skipped = false;
+  const closed = await finishReply(
+    admitted,
+    async () => undefined,
+    (chunk) => closedOut.push(chunk),
+    () => (skipped = true),
+    () => assert.fail("should not warn on pr_closed"),
+  );
+  assert.deepEqual(closed, { started: false });
+  assert.equal(skipped, true);
+  assert.equal(closedOut.at(-1), "run=false\n");
+
+  // Plain answer still fails when /reply errors, and writes no outputs.
+  const answer = { body: "It locks on line 4.", run: false, tier: "standard" as const, deepCapped: false, ask: "" };
+  const answerOut: string[] = [];
+  await assert.rejects(
+    finishReply(
+      answer,
+      async () => {
+        throw new ServiceError("/reply", 500, "boom");
+      },
+      (chunk) => answerOut.push(chunk),
+      () => assert.fail("should not skip"),
+      () => assert.fail("should not warn"),
+    ),
+    /boom/,
+  );
+  assert.deepEqual(answerOut, []);
+
+  // Plain answer writes run=false after /reply succeeds.
+  const okOut: string[] = [];
+  const okRes = await finishReply(
+    answer,
+    async () => ({ url: "https://example/comment" }),
+    (chunk) => okOut.push(chunk),
+    () => assert.fail("should not skip"),
+    () => assert.fail("should not warn"),
+  );
+  assert.deepEqual(okRes, { url: "https://example/comment", started: false });
+  assert.match(okOut.join(""), /^run=false\ntier=standard\ndeep_capped=false\n/);
 });
 
 test("priorThreads keeps the finding threads a bot opened, with their replies", async () => {

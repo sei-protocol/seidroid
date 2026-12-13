@@ -784,6 +784,40 @@ export async function decideReply(
   return { body, run: true, tier, deepCapped, ask };
 }
 
+/**
+ * finishReply posts the reply acknowledgement and writes the workflow outputs for the review job.
+ * Once a review is admitted (decision.run), outputs are written before posting and a failed
+ * acknowledgement is logged rather than fatal, while 409 pr_closed still skips starting a review.
+ */
+export async function finishReply(
+  decision: ReplyDecision,
+  post: () => Promise<{ url?: string } | undefined>,
+  writeOutput: (chunk: string) => void,
+  onSkip: () => void,
+  onWarn: (message: string) => void,
+): Promise<{ url?: string; started: boolean }> {
+  const formatOutputs = (run: boolean): string => {
+    const eof = randomUUID();
+    return `run=${run}\ntier=${decision.tier}\ndeep_capped=${decision.deepCapped}\nask<<${eof}\n${decision.ask}\n${eof}\n`;
+  };
+  if (decision.run) writeOutput(formatOutputs(true));
+  let posted: { url?: string } | undefined;
+  try {
+    posted = await post();
+  } catch (e) {
+    if (!decision.run) throw e;
+    onWarn(`could not post reply acknowledgement: ${e instanceof Error ? e.message : String(e)}`);
+    return { started: true };
+  }
+  if (posted === undefined) {
+    if (decision.run) writeOutput("run=false\n");
+    onSkip();
+    return { started: false };
+  }
+  if (!decision.run) writeOutput(formatOutputs(false));
+  return { url: posted.url, started: decision.run };
+}
+
 /** reply answers the comment that asked seidroid, in its thread, through the service, or starts a review in the same run. */
 async function reply(o: Record<string, string>): Promise<void> {
   const [owner, repo] = process.env.GITHUB_REPOSITORY!.split("/");
@@ -824,16 +858,16 @@ async function reply(o: Record<string, string>): Promise<void> {
     secrets: held(),
   });
   writeFileSync(path.join(dir, "reply.md"), decision.body);
-  const posted = await send(o.service, "/reply", { pr, comment, body: decision.body, runs: runsIn(o.out) });
-  if (posted === undefined) return skipped(`pull request ${pr} closed before replying`);
-  console.log(posted.url);
-  if (process.env.GITHUB_OUTPUT) {
-    const eof = randomUUID();
-    appendFileSync(
-      process.env.GITHUB_OUTPUT,
-      `run=${decision.run}\ntier=${decision.tier}\ndeep_capped=${decision.deepCapped}\nask<<${eof}\n${decision.ask}\n${eof}\n`,
-    );
-  }
+  const result = await finishReply(
+    decision,
+    () => send(o.service, "/reply", { pr, comment, body: decision.body, runs: runsIn(o.out) }),
+    (chunk) => {
+      if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, chunk);
+    },
+    () => skipped(`pull request ${pr} closed before replying`),
+    (msg) => console.log(`::warning::${msg}`),
+  );
+  if (result.url) console.log(result.url);
 }
 
 /** react sets the App's reaction on the comment that started the run, and only warns when it cannot; a conclusion other than success or failure clears it. */
