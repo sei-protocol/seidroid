@@ -56,6 +56,54 @@ set `require-verified-commits: true` get an approval only when every commit on t
 since the App's last approval there carries a signature GitHub verified, committed by a team
 member. Callers that do not send it, such as v0.3.4, approve as if it were off.
 
+## Programmatic CI trigger
+
+Agents and scripts can request a CI review without posting a PR comment via `POST /trigger` on
+the seidroid service or the CLI wrapper:
+
+```sh
+seidroid review <pr> [--repo <owner/repo>] [--deep] [--ask "..."] [--head <sha>] [--wait] [--json]
+```
+
+Authentication uses a GitHub user token (`SEIDROID_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or
+`gh auth token`) — a fine-grained PAT or user-to-server token verified via `GET /user`. The login
+must be a human active member of the configured team; GitHub App installation tokens and bot
+accounts are rejected. The service enforces the same admission rules as comment triggers (open
+non-fork PRs, `ai: skip-review`, per-repository daily deep cap with downgrade to standard) and
+deduplicates heads that are already reviewed or have a review in flight.
+
+When admitted, the service dispatches the repository's caller workflow on its default branch using
+the seidroid App installation token and passes a short-lived signed ticket bound to the repository,
+pull request, head SHA, tier, and requester. `/allow`, `/session`, and `/publish` verify that
+ticket and require the run to be on the default branch, ignoring plain dispatch inputs and
+attributing the run to the verified requester.
+
+### Caller and App requirements
+
+To enable `POST /trigger` on a repository:
+
+1. Grant the seidroid GitHub App the **Actions: Read and write** (`actions: write`) repository
+   permission so the service can call `workflow_dispatch`.
+2. Add a `workflow_dispatch` trigger with the four inputs to the repository's `.github/workflows/seidroid.yml`:
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        type: string
+        required: true
+      tier:
+        type: string
+        default: standard
+      ask:
+        type: string
+        default: ''
+      ticket:
+        type: string
+        required: true
+```
+
 ## Development
 
 Node 24 runs the TypeScript directly, so there is no build step.

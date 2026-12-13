@@ -1,6 +1,6 @@
 # seidroid review: the next generation of seidroid's pull request review.
 #
-# A caller runs it on its pull request and comment events:
+# A caller runs it on its pull request, comment, and optional workflow_dispatch events:
 #
 #   on:
 #     pull_request:
@@ -11,6 +11,20 @@
 #       types: [created]
 #     pull_request_review:
 #       types: [submitted]
+#     workflow_dispatch:
+#       inputs:
+#         pr:
+#           type: string
+#           required: true
+#         tier:
+#           type: string
+#           default: standard
+#         ask:
+#           type: string
+#           default: ''
+#         ticket:
+#           type: string
+#           required: true
 #   jobs:
 #     seidroid:
 #       uses: sei-protocol/seidroid/.github/workflows/review.yml@<sha>
@@ -161,6 +175,7 @@ jobs:
   guard:
     if: >-
       github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
       contains(github.event.comment.body || github.event.review.body, inputs.trigger-phrase) ||
       contains(github.event.comment.body || github.event.review.body, 'review')
     runs-on: ubuntu-latest
@@ -328,6 +343,7 @@ jobs:
           AWS_BEDROCK_ROLE_ARN: ${{ vars.PLATFORM_CODE_AGENT_AWS_BEDROCK_ROLE_ARN }}
           AWS_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/aws-identity-token
           SERVICE: ${{ inputs.service-url }}
+          SEIDROID_TICKET: ${{ github.event.inputs.ticket }}
           PR: ${{ needs.guard.outputs.pr }}
           HEAD: ${{ needs.guard.outputs.head }}
           COMMENT: ${{ needs.guard.outputs.comment }}

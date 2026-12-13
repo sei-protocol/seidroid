@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { GetObjectCommand, ListObjectsV2Command, NoSuchKey, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { App } from "./app.ts";
-import { all, type GitHub } from "./github.ts";
+import { all, client, type GitHub } from "./github.ts";
 import { githubKeys, verifyToken, type Claims } from "./oidc.ts";
 import { parseAccepted } from "./accepted.ts";
 import { comparer, pending, type CompareConfig } from "./compare.ts";
@@ -13,6 +14,7 @@ import type { Tier } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { files, MAX_SESSION } from "./session.ts";
 import { clip, guidelinesPath, oneLine } from "./text.ts";
+import type { TicketSigner, TriggerTicket } from "./ticket.ts";
 import { blockers, nonBlockers, parseSubmission, preExisting, reportedFindings, verdictOf, type Verdict } from "./verdict.ts";
 
 export interface Config {
@@ -28,6 +30,12 @@ export interface Config {
   checkName: string;
   /** Maximum deep reviews allowed per repository per UTC day. Defaults to 10. */
   deepDailyCap?: number;
+  /** Label that skips automated and programmatic reviews on a pull request. Defaults to "ai: skip-review". */
+  skipLabel?: string;
+  /** Caller workflow filename dispatched by POST /trigger. Defaults to "seidroid.yml". */
+  callerWorkflow?: string;
+  /** Lifetime of a signed workflow_dispatch trigger ticket in seconds. Defaults to 3600. */
+  ticketTtlSeconds?: number;
   /** Where to find v1's verdict on a commit reviewed in shadow; without it nothing is compared. */
   compare?: CompareConfig;
   /** The key prefix every review session is kept under, as slash-separated segments. */
@@ -38,6 +46,10 @@ export interface Deps {
   verify(token: string): Promise<Claims>;
   github(owner: string, repo: string): Promise<GitHub>;
   bot(): Promise<string>;
+  /** user verifies a GitHub user token via GET /user for POST /trigger. */
+  user?(token: string): Promise<{ status: number; data: { login?: string; type?: string } }>;
+  /** tickets signs and verifies short-lived workflow_dispatch trigger tickets. */
+  tickets?: TicketSigner;
   /** repos lists the repositories the App is installed on, which the comparison looks at again after a restart. */
   repos?(): Promise<{ owner: string; repo: string }[]>;
   publish: typeof publish;
@@ -78,6 +90,7 @@ interface Pull {
   head: { sha: string; repo: { id: number } | null };
   base: { sha: string; repo: { id: number } };
   user: { login: string };
+  labels?: { name: string }[];
 }
 
 interface Asked {
@@ -117,11 +130,17 @@ const REACTED_AT: Record<string, string> = { issue_comment: "issues", pull_reque
 const MAX_REQUEST = 1 << 20;
 const COMPARE_EVERY_MS = 2 * 60_000;
 const SHA = /^[0-9a-f]{40}$/;
+const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CALLER = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 const COMMITS_MS = 30_000;
 const DAY_MS = 86_400_000;
+const IN_FLIGHT_GRACE_MS = 60_000;
+const ACTIVE_RUN_STATUSES = new Set(["queued", "in_progress", "waiting", "pending", "requested"]);
+const MAX_ASK_CHARS = 4000;
 
 export const DEFAULT_DEEP_DAILY_CAP = 10;
+export const DEFAULT_SKIP_LABEL = "ai: skip-review";
+export const DEFAULT_CALLER_WORKFLOW = "seidroid.yml";
 
 /** parseDeepDailyCap parses SEIDROID_DEEP_DAILY_CAP as a non-negative integer. */
 export function parseDeepDailyCap(raw: string): number {
@@ -151,26 +170,42 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
   const now = deps.now ?? Date.now;
   const deepCap = cfg.deepDailyCap ?? DEFAULT_DEEP_DAILY_CAP;
   if (!Number.isSafeInteger(deepCap) || deepCap < 0) throw new Error(`deepDailyCap must be a non-negative integer, not ${deepCap}`);
+  const skipLabel = cfg.skipLabel ?? DEFAULT_SKIP_LABEL;
+  const callerWorkflow = cfg.callerWorkflow ?? DEFAULT_CALLER_WORKFLOW;
+  const resolveUser = deps.user ?? ((token: string) => client(token).rest<{ login?: string; type?: string }>("GET", "/user"));
   const deepRuns = new Map<string, Map<string, Set<string>>>();
+  const inFlight = new Map<string, { runId?: number; runUrl?: string; tier: Tier; at: number }>();
   const used = new Map<string, number>();
   const m = metrics();
   const cmp = cfg.compare && comparer(m, { ...cfg.compare, checkName: cfg.checkName }, deps);
   if (cmp) deps.schedule?.(() => cmp.tick());
 
-  /** admitDeep enforces that a deep review comes from a comment and reports whether it fits within the repository's UTC daily cap. */
-  const admitDeep = (claims: Claims): boolean => {
-    if (!Object.hasOwn(ASKED, claims.event_name)) throw new HttpError(403, "only a comment may ask for a deep review", "deep_event");
+  /** admitDeepKey reserves a slot in repository's UTC daily deep-review cap under key, or returns false if full. */
+  const admitDeepKey = (repository: string, key: string): boolean => {
     const t = now();
     const today = utcDay(t);
     const yesterday = utcDay(t - DAY_MS);
     for (const day of deepRuns.keys()) if (day !== today && day !== yesterday) deepRuns.delete(day);
-    const runKey = `${claims.run_id}:${claims.run_attempt}`;
-    if (deepRuns.get(today)?.get(claims.repository)?.has(runKey) || deepRuns.get(yesterday)?.get(claims.repository)?.has(runKey)) return true;
-    if ((deepRuns.get(today)?.get(claims.repository)?.size ?? 0) >= deepCap) return false;
+    if (deepRuns.get(today)?.get(repository)?.has(key) || deepRuns.get(yesterday)?.get(repository)?.has(key)) return true;
+    if ((deepRuns.get(today)?.get(repository)?.size ?? 0) >= deepCap) return false;
     const repos = deepRuns.get(today) ?? (deepRuns.set(today, new Map()), deepRuns.get(today)!);
-    const runs = repos.get(claims.repository) ?? (repos.set(claims.repository, new Set()), repos.get(claims.repository)!);
-    runs.add(runKey);
+    const runs = repos.get(repository) ?? (repos.set(repository, new Set()), repos.get(repository)!);
+    runs.add(key);
     return true;
+  };
+
+  const releaseDeepKey = (repository: string, key: string): void => {
+    for (const repos of deepRuns.values()) repos.get(repository)?.delete(key);
+  };
+
+  /** admitDeep enforces that a deep review comes from a comment or a signed dispatch ticket and fits within the repository's UTC daily cap. */
+  const admitDeep = (claims: Claims, ticket?: TriggerTicket): boolean => {
+    if (claims.event_name === "workflow_dispatch") {
+      if (!ticket || ticket.tier !== "deep") throw new HttpError(403, "workflow_dispatch requires a signed deep ticket", "deep_event");
+      return admitDeepKey(claims.repository, `ticket:${ticket.id}`);
+    }
+    if (!Object.hasOwn(ASKED, claims.event_name)) throw new HttpError(403, "only a comment may ask for a deep review", "deep_event");
+    return admitDeepKey(claims.repository, `${claims.run_id}:${claims.run_attempt}`);
   };
 
   const authorize = async (req: IncomingMessage): Promise<{ claims: Claims; gh: GitHub; owner: string; repo: string }> => {
@@ -209,6 +244,36 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
     return merge?.status === 200 ? (merge.data.parents ?? []).map((p) => p.sha) : [];
   };
 
+  /** verifyDispatchTicket verifies a signed trigger ticket on a workflow_dispatch run against the default branch, repo, PR, head, tier, and team. */
+  const verifyDispatchTicket = async (
+    gh: GitHub,
+    claims: Claims,
+    rawTicket: unknown,
+    pr: number,
+    opts?: { head?: string; tier?: Tier },
+  ): Promise<TriggerTicket> => {
+    if (!deps.tickets) throw new HttpError(403, "workflow_dispatch trigger tickets are not enabled", "ticket");
+    const repoInfo = await must(gh.rest<{ default_branch: string }>("GET", `/repos/${claims.repository}`), "read the repository");
+    if (claims.ref !== `refs/heads/${repoInfo.default_branch}`) {
+      throw new HttpError(403, `workflow_dispatch must run on refs/heads/${repoInfo.default_branch}, not ${claims.ref}`, "ref");
+    }
+    if (typeof rawTicket !== "string" || rawTicket === "") {
+      throw new HttpError(403, "workflow_dispatch requires a signed trigger ticket", "ticket");
+    }
+    let ticket: TriggerTicket;
+    try {
+      ticket = deps.tickets.verify(rawTicket, Math.floor(now() / 1000));
+    } catch (e) {
+      throw new HttpError(403, `invalid trigger ticket: ${e instanceof Error ? e.message : String(e)}`, "ticket");
+    }
+    if (ticket.repo !== claims.repository) throw new HttpError(403, `ticket is for ${ticket.repo}, not ${claims.repository}`, "ticket");
+    if (ticket.pr !== pr) throw new HttpError(403, `ticket is for pull request ${ticket.pr}, not ${pr}`, "ticket");
+    if (opts?.head && ticket.head !== opts.head) throw new HttpError(403, `ticket is for ${ticket.head}, not ${opts.head}`, "ticket");
+    if (opts?.tier === "deep" && ticket.tier !== "deep") throw new HttpError(403, "ticket does not authorize a deep review", "ticket");
+    if (!(await member(gh, ticket.requester))) throw new HttpError(403, `${ticket.requester} is not an active member of ${cfg.team}`, "team");
+    return ticket;
+  };
+
   /**
    * withholds says why a clean review may not approve, or undefined when it may. A pull_request run's pull request
    * must be a team member's, whoever pushed to it, and any other run must be a team member's request, not an allowed
@@ -216,8 +281,9 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
    * must also carry a signature GitHub verified, committed by a team member; reads that fail or take too long count
    * against it.
    */
-  const withholds = async (gh: GitHub, claims: Claims, base: string, pr: number, pull: Pull, head: string, verified: boolean): Promise<Unapproved | undefined> => {
-    if (!(await member(gh, claims.event_name === "pull_request" ? pull.user.login : claims.actor))) return "requester";
+  const withholds = async (gh: GitHub, claims: Claims, base: string, pr: number, pull: Pull, head: string, verified: boolean, ticket?: TriggerTicket): Promise<Unapproved | undefined> => {
+    const requester = claims.event_name === "pull_request" ? pull.user.login : ticket ? ticket.requester : claims.actor;
+    if (!(await member(gh, requester))) return "requester";
     if (!verified) return undefined;
     const signed = await within(COMMITS_MS, signedByTeam(gh, base, pr, pull, head)).catch((e: Error) => {
       console.warn(`could not read the commits on pull request ${pr}: ${e.message}`);
@@ -264,8 +330,8 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
     return ran !== undefined && ran === onBase;
   };
 
-  /** admitted holds a run to the guard's rules: no forks, a push run only on its own pull request, from its base's workflow and on a team member's pull request, and a request only from the team or an allowed bot. */
-  const admitted = async (gh: GitHub, claims: Claims, pr: number, pull: Pull): Promise<void> => {
+  /** admitted holds a run to the guard's rules: no forks, a push run only on its own pull request, from its base's workflow and on a team member's pull request, a workflow_dispatch run only with a verified ticket, and a comment request only from the team or an allowed bot. */
+  const admitted = async (gh: GitHub, claims: Claims, pr: number, pull: Pull, ticket?: TriggerTicket): Promise<void> => {
     if (pull.head.repo?.id !== pull.base.repo.id) throw new HttpError(403, `pull request ${pr} comes from a fork`, "fork");
     if (claims.event_name === "pull_request") {
       if (claims.ref !== `refs/pull/${pr}/merge`) throw new HttpError(403, `this run is for ${claims.ref}, not pull request ${pr}`, "ref");
@@ -276,6 +342,8 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (!(await admits(gh, pull.user.login))) {
         throw new HttpError(403, `${pull.user.login} is not an active member of ${cfg.team}; a team member can ask for its review in a comment`, "team");
       }
+    } else if (claims.event_name === "workflow_dispatch") {
+      if (!ticket) throw new HttpError(403, "workflow_dispatch requires a signed trigger ticket", "ticket");
     } else if (!(await admits(gh, claims.actor))) {
       throw new HttpError(403, `${claims.actor} is not an active member of ${cfg.team}`, "team");
     }
@@ -284,7 +352,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
   /**
    * sessionAt is where the pull request a run asks about keeps its review session, once the run is
    * admitted on it as /publish admits one; a comment's run must also name a comment its actor left on
-   * that pull request. The key comes only from the token's repository and the admitted pull request.
+   * that pull request, and a workflow_dispatch run must carry a signed trigger ticket.
    */
   const sessionAt = async (req: IncomingMessage): Promise<{ sessions: Sessions; key: string }> => {
     const sessions = deps.sessions;
@@ -294,19 +362,167 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
     const pr = positive(Number(q.get("pr")), "pr");
     const base = `/repos/${owner}/${repo}`;
     const pull = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
-    await admitted(gh, claims, pr, pull);
-    if (claims.event_name !== "pull_request") {
-      const asked = Object.hasOwn(ASKED, claims.event_name) ? ASKED[claims.event_name]! : undefined;
-      if (!asked) throw new HttpError(403, `a ${claims.event_name} run has no pull request`, "event");
-      const id = positive(Number(q.get("comment")), "comment");
-      const c = await must(gh.rest<Asked>("GET", asked.read(base, pr, id)), "read the comment");
-      if (c.user.login !== claims.actor || !asked.on(c, base, pr)) throw new HttpError(403, `comment ${id} is not ${claims.actor}'s on pull request ${pr}`, "asker");
+    if (claims.event_name === "workflow_dispatch") {
+      const rawTicket = typeof req.headers["x-seidroid-ticket"] === "string" ? req.headers["x-seidroid-ticket"] : undefined;
+      if (!rawTicket) throw new HttpError(403, `a ${claims.event_name} run has no pull request`, "event");
+      const ticket = await verifyDispatchTicket(gh, claims, rawTicket, pr);
+      await admitted(gh, claims, pr, pull, ticket);
+    } else {
+      await admitted(gh, claims, pr, pull);
+      if (claims.event_name !== "pull_request") {
+        const asked = Object.hasOwn(ASKED, claims.event_name) ? ASKED[claims.event_name]! : undefined;
+        if (!asked) throw new HttpError(403, `a ${claims.event_name} run has no pull request`, "event");
+        const id = positive(Number(q.get("comment")), "comment");
+        const c = await must(gh.rest<Asked>("GET", asked.read(base, pr, id)), "read the comment");
+        if (c.user.login !== claims.actor || !asked.on(c, base, pr)) throw new HttpError(403, `comment ${id} is not ${claims.actor}'s on pull request ${pr}`, "asker");
+      }
     }
     return { sessions, key: `${prefix}${owner}/${repo}/${pr}/${q.get("shadow") === "false" ? "live" : "shadow"}/session.tar.zst` };
   };
 
   const routes: Record<string, (req: IncomingMessage) => Promise<unknown>> = {
     "GET /healthz": async () => ({ ok: true }),
+
+    "POST /trigger": async (req) => {
+      if (!deps.tickets) throw new HttpError(501, "programmatic trigger is not configured");
+      const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
+      if (!token) throw new HttpError(401, "no token", "token");
+      const who = await resolveUser(token);
+      if (who.status !== 200) throw new HttpError(401, "invalid GitHub user token", "token");
+      const login = who.data?.login;
+      if (who.data?.type !== "User" || typeof login !== "string" || login === "" || login.endsWith("[bot]")) {
+        throw new HttpError(403, "only a human GitHub user token may trigger reviews", "bot");
+      }
+      const body = await json(req);
+      if (typeof body.repo !== "string" || !REPO_NAME.test(body.repo)) throw new HttpError(400, "repo must be owner/repo");
+      const [owner, repo] = body.repo.split("/") as [string, string];
+      if (!cfg.owners.includes(owner)) throw new HttpError(403, `${owner} may not use this service`, "owner");
+      const pr = positive(body.pr, "pr");
+      const tier = parseTier(body.tier);
+      if (body.ask !== undefined && typeof body.ask !== "string") throw new HttpError(400, "ask must be a string");
+      const ask = typeof body.ask === "string" ? clip(body.ask.trim(), MAX_ASK_CHARS) : "";
+      if (body.head !== undefined && (typeof body.head !== "string" || !SHA.test(body.head))) throw new HttpError(400, "head must be a commit sha");
+
+      const gh = await deps.github(owner, repo);
+      if (!(await member(gh, login))) throw new HttpError(403, `${login} is not an active member of ${cfg.team}`, "team");
+
+      const base = `/repos/${owner}/${repo}`;
+      const pull = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
+      if (pull.head.repo?.id !== pull.base.repo.id) throw new HttpError(403, `pull request ${pr} comes from a fork`, { reason: "fork", code: "fork" });
+      if (pull.state !== "open") throw new HttpError(409, `pull request ${pr} is ${pull.state}`, { code: "pr_closed" });
+      if (body.head && pull.head.sha !== body.head) throw new HttpError(409, `pull request ${pr} head is ${pull.head.sha}, not ${body.head}`, { code: "head_mismatch" });
+      if (skipLabel && pull.labels?.some((l) => l.name === skipLabel)) {
+        throw new HttpError(409, `pull request ${pr} has the ${skipLabel} label`, { code: "skip_label" });
+      }
+
+      const head = pull.head.sha;
+      const flightKey = `${body.repo}#${pr}@${head}`;
+      const cutoff = now() - 6 * 3600_000;
+      for (const [k, v] of inFlight) if (v.at < cutoff) inFlight.delete(k);
+      const tracked = inFlight.get(flightKey);
+      if (tracked) {
+        if (tracked.runId !== undefined) {
+          const r = await gh.rest<{ status?: string; html_url?: string }>("GET", `${base}/actions/runs/${tracked.runId}`);
+          if (r.status === 200 && r.data?.status && ACTIVE_RUN_STATUSES.has(r.data.status)) {
+            return { dispatched: false, skipped: true, reason: "in_flight", repo: body.repo, pr, head, tier: tracked.tier, runId: tracked.runId, runUrl: r.data.html_url ?? tracked.runUrl };
+          }
+          inFlight.delete(flightKey);
+        } else if (now() - tracked.at < IN_FLIGHT_GRACE_MS) {
+          return { dispatched: false, skipped: true, reason: "in_flight", repo: body.repo, pr, head, tier: tracked.tier, runUrl: tracked.runUrl };
+        } else {
+          inFlight.delete(flightKey);
+        }
+      }
+
+      const bot = await deps.bot();
+      const botSlug = bot.replace(/\[bot\]$/, "");
+      const checks = await gh.rest<{ check_runs?: { name?: string; status?: string; conclusion?: string | null; details_url?: string; html_url?: string; app?: { slug?: string }; output?: { summary?: string } }[] }>(
+        "GET",
+        `${base}/commits/${head}/check-runs?check_name=${encodeURIComponent(cfg.checkName)}&per_page=100`,
+      );
+      if (checks.status === 200) {
+        const own = (checks.data?.check_runs ?? []).filter((c) => c.name === cfg.checkName && (!c.app?.slug || c.app.slug === botSlug));
+        const activeCheck = own.find((c) => c.status === "queued" || c.status === "in_progress");
+        if (activeCheck) {
+          return { dispatched: false, skipped: true, reason: "in_flight", repo: body.repo, pr, head, tier, runUrl: activeCheck.details_url ?? activeCheck.html_url };
+        }
+        const reviewed = own.find((c) => c.status === "completed" && (c.conclusion === "success" || c.conclusion === "failure") && (tier === "standard" || (c.output?.summary ?? "").startsWith("**Deep review**")));
+        if (reviewed) {
+          return { dispatched: false, skipped: true, reason: "already_reviewed", repo: body.repo, pr, head, tier, runUrl: reviewed.details_url ?? reviewed.html_url };
+        }
+      }
+
+      const runs = await gh.rest<{ workflow_runs?: { id: number; status?: string; head_sha?: string; html_url?: string }[] }>(
+        "GET",
+        `${base}/actions/workflows/${encodeURIComponent(callerWorkflow)}/runs?per_page=20`,
+      );
+      if (runs.status === 200) {
+        const activeRun = (runs.data?.workflow_runs ?? []).find((r) => r.status && ACTIVE_RUN_STATUSES.has(r.status) && r.head_sha === head);
+        if (activeRun) {
+          return { dispatched: false, skipped: true, reason: "in_flight", repo: body.repo, pr, head, tier, runId: activeRun.id, runUrl: activeRun.html_url };
+        }
+      }
+
+      const ticketId = randomUUID();
+      const deepKey = `ticket:${ticketId}`;
+      let effectiveTier: Tier = tier;
+      let deepCapped = false;
+      if (tier === "deep" && !admitDeepKey(body.repo, deepKey)) {
+        effectiveTier = "standard";
+        deepCapped = true;
+        m.refusals.inc({ route: "POST /trigger", reason: "deep_cap" });
+      }
+
+      const repoInfo = await must(gh.rest<{ default_branch: string }>("GET", base), "read the repository");
+      const ref = repoInfo.default_branch;
+      const ticket = deps.tickets.sign(
+        { id: ticketId, repo: body.repo, pr, head, tier: effectiveTier, deepCapped, requester: login, ...(ask ? { ask } : {}) },
+        { ttlSeconds: cfg.ticketTtlSeconds, nowSeconds: Math.floor(now() / 1000) },
+      );
+
+      const dispatched = await gh.rest<{ workflow_run_id?: number; html_url?: string }>(
+        "POST",
+        `${base}/actions/workflows/${encodeURIComponent(callerWorkflow)}/dispatches`,
+        { ref, inputs: { pr: String(pr), tier: effectiveTier, ask, ticket }, return_run_details: true },
+      );
+      if (dispatched.status !== 200 && dispatched.status !== 204) {
+        if (effectiveTier === "deep") releaseDeepKey(body.repo, deepKey);
+        if (dispatched.status === 403) {
+          throw new HttpError(502, `the seidroid App lacks actions: write permission to dispatch ${callerWorkflow} on ${body.repo}`);
+        }
+        throw new HttpError(502, `could not dispatch ${callerWorkflow} on ${body.repo}@${ref}: ${dispatched.status}`);
+      }
+
+      let runId = dispatched.data?.workflow_run_id;
+      let runUrl = dispatched.data?.html_url ?? (runId !== undefined ? `https://github.com/${body.repo}/actions/runs/${runId}` : undefined);
+      if (!runUrl) {
+        const listed = await gh.rest<{ workflow_runs?: { id: number; html_url?: string; created_at?: string; status?: string }[] }>(
+          "GET",
+          `${base}/actions/workflows/${encodeURIComponent(callerWorkflow)}/runs?event=workflow_dispatch&per_page=5`,
+        );
+        const recent = listed.status === 200
+          ? (listed.data?.workflow_runs ?? []).find((r) => r.status && ACTIVE_RUN_STATUSES.has(r.status) && (!r.created_at || now() - Date.parse(r.created_at) < 30_000))
+          : undefined;
+        if (recent) {
+          runId = recent.id;
+          runUrl = recent.html_url ?? `https://github.com/${body.repo}/actions/runs/${recent.id}`;
+        }
+      }
+
+      inFlight.set(flightKey, { runId, runUrl, tier: effectiveTier, at: now() });
+      return {
+        dispatched: true,
+        skipped: false,
+        repo: body.repo,
+        pr,
+        head,
+        tier: effectiveTier,
+        requester: login,
+        ...(runId !== undefined ? { runId } : {}),
+        ...(runUrl ? { runUrl } : {}),
+        ...(deepCapped ? { deepCapped: true, deepCap } : {}),
+      };
+    },
 
     "POST /allow": async (req) => {
       const { claims, gh, owner, repo } = await authorize(req);
@@ -315,6 +531,25 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const tier = parseTier(body.tier);
       const commentId = body.comment !== undefined ? positive(body.comment, "comment") : undefined;
       const author = (await must(gh.rest<{ user: { login: string } }>("GET", `/repos/${owner}/${repo}/pulls/${pr}`), "read the pull request")).user.login;
+      if (claims.event_name === "workflow_dispatch") {
+        const ticket = await verifyDispatchTicket(gh, claims, body.ticket, pr);
+        let effectiveTier: Tier = ticket.tier;
+        let deepCapped = ticket.deepCapped;
+        if (effectiveTier === "deep" && !admitDeep(claims, ticket)) {
+          effectiveTier = "standard";
+          deepCapped = true;
+          m.refusals.inc({ route: "POST /allow", reason: "deep_cap" });
+        }
+        return {
+          actor: true,
+          author: await admits(gh, author),
+          tier: effectiveTier,
+          head: ticket.head,
+          requester: ticket.requester,
+          ...(ticket.ask ? { ask: ticket.ask } : {}),
+          ...(deepCapped ? { deepCapped: true, deepCap } : {}),
+        };
+      }
       const actor = await admits(gh, claims.actor);
       const comment = actor && commentId !== undefined
         ? await must(gh.rest<{ user: { login: string } }>("GET", `/repos/${owner}/${repo}/issues/comments/${commentId}`), "read the comment")
@@ -422,24 +657,25 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const pr = positive(body.pr, "pr");
       const tier = parseTier(body.tier);
       if (typeof body.head !== "string" || !SHA.test(body.head)) throw new HttpError(400, "head must be a commit sha");
+      const ticket = claims.event_name === "workflow_dispatch" ? await verifyDispatchTicket(gh, claims, body.ticket, pr, { head: body.head, tier }) : undefined;
       const base = `/repos/${owner}/${repo}`;
       const pull = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
-      await admitted(gh, claims, pr, pull);
+      await admitted(gh, claims, pr, pull, ticket);
       if (pull.state !== "open") throw new HttpError(409, `pull request ${pr} is ${pull.state}`, { code: "pr_closed" });
       if (pull.head.sha !== body.head) {
         const cmp = await gh.rest<{ status: string }>("GET", `${base}/compare/${body.head}...${pull.head.sha}`);
         if (cmp.data?.status !== "ahead") throw new HttpError(409, `${body.head} is not on pull request ${pr}`);
       }
-      if (tier === "deep" && !admitDeep(claims)) {
+      if (tier === "deep" && !admitDeep(claims, ticket)) {
         throw new HttpError(429, `${claims.repository} has reached its daily limit of ${deepCap} deep reviews`, { reason: "deep_cap", code: "deep_cap" });
       }
-      const deepCapped = tier === "standard" && body.deepCapped === true && Object.hasOwn(ASKED, claims.event_name) ? deepCap : undefined;
+      const deepCapped = tier === "standard" && (ticket ? ticket.deepCapped : body.deepCapped === true && Object.hasOwn(ASKED, claims.event_name)) ? deepCap : undefined;
       const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
       const shadow = body.shadow !== false;
       const compared = cmp && shadow && tier === "standard";
       // A push run approves only the head it was started for, which a re-run or a later push may have moved past.
       const asked = body.approve === true && (claims.event_name !== "pull_request" || (await mergeParents(gh, claims))[1] === body.head);
-      const unapproved = asked ? await withholds(gh, claims, base, pr, pull, body.head, body.requireVerifiedCommits === true) : undefined;
+      const unapproved = asked ? await withholds(gh, claims, base, pr, pull, body.head, body.requireVerifiedCommits === true, ticket) : undefined;
       const approve = asked && !unapproved;
       const durationSeconds = seconds(body.durationMs);
       const runs = runStats(body.runs);
@@ -507,7 +743,8 @@ function observe(m: Metrics, claims: Claims, shadow: boolean, includeNits: boole
   const repo = claims.repository;
   const mode = shadow ? "shadow" : "live";
   const v: Verdict | undefined = "verdict" in outcome ? outcome.verdict : undefined;
-  m.reviews.inc({ repo, mode, trigger: claims.event_name === "pull_request" ? "push" : "comment", tier, conclusion: report.conclusion, settled: !v ? "none" : v.settledBy ? "scouts" : "review" });
+  const trigger = claims.event_name === "pull_request" ? "push" : claims.event_name === "workflow_dispatch" ? "api" : "comment";
+  m.reviews.inc({ repo, mode, trigger, tier, conclusion: report.conclusion, settled: !v ? "none" : v.settledBy ? "scouts" : "review" });
   if ("failure" in outcome) m.reviewFailures.inc({ repo, tier, reason: failureReason(outcome.failure) });
   if (took !== undefined) m.reviewSeconds.observe({ repo, mode, tier }, took);
   if (v) {
@@ -629,12 +866,14 @@ if (import.meta.main) {
     bots: env("SEIDROID_BOTS", "").split(",").filter((b) => b !== ""),
     checkName: env("SEIDROID_CHECK_NAME", "Seidroid Review"),
     deepDailyCap: parseDeepDailyCap(env("SEIDROID_DEEP_DAILY_CAP", String(DEFAULT_DEEP_DAILY_CAP))),
+    skipLabel: env("SEIDROID_SKIP_LABEL", DEFAULT_SKIP_LABEL),
+    callerWorkflow: env("SEIDROID_CALLER_WORKFLOW", DEFAULT_CALLER_WORKFLOW),
     sessionPrefix: env("SEIDROID_SESSION_PREFIX", ""),
   };
   const v1Check = env("SEIDROID_COMPARE_CHECK", "review");
   if (v1Check) cfg.compare = { check: v1Check, job: env("SEIDROID_COMPARE_JOB", "seidroid-review / Review"), guard: env("SEIDROID_COMPARE_GUARD", "seidroid-review / Guard"), waitMs: Number(env("SEIDROID_COMPARE_WAIT_MINUTES", "180")) * 60_000 };
   const audience = env("SEIDROID_AUDIENCE");
   if (!URL.canParse(audience) || new URL(audience).origin !== audience) throw new Error(`SEIDROID_AUDIENCE must be the service's own origin, such as https://seidroid.example, not ${JSON.stringify(audience)}`);
-  const serve = handler(cfg, { verify: (t) => verifyToken(t, audience, keys), github: (o, r) => app.forRepo(o, r), bot: () => app.bot(), repos: () => app.repos(cfg.owners), publish, schedule: (tick) => setInterval(() => void tick(), COMPARE_EVERY_MS), sessions: sessionStore(process.env) });
+  const serve = handler(cfg, { verify: (t) => verifyToken(t, audience, keys), github: (o, r) => app.forRepo(o, r), bot: () => app.bot(), tickets: app.ticketSigner(), repos: () => app.repos(cfg.owners), publish, schedule: (tick) => setInterval(() => void tick(), COMPARE_EVERY_MS), sessions: sessionStore(process.env) });
   createServer((req, res) => void serve(req, res)).listen(Number(env("PORT", "8080")));
 }

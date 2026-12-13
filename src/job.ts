@@ -52,7 +52,7 @@ export interface Gate {
   deepCapped: boolean;
 }
 
-export type Allow = (pr: number, comment?: number, tier?: Tier) => Promise<{ actor: boolean; author: boolean; tier?: Tier; deepCapped?: boolean; deepCap?: number }>;
+export type Allow = (pr: number, comment?: number, tier?: Tier, ticket?: string) => Promise<{ actor: boolean; author: boolean; tier?: Tier; head?: string; requester?: string; ask?: string; deepCapped?: boolean; deepCap?: number }>;
 
 /** OwnReviews reports whether seidroid has reviewed a pull request, read from its own check runs. */
 export type OwnReviews = (pr: number) => Promise<boolean>;
@@ -118,6 +118,35 @@ function commentOf(ev: Event): { pr: number; body: string; id: number; bot: bool
 export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow, ownReviews: OwnReviews): Promise<Gate> {
   const deny = (pr: number, reason: string): Gate => ({ run: false, reply: false, reason, pr, head: "", comment: 0, ask: "", tier: "standard", deepCapped: false });
   const admit = (reason: string, tier: Tier = "standard", deepCapped = false): Gate => ({ run: true, reply: false, reason, pr, head: p.head.sha, comment: 0, ask: "", tier, deepCapped });
+  if (ev.name === "workflow_dispatch") {
+    const inputs = ev.payload.inputs ?? {};
+    const dispatchPr = Number(inputs.pr);
+    if (!Number.isSafeInteger(dispatchPr) || dispatchPr <= 0) return deny(0, "workflow_dispatch requires a positive integer pr input");
+    const rawTicket = typeof inputs.ticket === "string" ? inputs.ticket.trim() : "";
+    if (!rawTicket) return deny(dispatchPr, "workflow_dispatch requires a signed trigger ticket");
+    let res: Awaited<ReturnType<Allow>>;
+    try {
+      res = await allow(dispatchPr, undefined, undefined, rawTicket);
+    } catch (e) {
+      return deny(dispatchPr, `workflow_dispatch ticket rejected: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (!res.actor) return deny(dispatchPr, "workflow_dispatch requester may not ask seidroid");
+    const base = `/repos/${ev.payload.repository.full_name}`;
+    const pull = await gh.rest<any>("GET", `${base}/pulls/${dispatchPr}`);
+    if (pull.status !== 200) throw new Error(`could not read pull request ${dispatchPr}: ${pull.status}`);
+    const p = pull.data;
+    if (p.state !== "open") return deny(dispatchPr, "the pull request is closed");
+    if (p.head.repo?.id !== p.base.repo.id) return deny(dispatchPr, "the pull request comes from a fork");
+    if (o.skipLabel && p.labels.some((l: { name: string }) => l.name === o.skipLabel)) return deny(dispatchPr, `the pull request has ${o.skipLabel}`);
+    const effectiveTier: Tier = res.tier === "deep" ? "deep" : "standard";
+    const deepCapped = res.deepCapped === true;
+    const ask = typeof res.ask === "string" ? clip(res.ask.trim(), MAX_ASK) : "";
+    const who = res.requester || ev.actor;
+    const why = deepCapped
+      ? `${who} triggered a deep review via API, but the daily limit was reached; running a standard review instead`
+      : `${who} triggered a ${effectiveTier === "deep" ? "deep " : ""}review via API`;
+    return { run: true, reply: false, reason: why, pr: dispatchPr, head: res.head || p.head.sha, comment: 0, ask, tier: effectiveTier, deepCapped };
+  }
   const asked = commentOf(ev);
   const tier = asked ? requestedTier(asked.body, o.phrase) : undefined;
   const question = asked !== undefined && tier === undefined;
@@ -607,11 +636,12 @@ export function readyShell(o: Record<string, string>, work: string, ms: { prepar
 /** SessionState is how a run got the pull request's session: restored, none kept yet, off when the service keeps none, or unavailable. */
 export type SessionState = "restored" | "none" | "off" | "unavailable";
 
-/** SessionOf names the pull request's session to the service: a comment's run names its comment, and shadow and live sessions are kept apart. */
+/** SessionOf names the pull request's session to the service: a comment's run names its comment, a workflow_dispatch run carries its signed ticket, and shadow and live sessions are kept apart. */
 export interface SessionOf {
   pr: number;
   comment: number;
   shadow: boolean;
+  ticket?: string;
 }
 
 /** Refused is the service turning a run away, which no session failure may hide. */
@@ -620,7 +650,9 @@ class Refused extends Error {}
 async function sessionCall(url: string, method: "GET" | "PUT", of: SessionOf, body?: Buffer): Promise<Response> {
   const at = new URL("/session", url);
   at.search = new URLSearchParams({ pr: String(of.pr), comment: String(of.comment), shadow: String(of.shadow) }).toString();
-  const res = await fetch(at, { method, headers: { Authorization: `Bearer ${await oidc(new URL(url).origin)}` }, body: body && new Uint8Array(body), signal: AbortSignal.timeout(60_000) });
+  const headers: Record<string, string> = { Authorization: `Bearer ${await oidc(new URL(url).origin)}` };
+  if (of.ticket) headers["X-Seidroid-Ticket"] = of.ticket;
+  const res = await fetch(at, { method, headers, body: body && new Uint8Array(body), signal: AbortSignal.timeout(60_000) });
   if (res.status === 401 || res.status === 403) throw new Refused(`seidroid /session answered ${res.status}: ${((await res.json().catch(() => ({}))) as any).error ?? ""}`);
   return res;
 }
@@ -690,8 +722,9 @@ async function review(o: Record<string, string>): Promise<void> {
   process.chdir(work);
   const transcript = keepsTranscripts(o);
 
+  const ticket = o.ticket || process.env.SEIDROID_TICKET || undefined;
   const sessionDir = o["session-dir"] || undefined;
-  const of = { pr, comment: Number(o.comment) || 0, shadow: o.shadow !== "false" };
+  const of = { pr, comment: Number(o.comment) || 0, shadow: o.shadow !== "false", ...(ticket ? { ticket } : {}) };
   const session = sessionDir ? await loadSession(o.service, of, sessionDir) : "off";
   const includeNits = pull.labels.some((l: { name: string }) => l.name === o["nitpick-label"]);
   let outcome: unknown;
@@ -717,7 +750,7 @@ async function review(o: Record<string, string>): Promise<void> {
     if (sessionDir && session !== "off") await saveSession(o.service, of, sessionDir);
   }
   const deepCapped = tier === "standard" && o["deep-capped"] === "true";
-  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier, ...(deepCapped ? { deepCapped: true } : {}) });
+  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier, ...(deepCapped ? { deepCapped: true } : {}), ...(ticket ? { ticket } : {}) });
   if (report === undefined) return skipped(`pull request ${pr} closed before publishing`);
   console.log(JSON.stringify(report));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `conclusion=${report.conclusion}\n`);
@@ -925,7 +958,7 @@ function cache(o: Record<string, string>): void {
 
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier", "deep-capped",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier", "deep-capped", "ticket",
 ];
 
 async function main(): Promise<void> {
@@ -941,7 +974,7 @@ async function main(): Promise<void> {
   if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache [--option value ...]");
   const ev: Event = { name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR!, payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")) };
   const opts = { phrase: o["trigger-phrase"], skipLabel: o["skip-review-label"], reReviewOnPush: o["re-review-on-push"] === "true", allowedBots: lines(o["allowed-bots"]), shadow: o.shadow !== "false" };
-  const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment, tier) => service(o.service, "/allow", { pr, comment, ...(tier === "deep" ? { tier } : {}) }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));
+  const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment, tier, ticket) => service(o.service, "/allow", { pr, comment, ...(tier === "deep" ? { tier } : {}), ...(ticket ? { ticket } : {}) }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));
   console.log(gate.reason);
   const eof = randomUUID();
   appendFileSync(process.env.GITHUB_OUTPUT!, `run=${gate.run}\nreply=${gate.reply}\npr=${gate.pr}\nhead=${gate.head}\ncomment=${gate.comment}\ntier=${gate.tier}\ndeep_capped=${gate.deepCapped}\nask<<${eof}\n${gate.ask}\n${eof}\n`);
