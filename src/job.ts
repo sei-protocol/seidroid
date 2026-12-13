@@ -970,6 +970,7 @@ function readTicket(o: Record<string, string>): string | undefined {
       // ignore malformed event payload
     }
   }
+  if (ticket && !TICKET_FORMAT.test(ticket)) return undefined;
   if (ticket && process.env.GITHUB_ACTIONS === "true") process.stdout.write(`::add-mask::${ticket}\n`);
   return ticket;
 }

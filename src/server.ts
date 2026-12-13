@@ -735,7 +735,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (!deps.tickets || !deps.localStore || !cfg.localRunnerRepo) {
         throw new HttpError(501, "local review is not configured");
       }
-      const { login } = await authenticateUser(req);
+      const { login, callerGh } = await authenticateUser(req);
       const body = await json(req, MAX_LOCAL_REQUEST);
       if (typeof body.repo !== "string" || !REPO_NAME.test(body.repo)) throw new HttpError(400, "repo must be owner/repo");
       const [owner, repo] = body.repo.split("/") as [string, string];
@@ -749,6 +749,12 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (patchBytes.length === 0) throw new HttpError(400, "patch must not be empty");
       if (patchBytes.length > MAX_LOCAL_PATCH) {
         throw new HttpError(413, `patch is ${patchBytes.length} bytes, exceeding the ${MAX_LOCAL_PATCH} byte limit`, { code: "patch_too_large" });
+      }
+
+      // Verify the caller's own token can read the target repository before acting as the App.
+      const callerRepo = await callerGh.rest<{ full_name?: string }>("GET", `/repos/${owner}/${repo}`);
+      if (callerRepo.status !== 200) {
+        throw new HttpError(403, `caller token cannot read ${owner}/${repo} (GitHub answered ${callerRepo.status}); grant repository read access`, "repo_access");
       }
 
       const gh = await deps.github(owner, repo);
@@ -856,7 +862,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const { claims, ticket, targetOwner, targetRepo } = await authorizeLocalRunner(req, body.ticket);
       const job = await deps.localStore!.getJob(ticket.id);
       if (!job) throw new HttpError(404, `local review ${ticket.id} not found`);
-      const runKey = `${claims.run_id}:${claims.run_attempt}`;
+      const runKey = String(claims.run_id);
       const existingClaim = job.claimedRun ?? claimedTickets.get(`local:${ticket.id}`)?.run;
       if (existingClaim && existingClaim !== runKey) {
         throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
@@ -890,7 +896,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const { claims, ticket, targetGh, targetOwner, targetRepo } = await authorizeLocalRunner(req, body.ticket);
       const job = await deps.localStore!.getJob(ticket.id);
       if (!job) throw new HttpError(404, `local review ${ticket.id} not found`);
-      const runKey = `${claims.run_id}:${claims.run_attempt}`;
+      const runKey = String(claims.run_id);
       const existingClaim = job.claimedRun ?? claimedTickets.get(`local:${ticket.id}`)?.run;
       if (!existingClaim) {
         throw new HttpError(403, "ticket has not been admitted at /local/patch", "ticket_unbound");

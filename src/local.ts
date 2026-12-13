@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MAX_LOCAL_PATCH, type LocalReviewResult } from "./local-store.ts";
-import { DEFAULT_SERVICE_URL, originRepo, resolveGitHubToken } from "./trigger.ts";
+import { DEFAULT_SERVICE_URL, originRepo, resolveGitHubToken, validateServiceUrl } from "./trigger.ts";
 
 export interface LocalPatch {
   repo: string;
@@ -152,7 +152,7 @@ export function buildLocalPatch(opts: { cwd?: string; repo?: string; base?: stri
 /** runLocalReview submits the local patch to the seidroid service and polls for the verdict (default wait=true). */
 export async function runLocalReview(opts: LocalReviewOptions = {}): Promise<LocalReviewResponse> {
   const fetchFn = opts.fetch ?? globalThis.fetch;
-  const serviceUrl = (opts.serviceUrl ?? process.env.SEIDROID_SERVICE_URL ?? DEFAULT_SERVICE_URL).replace(/\/+$/, "");
+  const serviceUrl = validateServiceUrl(opts.serviceUrl ?? process.env.SEIDROID_SERVICE_URL ?? DEFAULT_SERVICE_URL);
   const token = opts.token ?? resolveGitHubToken();
   const wait = opts.wait !== false;
   const { repo, base, patch } = buildLocalPatch({

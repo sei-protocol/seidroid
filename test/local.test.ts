@@ -291,22 +291,33 @@ test("POST /local, GET /local, POST /local/patch, and POST /local/result enforce
     localRunnerWorkflow: "seidroid-local.yml",
     localWorkflow: LOCAL_WORKFLOW,
   };
+  let appCalls = 0;
   const deps: Deps = {
     verify: async (t) => {
       const c = oidcMap.get(t);
       if (!c) throw new Error("invalid oidc");
       return c;
     },
-    github: async () => makeGh(),
+    github: async () => { appCalls++; return makeGh(); },
     readOnlyToken: async (_o, _r) => "ghs_readonly_scoped",
     bot: async () => "seidroid[bot]",
-    user: async (tok) => {
-      if (tok === "alice-tok") return { status: 200, data: { login: "alice", type: "User" } };
-      if (tok === "bob-tok") return { status: 200, data: { login: "bob", type: "User" } };
-      if (tok === "mallory-tok") return { status: 200, data: { login: "mallory", type: "User" } };
-      if (tok === "bot-tok") return { status: 200, data: { login: "seidroid[bot]", type: "Bot" } };
-      return { status: 401, data: {} };
-    },
+    userClient: (tok) => ({
+      async rest<T = unknown>(method: string, path: string): Promise<{ status: number; data: T }> {
+        if (method === "GET" && path === "/user") {
+          if (tok === "alice-tok" || tok === "noscope-tok") return { status: 200, data: { login: "alice", type: "User" } as T };
+          if (tok === "bob-tok") return { status: 200, data: { login: "bob", type: "User" } as T };
+          if (tok === "mallory-tok") return { status: 200, data: { login: "mallory", type: "User" } as T };
+          if (tok === "bot-tok") return { status: 200, data: { login: "seidroid[bot]", type: "Bot" } as T };
+          return { status: 401, data: {} as T };
+        }
+        if (method === "GET" && /^\/repos\/[^/]+\/[^/]+$/i.test(path)) {
+          if (tok === "noscope-tok") return { status: 403, data: {} as T };
+          return { status: 200, data: { full_name: "sei-protocol/seidroid" } as T };
+        }
+        return { status: 404, data: {} as T };
+      },
+      async graphql<T = unknown>(): Promise<T> { return {} as T; },
+    }),
     tickets: signer,
     localStore,
     publish: (async () => {
@@ -321,6 +332,10 @@ test("POST /local, GET /local, POST /local/patch, and POST /local/result enforce
   // Auth & validation checks
   assert.equal((await call(serve, "POST", "/local")).status, 401);
   assert.equal((await call(serve, "POST", "/local", { token: "bot-tok", body: { repo: "sei-protocol/seidroid", base: BASE_SHA, patch: patchB64 } })).status, 403);
+  // Caller token without repo read access fails closed before App permissions are used
+  appCalls = 0;
+  assert.equal((await call(serve, "POST", "/local", { token: "noscope-tok", body: { repo: "sei-protocol/seidroid", base: BASE_SHA, patch: patchB64 } })).status, 403);
+  assert.equal(appCalls, 0);
   assert.equal((await call(serve, "POST", "/local", { token: "mallory-tok", body: { repo: "sei-protocol/seidroid", base: BASE_SHA, patch: patchB64 } })).status, 403);
   assert.equal((await call(serve, "POST", "/local", { token: "alice-tok", body: { repo: "sei-protocol/seidroid", base: "f".repeat(40), patch: patchB64 } })).status, 400);
 
@@ -367,11 +382,12 @@ test("POST /local, GET /local, POST /local/patch, and POST /local/result enforce
   assert.equal(fetched.body.ask, "check auth");
   assert.equal(fetched.body.patch, patchB64);
 
-  // A different run_id or run_attempt replaying ticket1 is rejected on /local/patch and /local/result
-  for (const replay of [{ run_id: "700", run_attempt: "2" }, { run_id: "701", run_attempt: "1" }]) {
-    assert.equal((await call(serve, "POST", "/local/patch", { token: mintOidc(replay), body: { ticket: ticket1 } })).status, 403);
-    assert.equal((await call(serve, "POST", "/local/result", { token: mintOidc(replay), body: { ticket: ticket1, outcome: { failure: "x" } } })).status, 403);
-  }
+  // Re-running a job in the same run_id (attempt 2) is allowed on /local/patch
+  assert.equal((await call(serve, "POST", "/local/patch", { token: mintOidc({ run_id: "700", run_attempt: "2" }), body: { ticket: ticket1 } })).status, 200);
+
+  // A different run_id replaying ticket1 is rejected on /local/patch and /local/result
+  assert.equal((await call(serve, "POST", "/local/patch", { token: mintOidc({ run_id: "701", run_attempt: "1" }), body: { ticket: ticket1 } })).status, 403);
+  assert.equal((await call(serve, "POST", "/local/result", { token: mintOidc({ run_id: "701", run_attempt: "1" }), body: { ticket: ticket1, outcome: { failure: "x" } } })).status, 403);
 
   // Fresh handler instance (service restart) still rejects replay via persisted LocalJob.claimedRun
   const restarted = handler(cfg, deps);
@@ -417,6 +433,12 @@ test("POST /local, GET /local, POST /local/patch, and POST /local/result enforce
   // Reusable local-review workflow must not expose the ticket in step env
   const localYml = readFileSync(new URL("../.github/workflows/local-review.yml", import.meta.url), "utf8");
   assert.doesNotMatch(localYml, /SEIDROID_TICKET\s*:/);
+
+  // Local client refuses non-loopback http:// service URLs
+  await assert.rejects(
+    runLocalReview({ token: "alice-tok", serviceUrl: "http://seidroid.example" }),
+    /https/,
+  );
 });
 
 test("CLI seidroid review --local polls by default, supports --no-wait and --json, and maps exit codes", async () => {
