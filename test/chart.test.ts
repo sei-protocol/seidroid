@@ -28,4 +28,7 @@ test("the chart's ConfigMap names the session store and its settings, and refuse
     ...["review/../prod", "..", "./review"].map((p): [string[], RegExp] => [["config.sessions.store=s3", "config.sessions.s3.bucket=seidroid", `config.sessions.s3.prefix=${p}`], /config[./]sessions[./]s3[./]prefix/]),
   ];
   for (const [set, err] of refused) assert.throws(() => configMap(...set), (e: { stderr: string }) => err.test(e.stderr), set.join(" "));
+  assert.match(configMap(), /  SEIDROID_DEEP_DAILY_CAP: "10"/);
+  assert.match(configMap("config.deepDailyCap=0"), /  SEIDROID_DEEP_DAILY_CAP: "0"/);
+  assert.throws(() => configMap("config.deepDailyCap=-1"), /deepDailyCap/);
 });

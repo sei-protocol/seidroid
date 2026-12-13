@@ -135,6 +135,7 @@
         "workflow",
         "trunk",
         "checkName",
+        "deepDailyCap",
         "audience",
         "compare",
         "sessions"
@@ -166,6 +167,10 @@
         },
         "checkName": {
           "$ref": "#/definitions/name"
+        },
+        "deepDailyCap": {
+          "type": "integer",
+          "minimum": 0
         },
         "audience": {
           "type": "string",

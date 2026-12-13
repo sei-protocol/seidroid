@@ -32,6 +32,8 @@ config:
   workflow: sei-protocol/seidroid/.github/workflows/review.yml
   trunk: main
   checkName: Seidroid Review
+  # Maximum deep reviews a repository may run per UTC day. 0 disables them.
+  deepDailyCap: 10
   # The audience a caller's OIDC token must be issued for: the origin callers
   # reach the service at. Defaults to https:// and the first httpRoute hostname
   # without a wildcard.

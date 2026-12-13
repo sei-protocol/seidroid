@@ -1,3 +1,4 @@
+import type { Tier } from "./scout.ts";
 import { clip, byteLength, oneLine } from "./text.ts";
 import {
   blockers,
@@ -143,11 +144,35 @@ export function fit(body: string, max = MAX_BODY): string {
   return byteLength(body) <= max ? body : clip(body, max - byteLength(notice + "…")) + notice;
 }
 
+/** ReviewMeta is the tier and run totals a deep review shows in its heading. */
+export interface ReviewMeta {
+  tier?: Tier;
+  durationSeconds?: number;
+  cost?: number;
+}
+
+function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return s === 0 ? `${m}m` : `${m}m ${s}s`;
+}
+
+/** deepHeading is the heading a deep review opens with, carrying its time and cost when known. */
+export function deepHeading(meta?: ReviewMeta): string {
+  if (meta?.tier !== "deep") return "";
+  const parts = ["**Deep review**"];
+  if (meta.durationSeconds !== undefined && Number.isFinite(meta.durationSeconds) && meta.durationSeconds >= 0) parts.push(formatDuration(meta.durationSeconds));
+  if (meta.cost !== undefined && Number.isFinite(meta.cost) && meta.cost >= 0) parts.push(`$${meta.cost.toFixed(2)}`);
+  return parts.join(" · ");
+}
+
 /** summaryComment is the review's body as posted: marker, prose, and how the review was decided. */
-export function summaryComment(v: Verdict, includeNits: boolean, runUrl: string, unplaced: readonly Finding[] = [], moved?: Moved, unapproved?: Unapproved): string {
+export function summaryComment(v: Verdict, includeNits: boolean, runUrl: string, unplaced: readonly Finding[] = [], moved?: Moved, unapproved?: Unapproved, meta?: ReviewMeta): string {
   const how = v.settledBy ? `settled by ${v.settledBy} with no review turn` : `the review wrote ${code(v.submission.decision)}`;
-  const note = moved ? `${movedNote(moved)}\n\n` : unapproved ? `${UNAPPROVED[unapproved]}\n\n` : "";
-  return `${MARKER.verdict}\n${fit(note + reviewBody(v, includeNits, unplaced))}\n\n<sub>Seidroid Review · ${how} · [run](${runUrl})</sub>`;
+  const lead = [deepHeading(meta), moved ? movedNote(moved) : unapproved ? UNAPPROVED[unapproved] : ""].filter(Boolean).join("\n\n");
+  return `${MARKER.verdict}\n${fit((lead ? `${lead}\n\n` : "") + reviewBody(v, includeNits, unplaced))}\n\n<sub>Seidroid Review · ${how} · [run](${runUrl})</sub>`;
 }
 
 /** Moved names the commit a review read and the head the pull request had moved to by the time it was posted. */
@@ -195,23 +220,26 @@ export interface CheckOutput {
 }
 
 /** checkOutput is the check run a verdict concludes. */
-export function checkOutput(v: Verdict, includeNits: boolean, unplaced: readonly Finding[] = []): CheckOutput {
+export function checkOutput(v: Verdict, includeNits: boolean, unplaced: readonly Finding[] = [], meta?: ReviewMeta): CheckOutput {
   const { blocking, other } = reportedBySeverity(v, includeNits);
   const findings = blocking + other + blockers(v).length + nonBlockers(v).length;
   const pre = preExisting(v).length;
+  const head = deepHeading(meta);
   return {
     conclusion: standing(v).conclusion,
     title: plural(findings, "finding") + (pre ? `, ${pre} pre-existing` : ""),
-    summary: fit(reviewBody(v, includeNits, unplaced)),
+    summary: fit((head ? `${head}\n\n` : "") + reviewBody(v, includeNits, unplaced)),
   };
 }
 
 /** noVerdict is what a run that reached no verdict posts and concludes. */
-export function noVerdict(reason: string, runUrl: string): { comment: string; check: CheckOutput } {
+export function noVerdict(reason: string, runUrl: string, meta?: ReviewMeta): { comment: string; check: CheckOutput } {
   const why = inline(reason, MAX_NAMED_TEXT);
+  const head = deepHeading(meta);
+  const lead = head ? `${head}\n\n` : "";
   return {
-    comment: `${MARKER.noVerdict}\n**This review did not complete.** It reached no verdict, so it took no position: ${why}.\n\n[The run](${runUrl}) has the details.`,
-    check: { conclusion: "failure", title: "No verdict", summary: why },
+    comment: `${MARKER.noVerdict}\n${lead}**This review did not complete.** It reached no verdict, so it took no position: ${why}.\n\n[The run](${runUrl}) has the details.`,
+    check: { conclusion: "failure", title: "No verdict", summary: `${lead}${why}` },
   };
 }
 

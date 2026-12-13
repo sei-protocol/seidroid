@@ -15,7 +15,7 @@ import { MARKER } from "./render.ts";
 import { hasSession, run, sha256, unavailable } from "./run.ts";
 import { bwrapArgs, canSandbox, type Jail } from "./sandbox.ts";
 import { QUESTION, type ReplySubmission } from "./reply.ts";
-import { carriesOn, crossCheck, readingOf, ScoutSubmission, scoutModel, type ScoutModel, type ScoutRequest } from "./scout.ts";
+import { carriesOn, crossCheck, DEEP_REVIEW, readingOf, ScoutSubmission, scoutsFor, type ScoutModel, type ScoutRequest, type Tier } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { MAX_SESSION, pack, unpack } from "./session.ts";
 import { changedLines, clip, guidelinesPath, lineCount } from "./text.ts";
@@ -46,9 +46,11 @@ export interface Gate {
   comment: number;
   /** ask is what the comment that asked for this review says beside the command. */
   ask: string;
+  /** tier is standard or deep for a review run. */
+  tier: Tier;
 }
 
-export type Allow = (pr: number, comment?: number) => Promise<{ actor: boolean; author: boolean }>;
+export type Allow = (pr: number, comment?: number, tier?: Tier) => Promise<{ actor: boolean; author: boolean }>;
 
 /** OwnReviews reports whether seidroid has reviewed a pull request, read from its own check runs. */
 export type OwnReviews = (pr: number) => Promise<boolean>;
@@ -61,16 +63,26 @@ const commands = (body: string): string[] => body.split("\n").map((l) => l.trim(
 /** bare is the trigger phrase without its @, which a command may leave out. */
 const bare = (phrase: string): string => phrase.toLowerCase().replace(/^@/, "");
 
-/** requested reports whether a comment asks for a review: a line holding just the phrase, with or without its @, and "review". */
-export const requested = (body: string, phrase: string): boolean => commands(body).includes(`${bare(phrase)} review`);
+/** requestedTier returns the review tier a comment asks for, or undefined when it does not ask for a review. */
+export function requestedTier(body: string, phrase: string): Tier | undefined {
+  const ls = commands(body);
+  const command = `${bare(phrase)} review`;
+  if (ls.includes(`${command} deep`)) return "deep";
+  if (ls.includes(command)) return "standard";
+  return undefined;
+}
+
+/** requested reports whether a comment asks for a review: a line holding just the phrase, with or without its @, and "review" (optionally "deep"). */
+export const requested = (body: string, phrase: string): boolean => requestedTier(body, phrase) !== undefined;
 
 const MAX_ASK = 4000;
 
 /** besides is a review request's text without its command lines, trimmed and clipped. */
 export const besides = (body: string, phrase: string): string => {
   const command = `${bare(phrase)} review`;
-  const lines = commands(body);
-  return clip(body.split("\n").filter((_, i) => lines[i] !== command).join("\n").trim(), MAX_ASK);
+  const deep = `${command} deep`;
+  const ls = commands(body);
+  return clip(body.split("\n").filter((_, i) => ls[i] !== command && ls[i] !== deep).join("\n").trim(), MAX_ASK);
 };
 
 /** reserved reports whether a comment holds a review command seidroid v1 handles, such as "review close". */
@@ -102,10 +114,12 @@ function commentOf(ev: Event): { pr: number; body: string; id: number; bot: bool
  * App, so seidroid's own reviews are read from its check runs instead.
  */
 export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow, ownReviews: OwnReviews): Promise<Gate> {
-  const deny = (pr: number, reason: string): Gate => ({ run: false, reply: false, reason, pr, head: "", comment: 0, ask: "" });
-  const admit = (reason: string): Gate => ({ run: true, reply: false, reason, pr, head: p.head.sha, comment: 0, ask: "" });
+  const deny = (pr: number, reason: string): Gate => ({ run: false, reply: false, reason, pr, head: "", comment: 0, ask: "", tier: "standard" });
+  const admit = (reason: string, tier: Tier = "standard"): Gate => ({ run: true, reply: false, reason, pr, head: p.head.sha, comment: 0, ask: "", tier });
   const asked = commentOf(ev);
-  const question = asked !== undefined && !requested(asked.body, o.phrase);
+  const tier = asked ? requestedTier(asked.body, o.phrase) : undefined;
+  const question = asked !== undefined && tier === undefined;
+  const react = ev.name === "issue_comment" && asked ? asked.id : undefined;
   let pr: number;
   if (ev.name === "pull_request") {
     pr = ev.payload.pull_request.number;
@@ -117,8 +131,8 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
       if (o.shadow) return deny(pr, "in shadow, seidroid leaves comments to v1");
       if (asked.bot) return deny(pr, "seidroid does not answer bots");
     }
-    const react = ev.name === "issue_comment" ? asked.id : undefined;
-    if (asked.bot ? !o.allowedBots.includes(ev.actor) : !(await allow(pr, react)).actor) return deny(pr, `${ev.actor} may not ask seidroid`);
+    if (asked.bot && !o.allowedBots.includes(ev.actor)) return deny(pr, `${ev.actor} may not ask seidroid`);
+    if (tier !== "deep" && !asked.bot && !(await allow(pr, react)).actor) return deny(pr, `${ev.actor} may not ask seidroid`);
   } else {
     return deny(0, `${ev.name} does not start a review`);
   }
@@ -128,9 +142,19 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
   const p = pull.data;
   if (p.state !== "open") return deny(pr, "the pull request is closed");
   if (p.head.repo?.id !== p.base.repo.id) return deny(pr, "the pull request comes from a fork");
-  if (question) return { run: false, reply: true, reason: `${ev.actor} asked seidroid`, pr, head: p.head.sha, comment: asked.id, ask: "" };
+  if (question) return { run: false, reply: true, reason: `${ev.actor} asked seidroid`, pr, head: p.head.sha, comment: asked.id, ask: "", tier: "standard" };
   if (o.skipLabel && p.labels.some((l: { name: string }) => l.name === o.skipLabel)) return deny(pr, `the pull request has ${o.skipLabel}`);
-  if (asked) return { ...admit(`${ev.actor} asked for a review`), comment: asked.id, ask: asked.bot ? "" : besides(asked.body, o.phrase) };
+  if (asked) {
+    if (tier === "deep") {
+      try {
+        if (!(await allow(pr, react, "deep")).actor) return deny(pr, `${ev.actor} may not ask seidroid`);
+      } catch (e) {
+        if (e instanceof ServiceError && e.status === 429 && e.code === "deep_cap") return deny(pr, e.message);
+        throw e;
+      }
+    }
+    return { ...admit(`${ev.actor} asked for a ${tier === "deep" ? "deep " : ""}review`, tier), comment: asked.id, ask: asked.bot ? "" : besides(asked.body, o.phrase) };
+  }
   if (p.draft) return deny(pr, "the pull request is a draft");
   if (!(await allow(pr)).author) return deny(pr, `${p.user.login} is not on the team, so a team member must ask for this review`);
   if (!(o.shadow ? await ownReviews(pr) : await reviewed(gh, base, pr))) return admit("the pull request has no review yet");
@@ -641,8 +665,11 @@ async function review(o: Record<string, string>): Promise<void> {
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
   const { diff, diffLines, fileLines, hasStandards, base } = lay(work, pull, guidelines);
   recordInputs(o.out, work, pull);
+  const tier: Tier = o.tier === "deep" ? "deep" : "standard";
   const timeoutMs = Number(o["timeout-seconds"]) * 1000;
-  const scouts = lines(o["scout-models"]).map((m) => scoutModel(m, o.thinking));
+  const scouts = scoutsFor(tier, lines(o["scout-models"]), o.thinking);
+  const reviewModel = tier === "deep" ? DEEP_REVIEW.model : o["review-model"];
+  const reviewThinking = tier === "deep" ? DEEP_REVIEW.thinking : o.thinking;
   const scoutMs = scoutTimeout(o["scout-timeout-minutes"], timeoutMs);
   // The review waits for the shell, so warm gets no longer than the scouts do.
   const shell = readyShell(o, work, { prepare: PREPARE_MS, warm: WARM_MS, by: Date.now() + scoutMs });
@@ -666,7 +693,7 @@ async function review(o: Record<string, string>): Promise<void> {
     const threads = await earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
     const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, actionPins, scouts: readings, threads };
     const dir = path.join(o.out, "review");
-    await run({ role: "review", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs, sessionDir, home: shell.home, transcript });
+    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs, sessionDir, home: shell.home, transcript });
     const s = submitted(dir);
     outcome = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
     if (scanSecrets(JSON.stringify(outcome), held())) outcome = { failure: "the review's answer carried a credential, so it was withheld" };
@@ -675,7 +702,7 @@ async function review(o: Record<string, string>): Promise<void> {
     await shell.ready;
     if (sessionDir && session !== "off") await saveSession(o.service, of, sessionDir);
   }
-  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session });
+  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier });
   if (report === undefined) return skipped(`pull request ${pr} closed before publishing`);
   console.log(JSON.stringify(report));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `conclusion=${report.conclusion}\n`);
@@ -773,7 +800,7 @@ function cache(o: Record<string, string>): void {
 
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier",
 ];
 
 async function main(): Promise<void> {
@@ -789,10 +816,10 @@ async function main(): Promise<void> {
   if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache [--option value ...]");
   const ev: Event = { name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR!, payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")) };
   const opts = { phrase: o["trigger-phrase"], skipLabel: o["skip-review-label"], reReviewOnPush: o["re-review-on-push"] === "true", allowedBots: lines(o["allowed-bots"]), shadow: o.shadow !== "false" };
-  const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment) => service(o.service, "/allow", { pr, comment }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));
+  const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment, tier) => service(o.service, "/allow", { pr, comment, ...(tier === "deep" ? { tier } : {}) }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));
   console.log(gate.reason);
   const eof = randomUUID();
-  appendFileSync(process.env.GITHUB_OUTPUT!, `run=${gate.run}\nreply=${gate.reply}\npr=${gate.pr}\nhead=${gate.head}\ncomment=${gate.comment}\nask<<${eof}\n${gate.ask}\n${eof}\n`);
+  appendFileSync(process.env.GITHUB_OUTPUT!, `run=${gate.run}\nreply=${gate.reply}\npr=${gate.pr}\nhead=${gate.head}\ncomment=${gate.comment}\ntier=${gate.tier}\nask<<${eof}\n${gate.ask}\n${eof}\n`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) await main();

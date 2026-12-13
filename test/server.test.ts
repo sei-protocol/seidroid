@@ -9,7 +9,7 @@ import type { GitHub, Response } from "../src/github.ts";
 import type { Claims } from "../src/oidc.ts";
 import type { Outcome, Target } from "../src/publish.ts";
 import { GetObjectCommand, ListObjectsV2Command, type S3Client } from "@aws-sdk/client-s3";
-import { handler, s3Sessions, sessionStore, type Config, type Sessions } from "../src/server.ts";
+import { handler, parseDeepDailyCap, s3Sessions, sessionStore, type Config, type Sessions } from "../src/server.ts";
 import { MAX_SESSION, pack } from "../src/session.ts";
 
 const cfg: Config = { owners: ["sei-protocol"], workflow: "sei-protocol/seidroid/.github/workflows/review.yml", trunk: "main", team: "sei-protocol/eng", bots: ["dependabot[bot]"], checkName: "Seidroid Review" };
@@ -21,7 +21,7 @@ const claims = (over: Partial<Claims> = {}): Claims => ({
   actor: "alice", event_name: "pull_request", ref: "refs/pull/7/merge", run_id: "9", run_attempt: "2", jti: Math.random().toString(), exp: Date.now() / 1000 + 300, ...over,
 });
 
-async function serve(routes: Record<string, (body?: any) => Response>, config: Config = cfg, sessions?: Sessions) {
+async function serve(routes: Record<string, (body?: any) => Response>, config: Config = cfg, sessions?: Sessions, now?: () => number) {
   const published: { target: Target; outcome: Outcome }[] = [];
   const tokens = new Map<string, Claims>();
   const gh: GitHub = {
@@ -36,6 +36,7 @@ async function serve(routes: Record<string, (body?: any) => Response>, config: C
     publish: async (_gh, target, outcome) => (published.push({ target, outcome }), { conclusion: "success", title: "2 findings", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "" }),
     schedule: (t) => void (tick = t),
     sessions,
+    now,
   });
   const server = createServer((req, res) => void h(req, res)).listen(0);
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -213,18 +214,18 @@ test("publish records the review and the job's model runs in the metrics, and co
     assert.deepEqual(settled, [{ external_id: "compare:v1:1", output: { title: "2 findings", summary: "sum", text: "record" } }]);
     const m = await s.metrics();
     for (const line of [
-      'seidroid_reviews_total{repo="sei-protocol/sei-chain",mode="shadow",trigger="push",conclusion="success",settled="review"} 1',
-      'seidroid_reviews_total{repo="sei-protocol/sei-chain",mode="live",trigger="push",conclusion="success",settled="none"} 1',
-      'seidroid_review_failures_total{repo="sei-protocol/sei-chain",reason="timeout"} 1',
+      'seidroid_reviews_total{repo="sei-protocol/sei-chain",mode="shadow",trigger="push",tier="standard",conclusion="success",settled="review"} 1',
+      'seidroid_reviews_total{repo="sei-protocol/sei-chain",mode="live",trigger="push",tier="standard",conclusion="success",settled="none"} 1',
+      'seidroid_review_failures_total{repo="sei-protocol/sei-chain",tier="standard",reason="timeout"} 1',
       'seidroid_review_sessions_total{repo="sei-protocol/sei-chain",mode="shadow",session="unavailable"} 1',
       'seidroid_review_sessions_total{repo="sei-protocol/sei-chain",mode="live",session="unknown"} 1',
-      'seidroid_review_duration_seconds_sum{repo="sei-protocol/sei-chain",mode="shadow"} 90',
-      'seidroid_findings_total{repo="sei-protocol/sei-chain",mode="shadow",severity="suggestion"} 2',
-      'seidroid_findings_total{repo="sei-protocol/sei-chain",mode="shadow",severity="nit"} 0',
-      'seidroid_model_runs_total{repo="sei-protocol/sei-chain",role="scout",model="openai/gpt-6.1-sol",thinking="medium",result="submitted"} 1',
-      'seidroid_model_runs_total{repo="sei-protocol/sei-chain",role="review",model="other",thinking="",result="timeout"} 1',
-      'seidroid_model_tokens_total{repo="sei-protocol/sei-chain",role="review",model="other",thinking="",kind="input"} 1000000000',
-      'seidroid_model_cost_usd_total{repo="sei-protocol/sei-chain",role="scout",model="openai/gpt-6.1-sol",thinking="medium"} 0.25',
+      'seidroid_review_duration_seconds_sum{repo="sei-protocol/sei-chain",mode="shadow",tier="standard"} 90',
+      'seidroid_findings_total{repo="sei-protocol/sei-chain",mode="shadow",tier="standard",severity="suggestion"} 2',
+      'seidroid_findings_total{repo="sei-protocol/sei-chain",mode="shadow",tier="standard",severity="nit"} 0',
+      'seidroid_model_runs_total{repo="sei-protocol/sei-chain",role="scout",model="openai/gpt-6.1-sol",thinking="medium",tier="standard",result="submitted"} 1',
+      'seidroid_model_runs_total{repo="sei-protocol/sei-chain",role="review",model="other",thinking="",tier="standard",result="timeout"} 1',
+      'seidroid_model_tokens_total{repo="sei-protocol/sei-chain",role="review",model="other",thinking="",tier="standard",kind="input"} 1000000000',
+      'seidroid_model_cost_usd_total{repo="sei-protocol/sei-chain",role="scout",model="openai/gpt-6.1-sol",thinking="medium",tier="standard"} 0.25',
       'seidroid_shell_commands_total{repo="sei-protocol/sei-chain",role="review",result="failed"} 2',
       'seidroid_comparisons_total{repo="sei-protocol/sei-chain",v1="block",v2="pass"} 1',
       'seidroid_compared_findings_sum{repo="sei-protocol/sei-chain",reviewer="v1"} 2',
@@ -469,7 +470,7 @@ test("reply answers the asker's own comment in its thread, as the App", async ()
     const m = await s.metrics();
     assert.match(m, /seidroid_replies_total\{repo="sei-protocol\/sei-chain",answered="true"\} 1\n/);
     assert.match(m, /seidroid_replies_total\{repo="sei-protocol\/sei-chain",answered="unknown"\} 1\n/);
-    assert.match(m, /seidroid_model_runs_total\{repo="sei-protocol\/sei-chain",role="reply",model="m",thinking="",result="submitted"\} 1\n/);
+    assert.match(m, /seidroid_model_runs_total\{repo="sei-protocol\/sei-chain",role="reply",model="m",thinking="",tier="",result="submitted"\} 1\n/);
     assert.deepEqual(posted.map(([where]) => where), ["conversation", "thread"]);
     assert.match(posted[0]![1], /^<!-- seidroid-reply -->\nBecause\.\n\n<sub>seidroid v2 · \[run\]\(https:\/\/github\.com\/sei-protocol\/sei-chain\/actions\/runs\/9\/attempts\/2\)<\/sub>$/);
     const refused: [unknown, Claims, number][] = [
@@ -633,4 +634,89 @@ test("an S3 read denied for a key the listing does not hold is no session, and a
   await assert.rejects(s3(async () => ({ Contents: [{ Key: "review/dev/k" }] })).get("review/dev/k"), denied);
   const listDenied = new Error("list denied");
   await assert.rejects(s3(async () => { throw listDenied; }).get("review/dev/k"), listDenied);
+});
+
+test("deep reviews enforce a per-repo daily cap, skip outsiders and push events, and label metrics by tier", async () => {
+  let clock = Date.UTC(2026, 11, 13, 23, 59, 0);
+  const reacted: string[] = [];
+  const other = "/repos/sei-protocol/other";
+  const s = await serve(
+    {
+      ...base,
+      [`GET ${other}/pulls/7`]: base[`GET ${repo}/pulls/7`]!,
+      "GET /orgs/sei-protocol/teams/eng/memberships/alice": ok({ state: "active" }),
+      "GET /orgs/sei-protocol/teams/eng/memberships/mallory": ok({ state: "pending" }),
+      [`GET ${repo}/issues/comments/5`]: ok({ id: 5, user: { login: "alice" }, issue_url: `https://api.github.com${repo}/issues/7` }),
+      [`GET ${repo}/issues/comments/6`]: ok({ id: 6, user: { login: "mallory" }, issue_url: `https://api.github.com${repo}/issues/7` }),
+      [`GET ${other}/issues/comments/5`]: ok({ id: 5, user: { login: "alice" }, issue_url: `https://api.github.com${other}/issues/7` }),
+      [`POST ${repo}/issues/comments/5/reactions`]: () => (reacted.push("sei-chain"), { status: 201, data: {} }),
+      [`POST ${other}/issues/comments/5/reactions`]: () => (reacted.push("other"), { status: 201, data: {} }),
+    },
+    { ...cfg, deepDailyCap: 2 },
+    undefined,
+    () => clock,
+  );
+  const ask = (over: Partial<Claims> = {}) => claims({ event_name: "issue_comment", ref: "refs/heads/main", ...over });
+  try {
+    // Outsider does not consume a cap slot or trigger a reaction.
+    const out = await s.call("/allow", { pr: 7, comment: 6, tier: "deep" }, ask({ actor: "mallory", run_id: "1" }));
+    assert.deepEqual([out.status, out.body], [200, { actor: false, author: true }]);
+
+    // Push events cannot ask for a deep review on /allow or /publish.
+    assert.equal((await s.call("/allow", { pr: 7, tier: "deep" }, claims({ run_id: "2" }))).status, 403);
+    assert.equal((await s.call("/publish", { pr: 7, head: HEAD, tier: "deep", outcome: { submission } }, claims({ run_id: "2" }))).status, 403);
+
+    // Invalid tier is rejected with 400.
+    assert.equal((await s.call("/allow", { pr: 7, comment: 5, tier: "ultra" }, ask({ run_id: "2" }))).status, 400);
+    assert.equal((await s.call("/publish", { pr: 7, head: HEAD, tier: "ultra", outcome: { submission } }, ask({ run_id: "2" }))).status, 400);
+
+    // Run 10: /allow admits and reacts; /publish for the same run does not double-count, even across UTC midnight.
+    const a1 = await s.call("/allow", { pr: 7, comment: 5, tier: "deep" }, ask({ run_id: "10", run_attempt: "1" }));
+    assert.deepEqual([a1.status, a1.body], [200, { actor: true, author: true }]);
+    const runs = [
+      { role: "scout", model: "openai/gpt-6.3-astra", thinking: "medium", submitted: true, cost: 0.4 },
+      { role: "review", model: "anthropic/claude-opus-5-5", thinking: "high", submitted: true, cost: 2.15 },
+    ];
+    const p1 = await s.call("/publish", { pr: 7, head: HEAD, tier: "deep", shadow: false, durationMs: 252_000, runs, outcome: { submission } }, ask({ run_id: "10", run_attempt: "1" }));
+    assert.equal(p1.status, 200);
+    assert.equal(s.published[0]!.target.tier, "deep");
+    assert.equal(s.published[0]!.target.durationSeconds, 252);
+    assert.equal(s.published[0]!.target.cost, 2.55);
+    assert.equal(s.published[0]!.target.externalId, undefined);
+
+    // Run 11 fills the 2/day cap; run 12 is refused with 429 deep_cap and gets no reaction.
+    assert.equal((await s.call("/allow", { pr: 7, comment: 5, tier: "deep" }, ask({ run_id: "11", run_attempt: "1" }))).status, 200);
+    const over = await s.call("/allow", { pr: 7, comment: 5, tier: "deep" }, ask({ run_id: "12", run_attempt: "1" }));
+    assert.equal(over.status, 429);
+    assert.equal(over.body.code, "deep_cap");
+    assert.match(over.body.error, /daily limit of 2 deep reviews/);
+    // Skipping /allow and calling /publish directly is also capped (no fail-open).
+    const direct = await s.call("/publish", { pr: 7, head: HEAD, tier: "deep", shadow: false, outcome: { submission } }, ask({ run_id: "13", run_attempt: "1" }));
+    assert.equal(direct.status, 429);
+    assert.equal(direct.body.code, "deep_cap");
+
+    // Another repository has its own independent daily cap.
+    const otherOk = await s.call("/allow", { pr: 7, comment: 5, tier: "deep" }, ask({ repository: "sei-protocol/other", run_id: "20", run_attempt: "1" }));
+    assert.equal(otherOk.status, 200);
+
+    // After UTC midnight, run 11 (admitted yesterday) still publishes and a fresh run 14 is admitted.
+    clock = Date.UTC(2026, 11, 14, 0, 5, 0);
+    assert.equal((await s.call("/publish", { pr: 7, head: HEAD, tier: "deep", shadow: false, outcome: { submission } }, ask({ run_id: "11", run_attempt: "1" }))).status, 200);
+    assert.equal((await s.call("/allow", { pr: 7, comment: 5, tier: "deep" }, ask({ run_id: "14", run_attempt: "1" }))).status, 200);
+    assert.deepEqual(reacted, ["sei-chain", "sei-chain", "other", "sei-chain"]);
+
+    const m = await s.metrics();
+    assert.match(m, /seidroid_reviews_total\{repo="sei-protocol\/sei-chain",mode="live",trigger="comment",tier="deep",conclusion="success",settled="review"\} 2\n/);
+    assert.match(m, /seidroid_model_runs_total\{repo="sei-protocol\/sei-chain",role="scout",model="openai\/gpt-6\.3-astra",thinking="medium",tier="deep",result="submitted"\} 1\n/);
+    assert.match(m, /seidroid_refusals_total\{route="POST \/allow",reason="deep_cap"\} 1\n/);
+    assert.match(m, /seidroid_refusals_total\{route="POST \/publish",reason="deep_cap"\} 1\n/);
+  } finally {
+    s.close();
+  }
+});
+
+test("parseDeepDailyCap accepts non-negative integers and refuses anything else", () => {
+  assert.equal(parseDeepDailyCap("0"), 0);
+  assert.equal(parseDeepDailyCap("10"), 10);
+  for (const bad of ["", "-1", "1.5", "abc", "10 "]) assert.throws(() => parseDeepDailyCap(bad), /SEIDROID_DEEP_DAILY_CAP/);
 });

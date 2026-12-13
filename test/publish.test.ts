@@ -320,3 +320,17 @@ test("publish withdraws an approval, and resolves nothing, when the head moved o
   assert.equal(still.of("PUT /repos/o/r/pulls/7/reviews/9/dismissals").length, 0);
   assert.equal(still.of("resolve").length, 1);
 });
+
+test("publish heads a deep review with time and cost and posts the deep verdict on AI Review", async () => {
+  const f = fake({});
+  const target = { ...T, aiReviewCheck: true, tier: "deep" as const, durationSeconds: 252, cost: 2.55 };
+  await publish(f.gh, target, { verdict: verdict({ inline_comments: [{ path: "a.go", line: 2, severity: "blocker", body: "panics" }] }) });
+  const review = f.of("POST /repos/o/r/pulls/7/reviews")[0];
+  assert.match(review.body, /^<!-- seidroid-review -->\n\*\*Deep review\*\* · 4m 12s · \$2\.55\n\nAdds b\./);
+  const checks = f.of("POST /repos/o/r/check-runs");
+  const ai = checks.find((c: { name: string }) => c.name === "AI Review");
+  assert.ok(ai);
+  assert.equal(ai.head_sha, "abc");
+  assert.equal(ai.conclusion, "failure");
+  assert.match(ai.output.summary, /^\*\*Deep review\*\* · 4m 12s · \$2\.55\n\nAdds b\./);
+});
