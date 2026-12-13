@@ -334,3 +334,12 @@ test("publish heads a deep review with time and cost and posts the deep verdict 
   assert.equal(ai.conclusion, "failure");
   assert.match(ai.output.summary, /^\*\*Deep review\*\* · 4m 12s · \$2\.55\n\nAdds b\./);
 });
+
+test("publish heads a cap-downgraded review on both the PR review and the check run", async () => {
+  const f = fake({});
+  await publish(f.gh, { ...T, tier: "standard", deepCapped: 10 }, { verdict: verdict({}) });
+  const review = f.of("POST /repos/o/r/pulls/7/reviews")[0];
+  assert.match(review.body, /^<!-- seidroid-review -->\n\*\*Standard review\*\* · daily limit of 10 deep reviews reached\n\nAdds b\./);
+  const check = f.of("POST /repos/o/r/check-runs")[0];
+  assert.match(check.output.summary, /^\*\*Standard review\*\* · daily limit of 10 deep reviews reached\n\nAdds b\./);
+});

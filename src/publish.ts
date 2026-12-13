@@ -34,6 +34,8 @@ export interface Target {
   durationSeconds?: number;
   /** Total model cost in USD, shown on deep reviews. */
   cost?: number;
+  /** Repository daily deep-review cap when a deep review request was downgraded to standard. */
+  deepCapped?: number;
 }
 
 export type Outcome = { verdict: Verdict } | { failure: string };
@@ -65,7 +67,7 @@ const MAX_HISTORY_COMMITS = 30;
 /** publish posts a review outcome on the pull request as the App, and reports what landed. */
 export async function publish(gh: GitHub, t: Target, outcome: Outcome, literals: readonly string[] = []): Promise<Report> {
   const base = `/repos/${t.owner}/${t.repo}`;
-  const meta: ReviewMeta = { tier: t.tier, durationSeconds: t.durationSeconds, cost: t.cost };
+  const meta: ReviewMeta = { tier: t.tier, durationSeconds: t.durationSeconds, cost: t.cost, deepCapped: t.deepCapped };
   const report: Report = { conclusion: "failure", title: "", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "" };
   const secret = "verdict" in outcome ? scanSecrets(JSON.stringify(outcome.verdict), literals) : "";
   if ("failure" in outcome || secret) {

@@ -14,7 +14,7 @@ import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading }
 import { MARKER } from "./render.ts";
 import { hasSession, run, sha256, unavailable } from "./run.ts";
 import { bwrapArgs, canSandbox, type Jail } from "./sandbox.ts";
-import { QUESTION, type ReplySubmission } from "./reply.ts";
+import { parseReplySubmission, QUESTION } from "./reply.ts";
 import { carriesOn, crossCheck, DEEP_REVIEW, readingOf, ScoutSubmission, scoutsFor, type ScoutModel, type ScoutRequest, type Tier } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { MAX_SESSION, pack, unpack } from "./session.ts";
@@ -48,9 +48,11 @@ export interface Gate {
   ask: string;
   /** tier is standard or deep for a review run. */
   tier: Tier;
+  /** deepCapped is true when a deep review request was downgraded to standard by the daily cap. */
+  deepCapped: boolean;
 }
 
-export type Allow = (pr: number, comment?: number, tier?: Tier) => Promise<{ actor: boolean; author: boolean }>;
+export type Allow = (pr: number, comment?: number, tier?: Tier) => Promise<{ actor: boolean; author: boolean; tier?: Tier; deepCapped?: boolean; deepCap?: number }>;
 
 /** OwnReviews reports whether seidroid has reviewed a pull request, read from its own check runs. */
 export type OwnReviews = (pr: number) => Promise<boolean>;
@@ -114,8 +116,8 @@ function commentOf(ev: Event): { pr: number; body: string; id: number; bot: bool
  * App, so seidroid's own reviews are read from its check runs instead.
  */
 export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow, ownReviews: OwnReviews): Promise<Gate> {
-  const deny = (pr: number, reason: string): Gate => ({ run: false, reply: false, reason, pr, head: "", comment: 0, ask: "", tier: "standard" });
-  const admit = (reason: string, tier: Tier = "standard"): Gate => ({ run: true, reply: false, reason, pr, head: p.head.sha, comment: 0, ask: "", tier });
+  const deny = (pr: number, reason: string): Gate => ({ run: false, reply: false, reason, pr, head: "", comment: 0, ask: "", tier: "standard", deepCapped: false });
+  const admit = (reason: string, tier: Tier = "standard", deepCapped = false): Gate => ({ run: true, reply: false, reason, pr, head: p.head.sha, comment: 0, ask: "", tier, deepCapped });
   const asked = commentOf(ev);
   const tier = asked ? requestedTier(asked.body, o.phrase) : undefined;
   const question = asked !== undefined && tier === undefined;
@@ -142,18 +144,23 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
   const p = pull.data;
   if (p.state !== "open") return deny(pr, "the pull request is closed");
   if (p.head.repo?.id !== p.base.repo.id) return deny(pr, "the pull request comes from a fork");
-  if (question) return { run: false, reply: true, reason: `${ev.actor} asked seidroid`, pr, head: p.head.sha, comment: asked.id, ask: "", tier: "standard" };
+  if (question) return { run: false, reply: true, reason: `${ev.actor} asked seidroid`, pr, head: p.head.sha, comment: asked.id, ask: "", tier: "standard", deepCapped: false };
   if (o.skipLabel && p.labels.some((l: { name: string }) => l.name === o.skipLabel)) return deny(pr, `the pull request has ${o.skipLabel}`);
   if (asked) {
+    let effectiveTier: Tier = tier!;
+    let deepCapped = false;
     if (tier === "deep") {
-      try {
-        if (!(await allow(pr, react, "deep")).actor) return deny(pr, `${ev.actor} may not ask seidroid`);
-      } catch (e) {
-        if (e instanceof ServiceError && e.status === 429 && e.code === "deep_cap") return deny(pr, e.message);
-        throw e;
+      const res = await allow(pr, react, "deep");
+      if (!res.actor) return deny(pr, `${ev.actor} may not ask seidroid`);
+      if (res.deepCapped || res.tier === "standard") {
+        effectiveTier = "standard";
+        deepCapped = true;
       }
     }
-    return { ...admit(`${ev.actor} asked for a ${tier === "deep" ? "deep " : ""}review`, tier), comment: asked.id, ask: asked.bot ? "" : besides(asked.body, o.phrase) };
+    const why = deepCapped
+      ? `${ev.actor} asked for a deep review, but the daily limit was reached; running a standard review instead`
+      : `${ev.actor} asked for a ${effectiveTier === "deep" ? "deep " : ""}review`;
+    return { ...admit(why, effectiveTier, deepCapped), comment: asked.id, ask: asked.bot ? "" : besides(asked.body, o.phrase) };
   }
   if (p.draft) return deny(pr, "the pull request is a draft");
   if (!(await allow(pr)).author) return deny(pr, `${p.user.login} is not on the team, so a team member must ask for this review`);
@@ -489,6 +496,13 @@ async function pullAt(gh: GitHub, base: string, pr: number, head: string): Promi
   return { ...got.data, head: { ...got.data.head, sha: head } };
 }
 
+/** pullLabels reads the pull request's current label names from GitHub. */
+export async function pullLabels(gh: GitHub, base: string, pr: number): Promise<string[]> {
+  const got = await gh.rest<{ labels?: { name: string }[] }>("GET", `${base}/pulls/${pr}`);
+  if (got.status !== 200) throw new Error(`could not read pull request ${pr}: ${got.status}`);
+  return (got.data.labels ?? []).map((l) => l.name);
+}
+
 const PREPARE_MS = 15 * 60_000;
 /** WARM_MS bounds warm as PREPARE_MS bounds prepare; a review also ends warm when its scouts must have ended, so waiting for warm never takes the review's own time. */
 const WARM_MS = 15 * 60_000;
@@ -702,14 +716,109 @@ async function review(o: Record<string, string>): Promise<void> {
     await shell.ready;
     if (sessionDir && session !== "off") await saveSession(o.service, of, sessionDir);
   }
-  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier });
+  const deepCapped = tier === "standard" && o["deep-capped"] === "true";
+  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier, ...(deepCapped ? { deepCapped: true } : {}) });
   if (report === undefined) return skipped(`pull request ${pr} closed before publishing`);
   console.log(JSON.stringify(report));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `conclusion=${report.conclusion}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `seidroid: ${report.conclusion}\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\`\n`);
 }
 
-/** reply answers the comment that asked seidroid, in its thread, through the service. */
+export interface ReplyDecision {
+  body: string;
+  run: boolean;
+  tier: Tier;
+  deepCapped: boolean;
+  ask: string;
+}
+
+function deepCapNote(cap?: number): string {
+  if (cap === 0) return "Deep reviews are disabled here; starting a standard review instead.";
+  if (typeof cap === "number" && Number.isSafeInteger(cap) && cap > 0) {
+    return `Daily limit of ${cap} deep ${cap === 1 ? "review" : "reviews"} reached; starting a standard review instead.`;
+  }
+  return "Daily limit for deep reviews reached; starting a standard review instead.";
+}
+
+/**
+ * decideReply turns the reply model's submission into the comment body to post and whether to
+ * start a review in the same workflow run, re-reading the pull request's labels before starting
+ * a review and enforcing team membership and the deep daily cap through allow.
+ */
+export async function decideReply(
+  raw: unknown,
+  failure: string,
+  opts: {
+    pr: number;
+    commentBody: string;
+    phrase: string;
+    readLabels: () => Promise<readonly string[]>;
+    skipLabel: string;
+    allow: Allow;
+    secrets: readonly string[];
+  },
+): Promise<ReplyDecision> {
+  const plain = (body: string): ReplyDecision => ({ body, run: false, tier: "standard", deepCapped: false, ask: "" });
+  const s = parseReplySubmission(raw);
+  if (!s) {
+    let body = `I could not answer this: ${failure}.`;
+    if (scanSecrets(body, opts.secrets)) body = "My answer carried a credential, so I withheld it.";
+    return plain(body);
+  }
+  if (s.action === "answer") {
+    return plain(scanSecrets(s.body, opts.secrets) ? "My answer carried a credential, so I withheld it." : s.body);
+  }
+  if (opts.skipLabel && (await opts.readLabels()).includes(opts.skipLabel)) {
+    return plain(`This pull request has the \`${opts.skipLabel}\` label, so I did not start a review.`);
+  }
+  const want: Tier = s.action === "deep_review" ? "deep" : "standard";
+  const res = await opts.allow(opts.pr, undefined, want);
+  if (!res.actor) return plain("You are not permitted to start a review on this repository.");
+  const deepCapped = want === "deep" && (res.deepCapped === true || res.tier === "standard");
+  const tier: Tier = deepCapped ? "standard" : want;
+  const fallback = tier === "deep" ? "Starting a deep review." : "Starting a review.";
+  const body = deepCapped ? deepCapNote(res.deepCap) : scanSecrets(s.body, opts.secrets) ? fallback : s.body;
+  const hint = (s.ask ?? "").trim();
+  const rawAsk = hint && opts.commentBody.includes(hint) ? clip(hint, MAX_ASK) : besides(opts.commentBody, opts.phrase);
+  const ask = rawAsk && !scanSecrets(rawAsk, opts.secrets) ? rawAsk : "";
+  return { body, run: true, tier, deepCapped, ask };
+}
+
+/**
+ * finishReply posts the reply acknowledgement and writes the workflow outputs for the review job.
+ * Once a review is admitted (decision.run), outputs are written before posting and a failed
+ * acknowledgement is logged rather than fatal, while 409 pr_closed still skips starting a review.
+ */
+export async function finishReply(
+  decision: ReplyDecision,
+  post: () => Promise<{ url?: string } | undefined>,
+  writeOutput: (chunk: string) => void,
+  onSkip: () => void,
+  onWarn: (message: string) => void,
+): Promise<{ url?: string; started: boolean }> {
+  const formatOutputs = (run: boolean): string => {
+    const eof = randomUUID();
+    return `run=${run}\ntier=${decision.tier}\ndeep_capped=${decision.deepCapped}\nask<<${eof}\n${decision.ask}\n${eof}\n`;
+  };
+  if (decision.run) writeOutput(formatOutputs(true));
+  let posted: { url?: string } | undefined;
+  try {
+    posted = await post();
+  } catch (e) {
+    if (!decision.run) throw e;
+    onWarn(`could not post reply acknowledgement: ${e instanceof Error ? e.message : String(e)}`);
+    return { started: true };
+  }
+  if (posted === undefined) {
+    if (decision.run) writeOutput("run=false\n");
+    onSkip();
+    return { started: false };
+  }
+  if (!decision.run) writeOutput(formatOutputs(false));
+  return { url: posted.url, started: decision.run };
+}
+
+/** reply answers the comment that asked seidroid, in its thread, through the service, or starts a review in the same run. */
 async function reply(o: Record<string, string>): Promise<void> {
   const [owner, repo] = process.env.GITHUB_REPOSITORY!.split("/");
   const gh = client(process.env.GITHUB_TOKEN!);
@@ -736,13 +845,29 @@ async function reply(o: Record<string, string>): Promise<void> {
   const sessionDir = o["session-dir"] || undefined;
   if (sessionDir) await loadSession(o.service, { pr, comment, shadow: o.shadow !== "false" }, sessionDir);
   await run({ role: "reply", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs: Number(o["timeout-seconds"]) * 1000, sessionDir, home, transcript: keepsTranscripts(o) });
-  const s = submitted(dir) as ReplySubmission | undefined;
-  let body = s ? s.body : `I could not answer this: ${failed(dir)}.`;
-  if (scanSecrets(body, held())) body = "My answer carried a credential, so I withheld it.";
-  writeFileSync(path.join(dir, "reply.md"), body);
-  const posted = await send(o.service, "/reply", { pr, comment, body, runs: runsIn(o.out) });
-  if (posted === undefined) return skipped(`pull request ${pr} closed before replying`);
-  console.log(posted.url);
+  const commentBody = process.env.GITHUB_EVENT_PATH
+    ? commentOf({ name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR ?? "", payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")) })?.body ?? ""
+    : "";
+  const decision = await decideReply(submitted(dir), failed(dir), {
+    pr,
+    commentBody,
+    phrase: o["trigger-phrase"] || "@seidroid",
+    readLabels: () => pullLabels(gh, base, pr),
+    skipLabel: o["skip-review-label"],
+    allow: (p, c, t) => service(o.service, "/allow", { pr: p, ...(c !== undefined ? { comment: c } : {}), ...(t === "deep" ? { tier: t } : {}) }),
+    secrets: held(),
+  });
+  writeFileSync(path.join(dir, "reply.md"), decision.body);
+  const result = await finishReply(
+    decision,
+    () => send(o.service, "/reply", { pr, comment, body: decision.body, runs: runsIn(o.out) }),
+    (chunk) => {
+      if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, chunk);
+    },
+    () => skipped(`pull request ${pr} closed before replying`),
+    (msg) => console.log(`::warning::${msg}`),
+  );
+  if (result.url) console.log(result.url);
 }
 
 /** react sets the App's reaction on the comment that started the run, and only warns when it cannot; a conclusion other than success or failure clears it. */
@@ -800,7 +925,7 @@ function cache(o: Record<string, string>): void {
 
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier", "deep-capped",
 ];
 
 async function main(): Promise<void> {
@@ -819,7 +944,7 @@ async function main(): Promise<void> {
   const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment, tier) => service(o.service, "/allow", { pr, comment, ...(tier === "deep" ? { tier } : {}) }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));
   console.log(gate.reason);
   const eof = randomUUID();
-  appendFileSync(process.env.GITHUB_OUTPUT!, `run=${gate.run}\nreply=${gate.reply}\npr=${gate.pr}\nhead=${gate.head}\ncomment=${gate.comment}\ntier=${gate.tier}\nask<<${eof}\n${gate.ask}\n${eof}\n`);
+  appendFileSync(process.env.GITHUB_OUTPUT!, `run=${gate.run}\nreply=${gate.reply}\npr=${gate.pr}\nhead=${gate.head}\ncomment=${gate.comment}\ntier=${gate.tier}\ndeep_capped=${gate.deepCapped}\nask<<${eof}\n${gate.ask}\n${eof}\n`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) await main();

@@ -144,11 +144,13 @@ export function fit(body: string, max = MAX_BODY): string {
   return byteLength(body) <= max ? body : clip(body, max - byteLength(notice + "…")) + notice;
 }
 
-/** ReviewMeta is the tier and run totals a deep review shows in its heading. */
+/** ReviewMeta is the tier, downgrade note and run totals a review shows in its heading. */
 export interface ReviewMeta {
   tier?: Tier;
   durationSeconds?: number;
   cost?: number;
+  /** Repository daily deep-review cap when a deep review request was downgraded to standard. */
+  deepCapped?: number;
 }
 
 function formatDuration(seconds: number): string {
@@ -168,10 +170,21 @@ export function deepHeading(meta?: ReviewMeta): string {
   return parts.join(" · ");
 }
 
+/** reviewHeading is the heading a deep or cap-downgraded review opens with. */
+export function reviewHeading(meta?: ReviewMeta): string {
+  if (meta?.tier === "deep") return deepHeading(meta);
+  if (meta?.deepCapped !== undefined && Number.isSafeInteger(meta.deepCapped) && meta.deepCapped >= 0) {
+    return meta.deepCapped === 0
+      ? "**Standard review** · deep reviews are disabled here"
+      : `**Standard review** · daily limit of ${plural(meta.deepCapped, "deep review")} reached`;
+  }
+  return "";
+}
+
 /** summaryComment is the review's body as posted: marker, prose, and how the review was decided. */
 export function summaryComment(v: Verdict, includeNits: boolean, runUrl: string, unplaced: readonly Finding[] = [], moved?: Moved, unapproved?: Unapproved, meta?: ReviewMeta): string {
   const how = v.settledBy ? `settled by ${v.settledBy} with no review turn` : `the review wrote ${code(v.submission.decision)}`;
-  const lead = [deepHeading(meta), moved ? movedNote(moved) : unapproved ? UNAPPROVED[unapproved] : ""].filter(Boolean).join("\n\n");
+  const lead = [reviewHeading(meta), moved ? movedNote(moved) : unapproved ? UNAPPROVED[unapproved] : ""].filter(Boolean).join("\n\n");
   return `${MARKER.verdict}\n${fit((lead ? `${lead}\n\n` : "") + reviewBody(v, includeNits, unplaced))}\n\n<sub>Seidroid Review · ${how} · [run](${runUrl})</sub>`;
 }
 
@@ -224,7 +237,7 @@ export function checkOutput(v: Verdict, includeNits: boolean, unplaced: readonly
   const { blocking, other } = reportedBySeverity(v, includeNits);
   const findings = blocking + other + blockers(v).length + nonBlockers(v).length;
   const pre = preExisting(v).length;
-  const head = deepHeading(meta);
+  const head = reviewHeading(meta);
   return {
     conclusion: standing(v).conclusion,
     title: plural(findings, "finding") + (pre ? `, ${pre} pre-existing` : ""),
@@ -235,7 +248,7 @@ export function checkOutput(v: Verdict, includeNits: boolean, unplaced: readonly
 /** noVerdict is what a run that reached no verdict posts and concludes. */
 export function noVerdict(reason: string, runUrl: string, meta?: ReviewMeta): { comment: string; check: CheckOutput } {
   const why = inline(reason, MAX_NAMED_TEXT);
-  const head = deepHeading(meta);
+  const head = reviewHeading(meta);
   const lead = head ? `${head}\n\n` : "";
   return {
     comment: `${MARKER.noVerdict}\n${lead}**This review did not complete.** It reached no verdict, so it took no position: ${why}.\n\n[The run](${runUrl}) has the details.`,

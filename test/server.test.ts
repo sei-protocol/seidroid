@@ -412,10 +412,10 @@ test("allow reports team membership of the actor and the author", async () => {
   });
   try {
     const r = await s.call("/allow", { pr: 7, comment: 5 });
-    assert.deepEqual(r.body, { actor: true, author: false });
+    assert.deepEqual(r.body, { actor: true, author: false, tier: "standard" });
     await s.call("/allow", { pr: 7, comment: 6 });
-    assert.deepEqual((await s.call("/allow", { pr: 7, comment: 5 }, claims({ actor: "mallory" }))).body, { actor: false, author: false });
-    assert.deepEqual((await s.call("/allow", { pr: 7, comment: 8 }, claims({ actor: "dependabot[bot]" }))).body, { actor: true, author: false });
+    assert.deepEqual((await s.call("/allow", { pr: 7, comment: 5 }, claims({ actor: "mallory" }))).body, { actor: false, author: false, tier: "standard" });
+    assert.deepEqual((await s.call("/allow", { pr: 7, comment: 8 }, claims({ actor: "dependabot[bot]" }))).body, { actor: true, author: false, tier: "standard" });
     assert.deepEqual(reacted, ["alice", "dependabot[bot]"]);
     const m = await (await fetch(`${s.url}/metrics`)).text();
     assert.match(m, /seidroid_requests_total\{route="POST \/allow",code="200"\} 4/);
@@ -660,7 +660,7 @@ test("deep reviews enforce a per-repo daily cap, skip outsiders and push events,
   try {
     // Outsider does not consume a cap slot or trigger a reaction.
     const out = await s.call("/allow", { pr: 7, comment: 6, tier: "deep" }, ask({ actor: "mallory", run_id: "1" }));
-    assert.deepEqual([out.status, out.body], [200, { actor: false, author: true }]);
+    assert.deepEqual([out.status, out.body], [200, { actor: false, author: true, tier: "deep" }]);
 
     // Push events cannot ask for a deep review on /allow or /publish.
     assert.equal((await s.call("/allow", { pr: 7, tier: "deep" }, claims({ run_id: "2" }))).status, 403);
@@ -672,7 +672,7 @@ test("deep reviews enforce a per-repo daily cap, skip outsiders and push events,
 
     // Run 10: /allow admits and reacts; /publish for the same run does not double-count, even across UTC midnight.
     const a1 = await s.call("/allow", { pr: 7, comment: 5, tier: "deep" }, ask({ run_id: "10", run_attempt: "1" }));
-    assert.deepEqual([a1.status, a1.body], [200, { actor: true, author: true }]);
+    assert.deepEqual([a1.status, a1.body], [200, { actor: true, author: true, tier: "deep" }]);
     const runs = [
       { role: "scout", model: "openai/gpt-6.3-astra", thinking: "medium", submitted: true, cost: 0.4 },
       { role: "review", model: "anthropic/claude-opus-5-5", thinking: "high", submitted: true, cost: 2.15 },
@@ -684,13 +684,17 @@ test("deep reviews enforce a per-repo daily cap, skip outsiders and push events,
     assert.equal(s.published[0]!.target.cost, 2.55);
     assert.equal(s.published[0]!.target.externalId, undefined);
 
-    // Run 11 fills the 2/day cap; run 12 is refused with 429 deep_cap and gets no reaction.
-    assert.equal((await s.call("/allow", { pr: 7, comment: 5, tier: "deep" }, ask({ run_id: "11", run_attempt: "1" }))).status, 200);
+    // Run 11 (model-started, no comment id on /allow) fills the 2/day cap; run 12 is downgraded to standard and still reacts.
+    const a2 = await s.call("/allow", { pr: 7, tier: "deep" }, ask({ run_id: "11", run_attempt: "1" }));
+    assert.deepEqual([a2.status, a2.body], [200, { actor: true, author: true, tier: "deep" }]);
     const over = await s.call("/allow", { pr: 7, comment: 5, tier: "deep" }, ask({ run_id: "12", run_attempt: "1" }));
-    assert.equal(over.status, 429);
-    assert.equal(over.body.code, "deep_cap");
-    assert.match(over.body.error, /daily limit of 2 deep reviews/);
-    // Skipping /allow and calling /publish directly is also capped (no fail-open).
+    assert.deepEqual([over.status, over.body], [200, { actor: true, author: true, tier: "standard", deepCapped: true, deepCap: 2 }]);
+    // Publishing the downgraded run passes the service's deepCap onto the target.
+    const pDown = await s.call("/publish", { pr: 7, head: HEAD, tier: "standard", deepCapped: true, shadow: false, outcome: { submission } }, ask({ run_id: "12", run_attempt: "1" }));
+    assert.equal(pDown.status, 200);
+    assert.equal(s.published[1]!.target.tier, "standard");
+    assert.equal(s.published[1]!.target.deepCapped, 2);
+    // Skipping /allow and calling /publish directly with tier=deep is still hard-capped (no fail-open).
     const direct = await s.call("/publish", { pr: 7, head: HEAD, tier: "deep", shadow: false, outcome: { submission } }, ask({ run_id: "13", run_attempt: "1" }));
     assert.equal(direct.status, 429);
     assert.equal(direct.body.code, "deep_cap");
