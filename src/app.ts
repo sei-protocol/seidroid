@@ -1,5 +1,6 @@
 import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 import { all, client, type GitHub } from "./github.ts";
+import { rsaTicketSigner, type TicketSigner } from "./ticket.ts";
 
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
@@ -67,5 +68,10 @@ export class App {
       this.login = `${res.data.slug}[bot]`;
     }
     return this.login;
+  }
+
+  /** ticketSigner signs and verifies short-lived workflow_dispatch trigger tickets using the App's key. */
+  ticketSigner(): TicketSigner {
+    return rsaTicketSigner(this.key);
   }
 }
