@@ -9,12 +9,12 @@ import { parseAccepted } from "./accepted.ts";
 import { comparer, pending, type CompareConfig } from "./compare.ts";
 import { failureReason, metrics, recordRuns, runStats, type Metrics, type RunStats } from "./metrics.ts";
 import { publish, recordedHistory, type Outcome, type Report } from "./publish.ts";
-import { replyBody, type Unapproved } from "./render.ts";
+import { MARKER, replyBody, type Unapproved } from "./render.ts";
 import type { Tier } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { files, MAX_SESSION } from "./session.ts";
 import { clip, guidelinesPath, oneLine } from "./text.ts";
-import type { TicketSigner, TriggerTicket } from "./ticket.ts";
+import { clipUtf8, DEFAULT_TICKET_TTL_SECONDS, MAX_TICKET_ASK_BYTES, type TicketSigner, type TriggerTicket } from "./ticket.ts";
 import { blockers, nonBlockers, parseSubmission, preExisting, reportedFindings, verdictOf, type Verdict } from "./verdict.ts";
 
 export interface Config {
@@ -46,8 +46,8 @@ export interface Deps {
   verify(token: string): Promise<Claims>;
   github(owner: string, repo: string): Promise<GitHub>;
   bot(): Promise<string>;
-  /** user verifies a GitHub user token via GET /user for POST /trigger. */
-  user?(token: string): Promise<{ status: number; data: { login?: string; type?: string } }>;
+  /** userClient builds a GitHub client authenticated with a caller's user token for POST /trigger. */
+  userClient?(token: string): GitHub;
   /** tickets signs and verifies short-lived workflow_dispatch trigger tickets. */
   tickets?: TicketSigner;
   /** repos lists the repositories the App is installed on, which the comparison looks at again after a restart. */
@@ -172,9 +172,9 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
   if (!Number.isSafeInteger(deepCap) || deepCap < 0) throw new Error(`deepDailyCap must be a non-negative integer, not ${deepCap}`);
   const skipLabel = cfg.skipLabel ?? DEFAULT_SKIP_LABEL;
   const callerWorkflow = cfg.callerWorkflow ?? DEFAULT_CALLER_WORKFLOW;
-  const resolveUser = deps.user ?? ((token: string) => client(token).rest<{ login?: string; type?: string }>("GET", "/user"));
+  const userClient = deps.userClient ?? client;
   const deepRuns = new Map<string, Map<string, Set<string>>>();
-  const inFlight = new Map<string, { runId?: number; runUrl?: string; tier: Tier; at: number }>();
+  const inFlight = new Map<string, { runId?: number; runUrl?: string; tier: Tier; at: number; ticketId?: string; exp?: number }>();
   const used = new Map<string, number>();
   const claimedTickets = new Map<string, { run: string; exp: number }>();
   const m = metrics();
@@ -199,9 +199,9 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
     for (const repos of deepRuns.values()) repos.get(repository)?.delete(key);
   };
 
-  /** admitDeep enforces that a deep review comes from a comment or a signed dispatch ticket and fits within the repository's UTC daily cap, charged per run. */
+  /** admitDeep enforces that a deep review comes from a comment or a signed dispatch ticket and fits within the repository's UTC daily cap, charged once per run_id. */
   const admitDeep = (claims: Claims, ticket?: TriggerTicket): boolean => {
-    const runKey = `${claims.run_id}:${claims.run_attempt}`;
+    const runKey = String(claims.run_id);
     if (claims.event_name === "workflow_dispatch") {
       if (!ticket || ticket.tier !== "deep") throw new HttpError(403, "workflow_dispatch requires a signed deep ticket", "deep_event");
       const reservation = `ticket:${ticket.id}`;
@@ -255,7 +255,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
     return merge?.status === 200 ? (merge.data.parents ?? []).map((p) => p.sha) : [];
   };
 
-  /** claimTicket binds a ticket id to the first run_id:run_attempt that presents it at /allow, persisting to deps.sessions when configured. */
+  /** claimTicket binds a ticket id to the first run_id that presents it at /allow, persisting to deps.sessions when configured. */
   const claimTicket = async (ticketId: string, exp: number, runKey: string, bind: boolean): Promise<void> => {
     const nowSec = Math.floor(now() / 1000);
     for (const [id, c] of claimedTickets) if (c.exp < nowSec - 120) claimedTickets.delete(id);
@@ -319,7 +319,13 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
     if (opts?.head && ticket.head !== opts.head) throw new HttpError(403, `ticket is for ${ticket.head}, not ${opts.head}`, "ticket");
     if (opts?.tier === "deep" && ticket.tier !== "deep") throw new HttpError(403, "ticket does not authorize a deep review", "ticket");
     if (!(await member(gh, ticket.requester))) throw new HttpError(403, `${ticket.requester} is not an active member of ${cfg.team}`, "team");
-    await claimTicket(ticket.id, ticket.exp, `${claims.run_id}:${claims.run_attempt}`, opts?.bind === true);
+    await claimTicket(ticket.id, ticket.exp, String(claims.run_id), opts?.bind === true);
+    for (const v of inFlight.values()) {
+      if (v.ticketId === ticket.id && v.runId === undefined) {
+        v.runId = Number(claims.run_id);
+        v.runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}`;
+      }
+    }
     return ticket;
   };
 
@@ -436,7 +442,8 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (!deps.tickets) throw new HttpError(501, "programmatic trigger is not configured");
       const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
       if (!token) throw new HttpError(401, "no token", "token");
-      const who = await resolveUser(token);
+      const callerGh = userClient(token);
+      const who = await callerGh.rest<{ login?: string; type?: string }>("GET", "/user");
       if (who.status !== 200) throw new HttpError(401, "invalid GitHub user token", "token");
       const login = who.data?.login;
       if (who.data?.type !== "User" || typeof login !== "string" || login === "" || login.endsWith("[bot]")) {
@@ -449,13 +456,23 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const pr = positive(body.pr, "pr");
       const tier = parseTier(body.tier);
       if (body.ask !== undefined && typeof body.ask !== "string") throw new HttpError(400, "ask must be a string");
-      const ask = typeof body.ask === "string" ? clip(body.ask.trim(), MAX_ASK_CHARS) : "";
+      const ask = typeof body.ask === "string" ? clipUtf8(clip(body.ask.trim(), MAX_ASK_CHARS), MAX_TICKET_ASK_BYTES) : "";
       if (body.head !== undefined && (typeof body.head !== "string" || !SHA.test(body.head))) throw new HttpError(400, "head must be a commit sha");
+
+      const base = `/repos/${owner}/${repo}`;
+      // Verify the caller's own token can read the target repository and pull request before acting as the App.
+      const callerRepo = await callerGh.rest<{ full_name?: string }>("GET", base);
+      if (callerRepo.status !== 200) {
+        throw new HttpError(403, `caller token cannot read ${owner}/${repo} (GitHub answered ${callerRepo.status}); grant repository and pull-request read access`, "repo_access");
+      }
+      const callerPull = await callerGh.rest<{ number?: number }>("GET", `${base}/pulls/${pr}`);
+      if (callerPull.status !== 200) {
+        throw new HttpError(403, `caller token cannot read pull request ${owner}/${repo}#${pr} (GitHub answered ${callerPull.status}); grant pull-request read access`, "pr_access");
+      }
 
       const gh = await deps.github(owner, repo);
       if (!(await member(gh, login))) throw new HttpError(403, `${login} is not an active member of ${cfg.team}`, "team");
 
-      const base = `/repos/${owner}/${repo}`;
       const pull = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
       if (pull.head.repo?.id !== pull.base.repo.id) throw new HttpError(403, `pull request ${pr} comes from a fork`, { reason: "fork", code: "fork" });
       if (pull.state !== "open") throw new HttpError(409, `pull request ${pr} is ${pull.state}`, { code: "pr_closed" });
@@ -470,22 +487,26 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
 
       const head = pull.head.sha;
       const flightKey = `${canonicalRepo}#${pr}@${head}`;
+      const nowSec = Math.floor(now() / 1000);
       const cutoff = now() - 6 * 3600_000;
-      for (const [k, v] of inFlight) if (v.at < cutoff) inFlight.delete(k);
+      for (const [k, v] of inFlight) {
+        if (v.at < cutoff || (v.runId === undefined && v.exp !== undefined && nowSec >= v.exp)) inFlight.delete(k);
+      }
       const tracked = inFlight.get(flightKey);
       if (tracked) {
-        if (tracked.runId !== undefined) {
-          const r = await gh.rest<{ status?: string; html_url?: string }>("GET", `${base}/actions/runs/${tracked.runId}`);
+        const boundRun = tracked.runId ?? (tracked.ticketId ? Number(claimedTickets.get(tracked.ticketId)?.run) || undefined : undefined);
+        if (boundRun !== undefined) {
+          const r = await gh.rest<{ status?: string; html_url?: string }>("GET", `${base}/actions/runs/${boundRun}`);
           if (r.status === 200 && r.data?.status && ACTIVE_RUN_STATUSES.has(r.data.status)) {
-            return { dispatched: false, skipped: true, reason: "in_flight", repo: canonicalRepo, pr, head, tier: tracked.tier, runId: tracked.runId, runUrl: r.data.html_url ?? tracked.runUrl };
+            return { dispatched: false, skipped: true, reason: "in_flight", repo: canonicalRepo, pr, head, tier: tracked.tier, runId: boundRun, runUrl: r.data.html_url ?? tracked.runUrl };
           }
           if (inFlight.get(flightKey) === tracked) inFlight.delete(flightKey);
           const raced = inFlight.get(flightKey);
           if (raced) {
             return { dispatched: false, skipped: true, reason: "in_flight", repo: canonicalRepo, pr, head, tier: raced.tier, ...(raced.runId !== undefined ? { runId: raced.runId } : {}), ...(raced.runUrl ? { runUrl: raced.runUrl } : {}) };
           }
-        } else if (now() - tracked.at < IN_FLIGHT_GRACE_MS) {
-          return { dispatched: false, skipped: true, reason: "in_flight", repo: canonicalRepo, pr, head, tier: tracked.tier, runUrl: tracked.runUrl };
+        } else if (tracked.exp !== undefined ? nowSec < tracked.exp : now() - tracked.at < IN_FLIGHT_GRACE_MS) {
+          return { dispatched: false, skipped: true, reason: "in_flight", repo: canonicalRepo, pr, head, tier: tracked.tier, ...(tracked.runUrl ? { runUrl: tracked.runUrl } : {}) };
         } else {
           inFlight.delete(flightKey);
         }
@@ -496,24 +517,58 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       try {
         const bot = await deps.bot();
         const botSlug = bot.replace(/\[bot\]$/, "");
-        const checks = await gh.rest<{ check_runs?: { name?: string; status?: string; conclusion?: string | null; details_url?: string; html_url?: string; app?: { slug?: string }; output?: { summary?: string } }[] }>(
-          "GET",
-          `${base}/commits/${head}/check-runs?check_name=${encodeURIComponent(cfg.checkName)}&per_page=100`,
+        const checks = await gh.rest<{
+          check_runs?: {
+            name?: string;
+            status?: string;
+            conclusion?: string | null;
+            details_url?: string;
+            html_url?: string;
+            app?: { slug?: string };
+            output?: { summary?: string };
+            pull_requests?: { number?: number; base?: { sha?: string }; head?: { sha?: string } }[];
+          }[];
+        }>("GET", `${base}/commits/${head}/check-runs?check_name=${encodeURIComponent(cfg.checkName)}&per_page=100`);
+        const ownChecks = checks.status === 200
+          ? (checks.data?.check_runs ?? []).filter((c) => c.name === cfg.checkName && (!c.app?.slug || c.app.slug === botSlug))
+          : [];
+        const checkMatchesPr = (c: (typeof ownChecks)[number]): boolean =>
+          Array.isArray(c.pull_requests) && c.pull_requests.some((p) => p.number === pr && (!p.base?.sha || p.base.sha === pull.base.sha));
+        const activeCheck = ownChecks.find(
+          (c) => (c.status === "queued" || c.status === "in_progress") && (!c.pull_requests || c.pull_requests.length === 0 || checkMatchesPr(c)),
         );
-        if (checks.status === 200) {
-          const own = (checks.data?.check_runs ?? []).filter((c) => c.name === cfg.checkName && (!c.app?.slug || c.app.slug === botSlug));
-          const activeCheck = own.find((c) => c.status === "queued" || c.status === "in_progress");
-          if (activeCheck) {
-            inFlight.delete(flightKey);
-            const activeTier: Tier = (activeCheck.output?.summary ?? "").startsWith("**Deep review**") ? "deep" : "standard";
-            return { dispatched: false, skipped: true, reason: "in_flight", repo: canonicalRepo, pr, head, tier: activeTier, runUrl: activeCheck.details_url ?? activeCheck.html_url };
+        if (activeCheck) {
+          inFlight.delete(flightKey);
+          const activeTier: Tier = (activeCheck.output?.summary ?? "").startsWith("**Deep review**") ? "deep" : "standard";
+          return { dispatched: false, skipped: true, reason: "in_flight", repo: canonicalRepo, pr, head, tier: activeTier, runUrl: activeCheck.details_url ?? activeCheck.html_url };
+        }
+        const prReviews = await all<{ user?: { login?: string } | null; commit_id?: string; body?: string; html_url?: string }>(
+          gh,
+          `${base}/pulls/${pr}/reviews`,
+          3,
+        ).catch(() => []);
+        const ownPrReviews = prReviews.filter((r) => r.user?.login === bot && r.commit_id === head && (r.body ?? "").includes(MARKER.verdict));
+        const findCompleted = (wantTier: Tier): { tier: Tier; runUrl?: string } | undefined => {
+          const rev = ownPrReviews.find((r) => wantTier === "standard" || (r.body ?? "").includes("**Deep review**"));
+          if (rev) {
+            return { tier: (rev.body ?? "").includes("**Deep review**") ? "deep" : "standard", runUrl: rev.html_url };
           }
-          const reviewed = own.find((c) => c.status === "completed" && (c.conclusion === "success" || c.conclusion === "failure") && (tier === "standard" || (c.output?.summary ?? "").startsWith("**Deep review**")));
-          if (reviewed) {
-            inFlight.delete(flightKey);
-            const reviewedTier: Tier = (reviewed.output?.summary ?? "").startsWith("**Deep review**") ? "deep" : "standard";
-            return { dispatched: false, skipped: true, reason: "already_reviewed", repo: canonicalRepo, pr, head, tier: reviewedTier, runUrl: reviewed.details_url ?? reviewed.html_url };
+          const chk = ownChecks.find(
+            (c) =>
+              c.status === "completed" &&
+              (c.conclusion === "success" || c.conclusion === "failure") &&
+              checkMatchesPr(c) &&
+              (wantTier === "standard" || (c.output?.summary ?? "").startsWith("**Deep review**")),
+          );
+          if (chk) {
+            return { tier: (chk.output?.summary ?? "").startsWith("**Deep review**") ? "deep" : "standard", runUrl: chk.details_url ?? chk.html_url };
           }
+          return undefined;
+        };
+        const reviewed = findCompleted(tier);
+        if (reviewed) {
+          inFlight.delete(flightKey);
+          return { dispatched: false, skipped: true, reason: "already_reviewed", repo: canonicalRepo, pr, head, tier: reviewed.tier, ...(reviewed.runUrl ? { runUrl: reviewed.runUrl } : {}) };
         }
 
         // GitHub's workflow runs API omits workflow_dispatch inputs and sets head_sha to the default branch on
@@ -539,11 +594,29 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
           effectiveTier = "standard";
           deepCapped = true;
           m.refusals.inc({ route: "POST /trigger", reason: "deep_cap" });
+          const downgraded = findCompleted("standard");
+          if (downgraded) {
+            inFlight.delete(flightKey);
+            return {
+              dispatched: false,
+              skipped: true,
+              reason: "already_reviewed",
+              repo: canonicalRepo,
+              pr,
+              head,
+              tier: downgraded.tier,
+              deepCapped: true,
+              deepCap,
+              ...(downgraded.runUrl ? { runUrl: downgraded.runUrl } : {}),
+            };
+          }
         }
 
+        const ttlSeconds = cfg.ticketTtlSeconds ?? DEFAULT_TICKET_TTL_SECONDS;
+        const ticketIat = Math.floor(now() / 1000);
         const ticket = deps.tickets.sign(
           { id: ticketId, repo: canonicalRepo, pr, head, tier: effectiveTier, deepCapped, requester: login, ...(ask ? { ask } : {}) },
-          { ttlSeconds: cfg.ticketTtlSeconds, nowSeconds: Math.floor(now() / 1000) },
+          { ttlSeconds, nowSeconds: ticketIat },
         );
 
         const dispatched = await gh.rest<{ workflow_run_id?: number; html_url?: string }>(
@@ -563,7 +636,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
         const runId = dispatched.data?.workflow_run_id;
         const runUrl = dispatched.data?.html_url ?? (runId !== undefined ? `https://github.com/${canonicalRepo}/actions/runs/${runId}` : undefined);
 
-        inFlight.set(flightKey, { runId, runUrl, tier: effectiveTier, at: now() });
+        inFlight.set(flightKey, { runId, runUrl, tier: effectiveTier, at: now(), ticketId, exp: ticketIat + ttlSeconds });
         return {
           dispatched: true,
           skipped: false,

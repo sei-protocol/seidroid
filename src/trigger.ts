@@ -78,6 +78,22 @@ export function parsePrArg(arg: string, explicitRepo?: string, cwd = process.cwd
   throw new Error(`expected a pull request number, owner/repo#pr, or GitHub PR URL, not ${JSON.stringify(arg)}`);
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+/** validateServiceUrl requires https:// for non-loopback hosts so user tokens are never sent in cleartext. */
+export function validateServiceUrl(raw: string): string {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`invalid service URL: ${JSON.stringify(raw)}`);
+  }
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && LOOPBACK_HOSTS.has(u.hostname.toLowerCase()))) {
+    throw new Error(`service URL must use https:// (http:// is only allowed for localhost/loopback), got ${JSON.stringify(raw)}`);
+  }
+  return raw.replace(/\/+$/, "");
+}
+
 /** resolveGitHubToken returns the caller's GitHub user token from env or `gh auth token`. */
 export function resolveGitHubToken(env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = env.SEIDROID_GITHUB_TOKEN || env.GITHUB_TOKEN || env.GH_TOKEN;
@@ -88,13 +104,13 @@ export function resolveGitHubToken(env: NodeJS.ProcessEnv = process.env): string
   } catch {
     // gh CLI unavailable or unauthenticated
   }
-  throw new Error("no GitHub user token found; set GITHUB_TOKEN (fine-grained PAT or user-to-server token) or run `gh auth login`");
+  throw new Error("no GitHub user token found; set GITHUB_TOKEN (fine-grained PAT with repository and pull-request read access, or user-to-server token) or run `gh auth login`");
 }
 
 /** triggerReview calls POST /trigger on the seidroid service and optionally waits for the workflow run to finish. */
 export async function triggerReview(opts: TriggerOptions): Promise<TriggerResult> {
   const fetchFn = opts.fetch ?? globalThis.fetch;
-  const serviceUrl = (opts.serviceUrl ?? process.env.SEIDROID_SERVICE_URL ?? DEFAULT_SERVICE_URL).replace(/\/+$/, "");
+  const serviceUrl = validateServiceUrl(opts.serviceUrl ?? process.env.SEIDROID_SERVICE_URL ?? DEFAULT_SERVICE_URL);
   const token = opts.token ?? resolveGitHubToken();
   const tier: Tier = opts.deep ? "deep" : "standard";
   const body = {

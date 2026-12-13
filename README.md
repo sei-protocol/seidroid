@@ -66,11 +66,13 @@ seidroid review <pr> [--repo <owner/repo>] [--deep] [--ask "..."] [--head <sha>]
 ```
 
 Authentication uses a GitHub user token (`SEIDROID_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or
-`gh auth token`) — a fine-grained PAT or user-to-server token verified via `GET /user`. The login
-must be a human active member of the configured team; GitHub App installation tokens and bot
-accounts are rejected. The service enforces the same admission rules as comment triggers (open
-non-fork PRs, `ai: skip-review`, per-repository daily deep cap with downgrade to standard) and
-deduplicates heads that are already reviewed or have a review in flight.
+`gh auth token`) — a fine-grained PAT or user-to-server token with read access to the target
+repository and its pull requests (no-permission tokens are rejected). The service verifies the
+token via `GET /user` and checks that it can read the target repository and pull request before
+using App permissions. The login must be a human active member of the configured team; GitHub App
+installation tokens and bot accounts are rejected. The service enforces the same admission rules as
+comment triggers (open non-fork PRs, `ai: skip-review`, per-repository daily deep cap with
+downgrade to standard) and deduplicates heads that are already reviewed or have a review in flight.
 
 When admitted, the service dispatches the repository's caller workflow on its default branch using
 the seidroid App installation token and passes a short-lived signed ticket bound to the repository,

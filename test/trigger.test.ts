@@ -8,8 +8,9 @@ import type { GitHub } from "../src/github.ts";
 import { guard } from "../src/job.ts";
 import type { Claims } from "../src/oidc.ts";
 import { handler, type Config, type Sessions } from "../src/server.ts";
-import { DEFAULT_TICKET_TTL_SECONDS, hmacTicketSigner, rsaTicketSigner } from "../src/ticket.ts";
-import { formatTriggerResult, parsePrArg, triggerExitCode, triggerReview } from "../src/trigger.ts";
+import { DEFAULT_TICKET_TTL_SECONDS, hmacTicketSigner, MAX_TICKET_BYTES, rsaTicketSigner } from "../src/ticket.ts";
+import { formatTriggerResult, parsePrArg, triggerExitCode, triggerReview, validateServiceUrl } from "../src/trigger.ts";
+import { MARKER } from "../src/render.ts";
 
 const HEAD = "a".repeat(40);
 const OTHER_HEAD = "b".repeat(40);
@@ -46,10 +47,37 @@ function claims(over: Partial<Claims> = {}): Claims {
   };
 }
 
+function fakeUserClient(
+  tokens: Record<string, { status: number; data: { login?: string; type?: string } }> = {
+    "pat-alice": { status: 200, data: { login: "alice", type: "User" } },
+  },
+  opts: { repoStatus?: number; prStatus?: number } = {},
+): (token: string) => GitHub {
+  return (token: string): GitHub => ({
+    async rest<T = unknown>(method: string, path: string): Promise<{ status: number; data: T }> {
+      if (method === "GET" && path === "/user") {
+        const res = tokens[token] ?? { status: 401, data: {} };
+        return { status: res.status, data: res.data as T };
+      }
+      if (method === "GET" && /^\/repos\/[^/]+\/[^/]+$/i.test(path)) {
+        const s = opts.repoStatus ?? 200;
+        return { status: s, data: (s === 200 ? { full_name: "sei-protocol/seidroid" } : {}) as T };
+      }
+      if (method === "GET" && /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/i.test(path)) {
+        const s = opts.prStatus ?? 200;
+        return { status: s, data: (s === 200 ? { number: Number(path.split("/").pop()) } : {}) as T };
+      }
+      return { status: 404, data: {} as T };
+    },
+    async graphql<T = unknown>(): Promise<T> { return {} as T; },
+  });
+}
+
 function fakeGitHub(over: {
   members?: string[];
   pull?: Record<string, unknown>;
   checks?: unknown[];
+  reviews?: unknown[];
   runs?: unknown[];
   dispatchStatus?: number;
   dispatchBody?: unknown;
@@ -82,6 +110,9 @@ function fakeGitHub(over: {
       }
       if (method === "GET" && path.startsWith(`/repos/sei-protocol/seidroid/commits/${HEAD}/check-runs`)) {
         return { status: 200, data: { check_runs: over.checks ?? [] } as T };
+      }
+      if (method === "GET" && path.startsWith("/repos/sei-protocol/seidroid/pulls/7/reviews")) {
+        return { status: 200, data: (over.reviews ?? []) as T };
       }
       if (method === "GET" && path.startsWith("/repos/sei-protocol/seidroid/actions/workflows/")) {
         return { status: 200, data: { workflow_runs: over.runs ?? [] } as T };
@@ -162,7 +193,7 @@ test("POST /trigger enforces human team user auth, PR admission, dedupe, deep ca
       verify: async () => claims(),
       github: async () => gh,
       bot: async () => "seidroid[bot]",
-      user: async (t) => tokens[t] ?? { status: 401, data: {} },
+      userClient: fakeUserClient(tokens),
       tickets,
       publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
       now: () => clock,
@@ -197,7 +228,7 @@ test("POST /trigger enforces human team user auth, PR admission, dedupe, deep ca
 
     // Dedupe: already reviewed standard head skips standard, allows deep
     gh = fakeGitHub({
-      checks: [{ name: "Seidroid Review", status: "completed", conclusion: "success", details_url: "https://github.com/sei-protocol/seidroid/actions/runs/10", app: { slug: "seidroid" }, output: { summary: "ok" } }],
+      checks: [{ name: "Seidroid Review", status: "completed", conclusion: "success", details_url: "https://github.com/sei-protocol/seidroid/actions/runs/10", app: { slug: "seidroid" }, output: { summary: "ok" }, pull_requests: [{ number: 7, base: { sha: BASE_SHA } }] }],
       dispatches,
     });
     const skippedRes = await (await post("pat-alice", { repo: "sei-protocol/seidroid", pr: 7, tier: "standard" })).json() as any;
@@ -214,7 +245,7 @@ test("POST /trigger enforces human team user auth, PR admission, dedupe, deep ca
 
     // Deep review succeeds on that head and consumes the daily cap of 1
     gh = fakeGitHub({
-      checks: [{ name: "Seidroid Review", status: "completed", conclusion: "success", details_url: "https://github.com/sei-protocol/seidroid/actions/runs/10", app: { slug: "seidroid" }, output: { summary: "ok" } }],
+      checks: [{ name: "Seidroid Review", status: "completed", conclusion: "success", details_url: "https://github.com/sei-protocol/seidroid/actions/runs/10", app: { slug: "seidroid" }, output: { summary: "ok" }, pull_requests: [{ number: 7, base: { sha: BASE_SHA } }] }],
       dispatches,
     });
     const deepRes = await (await post("pat-alice", { repo: "sei-protocol/seidroid", pr: 7, tier: "deep", ask: "check auth" })).json() as any;
@@ -336,7 +367,7 @@ test("guard handles workflow_dispatch using the verified ticket response", async
     actor: "seidroid[bot]",
     payload: {
       repository: { full_name: "sei-protocol/seidroid" },
-      inputs: { pr: "7", tier: "deep", ask: "forged unsigned ask", ticket: "signed-ticket" },
+      inputs: { pr: "7", tier: "deep", ask: "forged unsigned ask", ticket: "hdr.pay.sig" },
     },
   };
   const gate = await guard(
@@ -345,7 +376,7 @@ test("guard handles workflow_dispatch using the verified ticket response", async
     gh,
     async (pr, _c, _t, ticket) => {
       assert.equal(pr, 7);
-      assert.equal(ticket, "signed-ticket");
+      assert.equal(ticket, "hdr.pay.sig");
       return { actor: true, author: true, tier: "standard", head: HEAD, requester: "alice", ask: "focus on locks", deepCapped: true };
     },
     async () => false,
@@ -493,26 +524,40 @@ test("dispatch tickets are single-use per run, survive restarts in sessions, and
     });
     assert.equal(pub1.status, 200);
 
-    // A different run_attempt or run_id is rejected on /allow, /session, and /publish.
-    for (const replay of [claims({ run_id: "100", run_attempt: "2" }), claims({ run_id: "101", run_attempt: "1" })]) {
-      nextClaims = replay;
-      const rAllow = await fetch(`${srv1.url}/allow`, {
-        method: "POST",
-        headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
-        body: JSON.stringify({ pr: 7, ticket }),
-      });
-      assert.equal(rAllow.status, 403);
-      const rSess = await fetch(`${srv1.url}/session?pr=7&mode=review`, {
-        headers: { Authorization: "Bearer oidc", "X-Seidroid-Ticket": ticket },
-      });
-      assert.equal(rSess.status, 403);
-      const rPub = await fetch(`${srv1.url}/publish`, {
-        method: "POST",
-        headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
-        body: JSON.stringify({ pr: 7, head: HEAD, tier: "standard", ticket, outcome: { failure: "x" } }),
-      });
-      assert.equal(rPub.status, 403);
-    }
+    // Re-running a job within the same run_id (attempt 2) is allowed on /allow, /session, and /publish.
+    nextClaims = claims({ run_id: "100", run_attempt: "2" });
+    assert.equal((await fetch(`${srv1.url}/allow`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, ticket }),
+    })).status, 200);
+    assert.equal((await fetch(`${srv1.url}/session?pr=7&mode=review`, {
+      headers: { Authorization: "Bearer oidc", "X-Seidroid-Ticket": ticket },
+    })).status, 404);
+    assert.equal((await fetch(`${srv1.url}/publish`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, head: HEAD, tier: "standard", ticket, outcome: { failure: "x" } }),
+    })).status, 200);
+
+    // A different run_id is rejected on /allow, /session, and /publish.
+    nextClaims = claims({ run_id: "101", run_attempt: "1" });
+    const rAllow = await fetch(`${srv1.url}/allow`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, ticket }),
+    });
+    assert.equal(rAllow.status, 403);
+    const rSess = await fetch(`${srv1.url}/session?pr=7&mode=review`, {
+      headers: { Authorization: "Bearer oidc", "X-Seidroid-Ticket": ticket },
+    });
+    assert.equal(rSess.status, 403);
+    const rPub = await fetch(`${srv1.url}/publish`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, head: HEAD, tier: "standard", ticket, outcome: { failure: "x" } }),
+    });
+    assert.equal(rPub.status, 403);
   } finally {
     await srv1.close();
   }
@@ -557,7 +602,7 @@ test("dispatch tickets are single-use per run, survive restarts in sessions, and
       {
         name: "workflow_dispatch",
         actor: "seidroid[bot]",
-        payload: { repository: { full_name: "sei-protocol/seidroid" }, inputs: { pr: "7", ticket: "secret-ticket-value" } },
+        payload: { repository: { full_name: "sei-protocol/seidroid" }, inputs: { pr: "7", ticket: "hdr.pay.sig" } },
       },
       { phrase: "@seidroid", skipLabel: "ai: skip-review", reReviewOnPush: false, allowedBots: [], shadow: false },
       fakeGitHub(),
@@ -569,7 +614,7 @@ test("dispatch tickets are single-use per run, survive restarts in sessions, and
     if (prevActions === undefined) delete process.env.GITHUB_ACTIONS;
     else process.env.GITHUB_ACTIONS = prevActions;
   }
-  assert.match(masked, /::add-mask::secret-ticket-value/);
+  assert.match(masked, /::add-mask::hdr\.pay\.sig/);
 });
 
 test("deep cap is charged per run and refuses a ticket already claimed by another run", async () => {
@@ -581,7 +626,7 @@ test("deep cap is charged per run and refuses a ticket already claimed by anothe
     github: async () => fakeGitHub({ dispatches }),
     bot: async () => "seidroid[bot]",
     tickets: signer,
-    user: async () => ({ status: 200, data: { login: "alice", type: "User" } }),
+    userClient: fakeUserClient(),
     publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
   }));
   try {
@@ -609,6 +654,16 @@ test("deep cap is charged per run and refuses a ticket already claimed by anothe
       body: JSON.stringify({ pr: 7, head: HEAD, tier: "deep", ticket: ticket1, outcome: { failure: "x" } }),
     });
     assert.equal(p1.status, 200);
+
+    // Re-running attempt 2 of the same run_id 300 stays admitted as deep without double-charging the cap.
+    nextClaims = claims({ run_id: "300", run_attempt: "2" });
+    const a1Retry = await fetch(`${srv.url}/allow`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, ticket: ticket1 }),
+    });
+    assert.equal(a1Retry.status, 200);
+    assert.equal((await a1Retry.json() as any).tier, "deep");
 
     // Run 301:1 replaying ticket1 is rejected (403), not admitted as deep.
     nextClaims = claims({ run_id: "301", run_attempt: "1" });
@@ -691,7 +746,7 @@ test("POST /trigger reserves in-flight synchronously, clears on failure, never g
     github: async () => gh,
     bot: async () => "seidroid[bot]",
     tickets: signer,
-    user: async () => ({ status: 200, data: { login: "alice", type: "User" } }),
+    userClient: fakeUserClient(),
     publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
   }));
 
@@ -741,7 +796,7 @@ test("POST /trigger reserves in-flight synchronously, clears on failure, never g
     github: async () => gh,
     bot: async () => "seidroid[bot]",
     tickets: signer,
-    user: async () => ({ status: 200, data: { login: "alice", type: "User" } }),
+    userClient: fakeUserClient(),
     publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
   }));
   try {
@@ -771,7 +826,7 @@ test("POST /trigger reserves in-flight synchronously, clears on failure, never g
     github: async () => gh,
     bot: async () => "seidroid[bot]",
     tickets: signer,
-    user: async () => ({ status: 200, data: { login: "alice", type: "User" } }),
+    userClient: fakeUserClient(),
     publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
   }));
   try {
@@ -836,4 +891,301 @@ test("triggerReview --wait fails non-zero when no runId is returned, but allows 
   });
   assert.equal(already.reason, "already_reviewed");
   assert.equal(triggerExitCode(already), 0);
+});
+
+test("POST /trigger fails closed when caller token cannot read target repo or PR, without using App permissions", async () => {
+  const signer = hmacTicketSigner(randomBytes(32));
+  let appCalls = 0;
+
+  for (const [label, opts] of [
+    ["repo 403", { repoStatus: 403, prStatus: 200 }],
+    ["repo 404", { repoStatus: 404, prStatus: 200 }],
+    ["pr 403", { repoStatus: 200, prStatus: 403 }],
+    ["pr 404", { repoStatus: 200, prStatus: 404 }],
+  ] as const) {
+    appCalls = 0;
+    const srv = await start(handler(cfg(), {
+      verify: async () => claims(),
+      github: async () => { appCalls++; return fakeGitHub(); },
+      bot: async () => "seidroid[bot]",
+      tickets: signer,
+      userClient: fakeUserClient(undefined, opts),
+      publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+    }));
+    try {
+      const res = await fetch(`${srv.url}/trigger`, {
+        method: "POST",
+        headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+        body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7 }),
+      });
+      assert.equal(res.status, 403, label);
+      assert.equal(appCalls, 0, `${label}: App token must not be used when caller token lacks access`);
+    } finally {
+      await srv.close();
+    }
+  }
+});
+
+test("POST /trigger keeps 204 pending in-flight entry past 60s until bound at /allow or ticket expires", async () => {
+  const signer = hmacTicketSigner(randomBytes(32));
+  const dispatches: { path: string; body: any }[] = [];
+  let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
+  let runStatus = "in_progress";
+  const gh: GitHub = {
+    async rest<T = unknown>(method: string, path: string, body?: unknown): Promise<{ status: number; data: T }> {
+      if (method === "GET" && path.includes("/compare/") && path.endsWith("...main")) return { status: 200, data: { status: "identical" } as T };
+      if (method === "GET" && /\/orgs\/[^/]+\/teams\/[^/]+\/memberships\//.test(path)) return { status: 200, data: { state: "active" } as T };
+      if (method === "GET" && path === "/repos/sei-protocol/seidroid") return { status: 200, data: { default_branch: "main", full_name: "sei-protocol/seidroid" } as T };
+      if (method === "GET" && path === "/repos/sei-protocol/seidroid/pulls/7") {
+        return { status: 200, data: { state: "open", head: { sha: HEAD, repo: { id: 1 } }, base: { sha: BASE_SHA, repo: { id: 1 } }, user: { login: "alice" }, labels: [] } as T };
+      }
+      if (method === "GET" && path.includes("/check-runs")) return { status: 200, data: { check_runs: [] } as T };
+      if (method === "GET" && path.includes("/reviews")) return { status: 200, data: [] as T };
+      if (method === "GET" && path.includes("/actions/workflows/")) return { status: 200, data: { workflow_runs: [] } as T };
+      if (method === "GET" && path === "/repos/sei-protocol/seidroid/actions/runs/555") {
+        return { status: 200, data: { status: runStatus, html_url: "https://github.com/sei-protocol/seidroid/actions/runs/555" } as T };
+      }
+      if (method === "POST" && path.endsWith("/dispatches")) {
+        dispatches.push({ path, body });
+        return { status: 204, data: {} as T };
+      }
+      return { status: 404, data: {} as T };
+    },
+    async graphql<T = unknown>(): Promise<T> { return {} as T; },
+  };
+  const srv = await start(handler(cfg({ ticketTtlSeconds: 600 }), {
+    verify: async () => claims({ run_id: "555", run_attempt: "1" }),
+    github: async () => gh,
+    bot: async () => "seidroid[bot]",
+    tickets: signer,
+    userClient: fakeUserClient(),
+    publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+    now: () => clock,
+  }));
+  try {
+    const r1 = await (await fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7 }),
+    })).json() as any;
+    assert.equal(r1.dispatched, true);
+    assert.equal(r1.runId, undefined);
+    const ticket = dispatches[0]!.body.inputs.ticket as string;
+
+    // 5 minutes later (past the old 60s grace window, still before 10m ticket expiry): still deduped!
+    clock += 5 * 60_000;
+    const r2 = await (await fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7 }),
+    })).json() as any;
+    assert.equal(r2.skipped, true);
+    assert.equal(r2.reason, "in_flight");
+    assert.equal(dispatches.length, 1);
+
+    // Once /allow binds the ticket to run 555, /trigger reports runId 555 while active and dispatches again once completed.
+    assert.equal((await fetch(`${srv.url}/allow`, {
+      method: "POST",
+      headers: { Authorization: "Bearer oidc", "Content-Type": "application/json" },
+      body: JSON.stringify({ pr: 7, ticket }),
+    })).status, 200);
+    const r3 = await (await fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7 }),
+    })).json() as any;
+    assert.equal(r3.skipped, true);
+    assert.equal(r3.runId, 555);
+
+    runStatus = "completed";
+    const r4 = await (await fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7 }),
+    })).json() as any;
+    assert.equal(r4.dispatched, true);
+    assert.equal(dispatches.length, 2);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("deep->standard downgrade re-checks completed standard review and skips without dispatching", async () => {
+  const signer = hmacTicketSigner(randomBytes(32));
+  const dispatches: { path: string; body: any }[] = [];
+  const gh = fakeGitHub({
+    reviews: [{ user: { login: "seidroid[bot]" }, commit_id: HEAD, body: `${MARKER.verdict}\nLooks good.`, html_url: "https://github.com/sei-protocol/seidroid/pull/7#pullrequestreview-1" }],
+    dispatches,
+  });
+  const srv = await start(handler(cfg({ deepDailyCap: 0 }), {
+    verify: async () => claims(),
+    github: async () => gh,
+    bot: async () => "seidroid[bot]",
+    tickets: signer,
+    userClient: fakeUserClient(),
+    publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+  }));
+  try {
+    const res = await fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7, tier: "deep" }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as any;
+    assert.equal(body.dispatched, false);
+    assert.equal(body.skipped, true);
+    assert.equal(body.reason, "already_reviewed");
+    assert.equal(body.tier, "standard");
+    assert.equal(body.deepCapped, true);
+    assert.equal(dispatches.length, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("completed-review dedupe is keyed by PR+base+head, not head SHA alone", async () => {
+  const signer = hmacTicketSigner(randomBytes(32));
+  const dispatches: { path: string; body: any }[] = [];
+  const OTHER_BASE = "d".repeat(40);
+  const gh: GitHub = {
+    async rest<T = unknown>(method: string, path: string, body?: unknown): Promise<{ status: number; data: T }> {
+      if (method === "GET" && /\/orgs\/[^/]+\/teams\/[^/]+\/memberships\//.test(path)) return { status: 200, data: { state: "active" } as T };
+      if (method === "GET" && path === "/repos/sei-protocol/seidroid") return { status: 200, data: { default_branch: "main", full_name: "sei-protocol/seidroid" } as T };
+      if (method === "GET" && path === "/repos/sei-protocol/seidroid/pulls/7") {
+        return { status: 200, data: { state: "open", head: { sha: HEAD, repo: { id: 1 } }, base: { sha: BASE_SHA, repo: { id: 1 } }, user: { login: "alice" }, labels: [] } as T };
+      }
+      if (method === "GET" && path === "/repos/sei-protocol/seidroid/pulls/8") {
+        return { status: 200, data: { state: "open", head: { sha: HEAD, repo: { id: 1 } }, base: { sha: OTHER_BASE, repo: { id: 1 } }, user: { login: "alice" }, labels: [] } as T };
+      }
+      if (method === "GET" && path.includes("/check-runs")) {
+        return {
+          status: 200,
+          data: {
+            check_runs: [{
+              name: "Seidroid Review",
+              status: "completed",
+              conclusion: "success",
+              app: { slug: "seidroid" },
+              details_url: "https://github.com/sei-protocol/seidroid/actions/runs/10",
+              output: { summary: "ok" },
+              pull_requests: [{ number: 7, base: { sha: BASE_SHA } }],
+            }],
+          } as T,
+        };
+      }
+      if (method === "GET" && path.startsWith("/repos/sei-protocol/seidroid/pulls/7/reviews")) {
+        return { status: 200, data: [{ user: { login: "seidroid[bot]" }, commit_id: HEAD, body: `${MARKER.verdict}\nok` }] as T };
+      }
+      if (method === "GET" && path.startsWith("/repos/sei-protocol/seidroid/pulls/8/reviews")) {
+        return { status: 200, data: [] as T };
+      }
+      if (method === "GET" && path.includes("/actions/workflows/")) return { status: 200, data: { workflow_runs: [] } as T };
+      if (method === "POST" && path.endsWith("/dispatches")) {
+        dispatches.push({ path, body });
+        return { status: 200, data: { workflow_run_id: 808, html_url: "https://github.com/sei-protocol/seidroid/actions/runs/808" } as T };
+      }
+      return { status: 404, data: {} as T };
+    },
+    async graphql<T = unknown>(): Promise<T> { return {} as T; },
+  };
+  const srv = await start(handler(cfg(), {
+    verify: async () => claims(),
+    github: async () => gh,
+    bot: async () => "seidroid[bot]",
+    tickets: signer,
+    userClient: fakeUserClient(),
+    publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+  }));
+  try {
+    // PR #7 (already reviewed) skips.
+    const r7 = await (await fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7 }),
+    })).json() as any;
+    assert.equal(r7.reason, "already_reviewed");
+    assert.equal(dispatches.length, 0);
+
+    // PR #8 (same head SHA against a different base branch) is NOT skipped.
+    const r8 = await (await fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 8 }),
+    })).json() as any;
+    assert.equal(r8.dispatched, true);
+    assert.equal(dispatches.length, 1);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("guard rejects malformed/newline tickets before emitting ::add-mask::, multi-byte ask stays under header limit, and triggerReview requires https except loopback", async () => {
+  // 1. Malformed ticket with embedded newline must not emit ::add-mask::
+  const prevActions = process.env.GITHUB_ACTIONS;
+  let out = "";
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.env.GITHUB_ACTIONS = "true";
+  (process.stdout.write as any) = (chunk: string | Uint8Array) => {
+    out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  };
+  try {
+    const gate = await guard(
+      {
+        name: "workflow_dispatch",
+        actor: "seidroid[bot]",
+        payload: { repository: { full_name: "sei-protocol/seidroid" }, inputs: { pr: "7", ticket: "bad\n::set-output::injected" } },
+      },
+      { phrase: "@seidroid", skipLabel: "ai: skip-review", reReviewOnPush: false, allowedBots: [], shadow: false },
+      fakeGitHub(),
+      async () => ({ actor: true, author: true, tier: "standard", head: HEAD, requester: "alice" }),
+      async () => false,
+    );
+    assert.equal(gate.run, false);
+    assert.match(gate.reason, /malformed/);
+  } finally {
+    process.stdout.write = origWrite;
+    if (prevActions === undefined) delete process.env.GITHUB_ACTIONS;
+    else process.env.GITHUB_ACTIONS = prevActions;
+  }
+  assert.equal(out, "");
+
+  // 2. 4000-char multi-byte UTF-8 ask is bounded so signed ticket stays <= MAX_TICKET_BYTES (well under 16 KiB header limit)
+  const signer = hmacTicketSigner(randomBytes(32));
+  const dispatches: { path: string; body: any }[] = [];
+  const srv = await start(handler(cfg(), {
+    verify: async () => claims(),
+    github: async () => fakeGitHub({ dispatches }),
+    bot: async () => "seidroid[bot]",
+    tickets: signer,
+    userClient: fakeUserClient(),
+    publish: async () => ({ conclusion: "success", title: "Clean", inline: 0, file: 0, replied: 0, unplaced: 0, resolved: [], dismissed: 0, moved: "", checkUrl: "" }),
+  }));
+  try {
+    const bigAsk = "🔥".repeat(4000); // 16,000 UTF-8 bytes
+    const res = await fetch(`${srv.url}/trigger`, {
+      method: "POST",
+      headers: { Authorization: "Bearer pat-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ repo: "sei-protocol/seidroid", pr: 7, ask: bigAsk }),
+    });
+    assert.equal(res.status, 200);
+    const tok = dispatches[0]!.body.inputs.ticket as string;
+    assert.ok(tok.length <= MAX_TICKET_BYTES, `ticket length ${tok.length} must be <= ${MAX_TICKET_BYTES}`);
+    const parsed = signer.verify(tok);
+    assert.ok(Buffer.byteLength(parsed.ask ?? "", "utf8") <= 4000);
+  } finally {
+    await srv.close();
+  }
+
+  // 3. validateServiceUrl rejects non-loopback http:// and allows https:// and loopback http://
+  assert.throws(() => validateServiceUrl("http://seidroid.example"), /https/);
+  assert.throws(() => validateServiceUrl("ftp://seidroid.example"), /https/);
+  assert.equal(validateServiceUrl("https://seidroid.example/"), "https://seidroid.example");
+  assert.equal(validateServiceUrl("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
+  assert.equal(validateServiceUrl("http://localhost:8080"), "http://localhost:8080");
+  await assert.rejects(
+    triggerReview({ repo: "sei-protocol/seidroid", pr: 7, token: "pat-alice", serviceUrl: "http://seidroid.example" }),
+    /https/,
+  );
 });

@@ -19,6 +19,7 @@ import { carriesOn, crossCheck, DEEP_REVIEW, readingOf, ScoutSubmission, scoutsF
 import { scanSecrets } from "./secrets.ts";
 import { MAX_SESSION, pack, unpack } from "./session.ts";
 import { changedLines, clip, guidelinesPath, lineCount } from "./text.ts";
+import { TICKET_FORMAT } from "./ticket.ts";
 
 /** Event is the part of a workflow run's trigger the guard reads. */
 export interface Event {
@@ -124,6 +125,7 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
     if (!Number.isSafeInteger(dispatchPr) || dispatchPr <= 0) return deny(0, "workflow_dispatch requires a positive integer pr input");
     const rawTicket = typeof inputs.ticket === "string" ? inputs.ticket.trim() : "";
     if (!rawTicket) return deny(dispatchPr, "workflow_dispatch requires a signed trigger ticket");
+    if (!TICKET_FORMAT.test(rawTicket)) return deny(dispatchPr, "workflow_dispatch ticket is malformed");
     if (process.env.GITHUB_ACTIONS === "true") process.stdout.write(`::add-mask::${rawTicket}\n`);
     let res: Awaited<ReturnType<Allow>>;
     try {
