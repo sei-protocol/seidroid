@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import path from "node:path";
-import { createBashToolDefinition, type ExtensionAPI, type ReadToolDetails } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, type AgentBeforeSettleEvent, type AgentBeforeSettleEventResult, type ExtensionAPI, type ReadToolDetails } from "@earendil-works/pi-coding-agent";
 import { TREE } from "./prompt.ts";
 import { ReplySubmission } from "./reply.ts";
 import { commandTimeout, sandboxed } from "./sandbox.ts";
@@ -49,6 +50,31 @@ export function shown(input: { offset?: unknown; limit?: unknown }, details: Rea
   const t = details?.truncation;
   const n = t?.firstLineExceedsLimit ? 0 : t?.truncated ? t.outputLines : typeof input.limit === "number" ? Math.floor(input.limit) : total;
   return [from, Math.min(from + Math.max(0, n), total)];
+}
+
+const REFRESH_REQUEST_MS = 35_000;
+
+/** isTokenExpiredError is whether an OpenAI provider error message reports an HTTP 401 token_expired failure. */
+export const isTokenExpiredError = (errorMessage: string | undefined): boolean =>
+  typeof errorMessage === "string" && /\b401\b/.test(errorMessage) && /\btoken_expired\b/i.test(errorMessage);
+
+function requestTokenRefresh(socketPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = httpRequest({ socketPath, method: "POST", path: "/", timeout: REFRESH_REQUEST_MS }, (res) => {
+      res.resume();
+      finish(res.statusCode === 204);
+    });
+    req.on("timeout", () => req.destroy(new Error("refresh timed out")));
+    req.on("error", () => finish(false));
+    req.on("close", () => finish(false));
+    req.end();
+  });
 }
 
 /**
@@ -105,6 +131,39 @@ export default function seidroid(pi: ExtensionAPI): void {
         spawnHook: ({ command, cwd }) => ({ command: sandboxed(command, jail, cwd), cwd, env: { PATH: jail.path } }),
       }),
     );
+  }
+
+  const openAITokenFile = process.env.SEIDROID_OPENAI_TOKEN_FILE;
+  const openAIRefreshSocket = process.env.SEIDROID_OPENAI_REFRESH_SOCKET;
+  if (openAITokenFile) {
+    pi.on("before_provider_headers", (event, ctx) => {
+      if (ctx.model?.provider !== "openai") return;
+      try {
+        const token = readFileSync(openAITokenFile, "utf8").trim();
+        if (!token) return;
+        for (const k of Object.keys(event.headers)) if (k.toLowerCase() === "authorization") delete event.headers[k];
+        event.headers.Authorization = `Bearer ${token}`;
+      } catch {}
+    });
+  }
+  if (openAITokenFile && openAIRefreshSocket) {
+    let retriedExpired = false;
+    pi.on("message_end", (event) => {
+      const m = event.message as { role?: string; stopReason?: string };
+      if (m.role === "assistant" && m.stopReason !== "error" && m.stopReason !== "aborted") retriedExpired = false;
+    });
+    pi.on("agent_before_settle", async (event: AgentBeforeSettleEvent): Promise<AgentBeforeSettleEventResult | undefined> => {
+      if (event.outcome !== "error" || retriedExpired) return undefined;
+      const last = event.context.contextEntries.at(-1);
+      const msg = last?.messages.at(-1) as { role?: string; stopReason?: string; errorMessage?: string } | undefined;
+      if (!last || msg?.role !== "assistant" || msg.stopReason !== "error" || !isTokenExpiredError(msg.errorMessage)) return undefined;
+      retriedExpired = true;
+      if (!(await requestTokenRefresh(openAIRefreshSocket))) return undefined;
+      return {
+        entries: [...event.entries, { type: "context_edit", targetId: last.sourceEntry.id, replacement: null }],
+        continue: true,
+      };
+    });
   }
 
   pi.registerTool({
