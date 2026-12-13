@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { GitHub } from "../src/github.ts";
-import { besides, changesSince, conversation, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, requestedTier, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, send, service, ServiceError, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
+import { besides, changesSince, conversation, decideReply, earlierFindings, FULL_READ_ABOVE, guard, keepsTranscripts, lastScouted, loadSession, priorThreads, readsSince, recordInputs, requested, requestedTier, readAll, runsIn, saveSession, scout, scoutPlan, scoutTimeout, reviewedOf, send, service, ServiceError, type Event, type GuardOptions, type OwnReviews } from "../src/job.ts";
 import { changedLines, lineCount } from "../src/text.ts";
 import { canSandbox } from "../src/sandbox.ts";
 import { reviewPrompt } from "../src/prompt.ts";
@@ -176,45 +176,52 @@ test("requested wants the phrase and review alone on a line", () => {
   assert.equal(requestedTier("@seidroid review deeper", "@seidroid"), undefined);
 });
 
-test("guard routes deep review requests through allow and denies when over cap or ineligible", async () => {
+test("guard routes deep review requests through allow, downgrades when over cap, and keeps exact commands on the fast path", async () => {
   const calls: [number, number | undefined, string | undefined][] = [];
   const allow = async (pr: number, comment?: number, tier?: "standard" | "deep") => {
     calls.push([pr, comment, tier]);
-    return { actor: true, author: true };
+    return { actor: true, author: true, tier: tier ?? "standard" };
   };
   const deep = await guard(ask("@seidroid review deep\nCheck locking."), opts, gh(), allow, unread);
   assert.equal(deep.run, true);
+  assert.equal(deep.reply, false);
   assert.equal(deep.tier, "deep");
+  assert.equal(deep.deepCapped, false);
   assert.equal(deep.ask, "Check locking.");
   assert.deepEqual(calls, [[7, 5, "deep"]]);
 
   const standard = await guard(ask("@seidroid review"), opts, gh(), allow, unread);
   assert.equal(standard.run, true);
+  assert.equal(standard.reply, false);
   assert.equal(standard.tier, "standard");
+  assert.equal(standard.deepCapped, false);
 
   const botCalls: [number, number | undefined, string | undefined][] = [];
   const botDeep = await guard(
     ask("@seidroid review deep", "renovate[bot]", "Bot"),
     opts,
     gh(),
-    async (pr, comment, tier) => (botCalls.push([pr, comment, tier]), { actor: true, author: true }),
+    async (pr, comment, tier) => (botCalls.push([pr, comment, tier]), { actor: true, author: true, tier: tier ?? "standard" }),
     unread,
   );
   assert.equal(botDeep.run, true);
   assert.equal(botDeep.tier, "deep");
+  assert.equal(botDeep.deepCapped, false);
   assert.deepEqual(botCalls, [[7, 5, "deep"]]);
 
   const capped = await guard(
-    ask("@seidroid review deep"),
+    ask("@seidroid review deep\nCheck locking."),
     opts,
     gh(),
-    async () => {
-      throw new ServiceError("/allow", 429, "o/r has reached its daily limit of 10 deep reviews", "deep_cap");
-    },
+    async () => ({ actor: true, author: true, tier: "standard" as const, deepCapped: true, deepCap: 10 }),
     unread,
   );
-  assert.equal(capped.run, false);
-  assert.match(capped.reason, /daily limit of 10 deep reviews/);
+  assert.equal(capped.run, true);
+  assert.equal(capped.reply, false);
+  assert.equal(capped.tier, "standard");
+  assert.equal(capped.deepCapped, true);
+  assert.equal(capped.ask, "Check locking.");
+  assert.match(capped.reason, /daily limit was reached; running a standard review instead/);
 
   const denied = await guard(ask("@seidroid review deep", "mallory"), opts, gh(), outsider, unread);
   assert.equal(denied.run, false);
@@ -231,6 +238,77 @@ test("guard routes deep review requests through allow and denies when over cap o
     assert.equal(g.run, false, name);
   }
   assert.equal(skippedCalls.length, 0);
+});
+
+test("decideReply routes answers, standard/deep reviews, cap downgrades, skip labels, team denials and secret scrubbing", async () => {
+  const baseOpts = {
+    pr: 7,
+    labels: [] as string[],
+    skipLabel: "ai: skip-review",
+    allow: async (_pr: number, _c?: number, tier?: "standard" | "deep") => ({ actor: true, author: true, tier: tier ?? "standard" }),
+    secrets: ["super-secret-token"],
+  };
+
+  // Plain answer never calls allow and does not start a review.
+  let allowCalls = 0;
+  const ans = await decideReply({ action: "answer", body: "It locks on line 4." }, "none", {
+    ...baseOpts,
+    allow: async () => (allowCalls++, { actor: true, author: true }),
+  });
+  assert.deepEqual(ans, { body: "It locks on line 4.", run: false, tier: "standard", deepCapped: false, ask: "" });
+  assert.equal(allowCalls, 0);
+
+  // Standard review with focus ask passes ask through and checks allow.
+  const seen: [number, number | undefined, string | undefined][] = [];
+  const std = await decideReply({ action: "review", body: "Starting a review.", ask: "  Focus on locking.  " }, "none", {
+    ...baseOpts,
+    allow: async (pr, c, tier) => (seen.push([pr, c, tier]), { actor: true, author: true, tier: "standard" }),
+  });
+  assert.deepEqual(std, { body: "Starting a review.", run: true, tier: "standard", deepCapped: false, ask: "Focus on locking." });
+  assert.deepEqual(seen, [[7, undefined, "standard"]]);
+
+  // Deep review admitted by service.
+  const deep = await decideReply({ action: "deep_review", body: "Starting a deep review.", ask: "Check auth." }, "none", baseOpts);
+  assert.deepEqual(deep, { body: "Starting a deep review.", run: true, tier: "deep", deepCapped: false, ask: "Check auth." });
+
+  // Deep review downgraded by daily cap rewrites the note and runs standard.
+  for (const [cap, want] of [
+    [10, "Daily limit of 10 deep reviews reached; starting a standard review instead."],
+    [1, "Daily limit of 1 deep review reached; starting a standard review instead."],
+    [0, "Deep reviews are disabled here; starting a standard review instead."],
+  ] as const) {
+    const down = await decideReply({ action: "deep_review", body: "Starting a deep review.", ask: "Check auth." }, "none", {
+      ...baseOpts,
+      allow: async () => ({ actor: true, author: true, tier: "standard", deepCapped: true, deepCap: cap }),
+    });
+    assert.deepEqual(down, { body: want, run: true, tier: "standard", deepCapped: true, ask: "Check auth." });
+  }
+
+  // Team check enforced server-side: model cannot bypass actor: false.
+  const denied = await decideReply({ action: "review", body: "Starting a review." }, "none", {
+    ...baseOpts,
+    allow: async () => ({ actor: false, author: true }),
+  });
+  assert.equal(denied.run, false);
+  assert.match(denied.body, /not permitted/);
+
+  // skip-review-label blocks model-started reviews without calling allow.
+  const skipped = await decideReply({ action: "deep_review", body: "Starting a deep review." }, "none", {
+    ...baseOpts,
+    labels: ["ai: skip-review"],
+    allow: async () => (allowCalls++, { actor: true, author: true }),
+  });
+  assert.equal(skipped.run, false);
+  assert.match(skipped.body, /ai: skip-review/);
+  assert.equal(allowCalls, 0);
+
+  // Invalid or missing submission falls back to failure message and never starts a review.
+  const failed = await decideReply(undefined, "timed out", baseOpts);
+  assert.deepEqual(failed, { body: "I could not answer this: timed out.", run: false, tier: "standard", deepCapped: false, ask: "" });
+
+  // Secrets in body or ask are withheld / stripped.
+  const leaked = await decideReply({ action: "review", body: "Token super-secret-token", ask: "Check super-secret-token" }, "none", baseOpts);
+  assert.deepEqual(leaked, { body: "Starting a review.", run: true, tier: "standard", deepCapped: false, ask: "" });
 });
 
 test("priorThreads keeps the finding threads a bot opened, with their replies", async () => {

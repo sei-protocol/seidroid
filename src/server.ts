@@ -157,21 +157,20 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
   const cmp = cfg.compare && comparer(m, { ...cfg.compare, checkName: cfg.checkName }, deps);
   if (cmp) deps.schedule?.(() => cmp.tick());
 
-  /** admitDeep enforces that a deep review comes from a comment and fits within the repository's UTC daily cap. */
-  const admitDeep = (claims: Claims): void => {
+  /** admitDeep enforces that a deep review comes from a comment and reports whether it fits within the repository's UTC daily cap. */
+  const admitDeep = (claims: Claims): boolean => {
     if (!Object.hasOwn(ASKED, claims.event_name)) throw new HttpError(403, "only a comment may ask for a deep review", "deep_event");
     const t = now();
     const today = utcDay(t);
     const yesterday = utcDay(t - DAY_MS);
     for (const day of deepRuns.keys()) if (day !== today && day !== yesterday) deepRuns.delete(day);
     const runKey = `${claims.run_id}:${claims.run_attempt}`;
-    if (deepRuns.get(today)?.get(claims.repository)?.has(runKey) || deepRuns.get(yesterday)?.get(claims.repository)?.has(runKey)) return;
-    if ((deepRuns.get(today)?.get(claims.repository)?.size ?? 0) >= deepCap) {
-      throw new HttpError(429, `${claims.repository} has reached its daily limit of ${deepCap} deep reviews`, { reason: "deep_cap", code: "deep_cap" });
-    }
+    if (deepRuns.get(today)?.get(claims.repository)?.has(runKey) || deepRuns.get(yesterday)?.get(claims.repository)?.has(runKey)) return true;
+    if ((deepRuns.get(today)?.get(claims.repository)?.size ?? 0) >= deepCap) return false;
     const repos = deepRuns.get(today) ?? (deepRuns.set(today, new Map()), deepRuns.get(today)!);
     const runs = repos.get(claims.repository) ?? (repos.set(claims.repository, new Set()), repos.get(claims.repository)!);
     runs.add(runKey);
+    return true;
   };
 
   const authorize = async (req: IncomingMessage): Promise<{ claims: Claims; gh: GitHub; owner: string; repo: string }> => {
@@ -320,11 +319,17 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const comment = actor && commentId !== undefined
         ? await must(gh.rest<{ user: { login: string } }>("GET", `/repos/${owner}/${repo}/issues/comments/${commentId}`), "read the comment")
         : undefined;
-      if (actor && tier === "deep") admitDeep(claims);
+      let effectiveTier: Tier = tier;
+      let deepCapped = false;
+      if (actor && tier === "deep" && !admitDeep(claims)) {
+        effectiveTier = "standard";
+        deepCapped = true;
+        m.refusals.inc({ route: "POST /allow", reason: "deep_cap" });
+      }
       if (comment && comment.user.login === claims.actor) {
         await gh.rest("POST", `/repos/${owner}/${repo}/issues/comments/${commentId}/reactions`, { content: "eyes" });
       }
-      return { actor, author: await admits(gh, author) };
+      return { actor, author: await admits(gh, author), tier: effectiveTier, ...(deepCapped ? { deepCapped: true, deepCap } : {}) };
     },
 
     "POST /history": async (req) => {
@@ -425,7 +430,10 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
         const cmp = await gh.rest<{ status: string }>("GET", `${base}/compare/${body.head}...${pull.head.sha}`);
         if (cmp.data?.status !== "ahead") throw new HttpError(409, `${body.head} is not on pull request ${pr}`);
       }
-      if (tier === "deep") admitDeep(claims);
+      if (tier === "deep" && !admitDeep(claims)) {
+        throw new HttpError(429, `${claims.repository} has reached its daily limit of ${deepCap} deep reviews`, { reason: "deep_cap", code: "deep_cap" });
+      }
+      const deepCapped = tier === "standard" && body.deepCapped === true && Object.hasOwn(ASKED, claims.event_name) ? deepCap : undefined;
       const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
       const shadow = body.shadow !== false;
       const compared = cmp && shadow && tier === "standard";
@@ -436,7 +444,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const durationSeconds = seconds(body.durationMs);
       const runs = runStats(body.runs);
       const cost = runs.length > 0 ? runs.reduce((sum, r) => sum + r.cost, 0) : undefined;
-      const target = { owner, repo, pr, head: body.head, bot: await deps.bot(), runUrl, checkName: cfg.checkName, includeNits: body.includeNits === true, shadow, aiReviewCheck: !shadow && body.aiReviewCheck === true, approve, unapproved, externalId: compared ? pending(durationSeconds) : undefined, tier, durationSeconds, cost };
+      const target = { owner, repo, pr, head: body.head, bot: await deps.bot(), runUrl, checkName: cfg.checkName, includeNits: body.includeNits === true, shadow, aiReviewCheck: !shadow && body.aiReviewCheck === true, approve, unapproved, externalId: compared ? pending(durationSeconds) : undefined, tier, durationSeconds, cost, deepCapped };
       const outcome = await outcomeOf(gh, base, pull.base.sha, body.outcome, guidelinesPath(body.guidelines));
       const report = await deps.publish(gh, target, outcome);
       observe(m, claims, target.shadow, target.includeNits, tier, outcome, report, body, durationSeconds, runs);

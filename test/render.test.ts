@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseSubmission, verdictOf, type Verdict } from "../src/verdict.ts";
-import { checkOutput, deepHeading, defuse, findingComment, fit, MARKER, noVerdict, reviewBody, summaryComment } from "../src/render.ts";
+import { checkOutput, deepHeading, defuse, findingComment, fit, MARKER, noVerdict, reviewBody, reviewHeading, summaryComment } from "../src/render.ts";
 
 function verdict(raw: object, accepted: string[] = []): Verdict {
   const parsed = parseSubmission({ read: 10, decision: "approve", summary: "Adds a thing.", ...raw });
@@ -116,4 +116,17 @@ test("deep reviews open with a Deep review heading carrying time and cost", () =
   assert.match(c.summary, /^\*\*Deep review\*\* · 4m 12s · \$2\.55\n\nAdds a thing\./);
   const nv = noVerdict("timed out", "https://run", meta);
   assert.match(nv.comment, /^<!-- seidroid-review:no-verdict -->\n\*\*Deep review\*\* · 4m 12s · \$2\.55\n\n\*\*This review did not complete\.\*\*/);
+});
+
+test("downgraded deep reviews open with a Standard review cap-reached heading", () => {
+  assert.equal(reviewHeading(), "");
+  assert.equal(reviewHeading({ tier: "standard" }), "");
+  assert.equal(reviewHeading({ tier: "standard", deepCapped: 10 }), "**Standard review** · daily limit of 10 deep reviews reached");
+  assert.equal(reviewHeading({ tier: "standard", deepCapped: 1 }), "**Standard review** · daily limit of 1 deep review reached");
+  assert.equal(reviewHeading({ tier: "standard", deepCapped: 0 }), "**Standard review** · deep reviews are disabled here");
+
+  const meta = { tier: "standard" as const, deepCapped: 10 };
+  assert.match(summaryComment(verdict({}), false, "https://run", [], undefined, undefined, meta), /^<!-- seidroid-review -->\n\*\*Standard review\*\* · daily limit of 10 deep reviews reached\n\nAdds a thing\./);
+  assert.match(checkOutput(verdict({}), false, [], meta).summary, /^\*\*Standard review\*\* · daily limit of 10 deep reviews reached\n\nAdds a thing\./);
+  assert.match(noVerdict("timed out", "https://run", meta).comment, /^<!-- seidroid-review:no-verdict -->\n\*\*Standard review\*\* · daily limit of 10 deep reviews reached\n\n\*\*This review did not complete\.\*\*/);
 });

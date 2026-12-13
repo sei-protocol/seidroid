@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { followUpPrompt, location, reviewPrompt, type Request } from "../src/prompt.ts";
-import { replyPrompt } from "../src/reply.ts";
+import { parseReplySubmission, replyPrompt } from "../src/reply.ts";
 
 const req = (over: Partial<Request> = {}): Request => ({
   repo: "sei-protocol/sei-chain",
@@ -94,10 +94,40 @@ test("a blocker resting on an unverifiable environment fact is a suggestion", ()
   }
 });
 
-test("replyPrompt offers the shell only when the reply has one", () => {
+test("replyPrompt offers the shell only when the reply has one and explains review actions", () => {
   const r = { repo: "sei-protocol/sei-chain", pr: 7, diffLines: 3 };
-  assert.doesNotMatch(replyPrompt(r), /You also have bash/);
+  const p = replyPrompt(r);
+  assert.doesNotMatch(p, /You also have bash/);
   assert.match(replyPrompt({ ...r, hasShell: true }), /You also have bash[\s\S]*thrown away after this reply/);
+  for (const want of ["`review`", "`deep_review`", "`answer`", "decide quickly", "instead of explaining a command"]) {
+    assert.ok(p.includes(want), want);
+  }
+});
+
+test("parseReplySubmission accepts answer, review and deep_review and rejects invalid shapes", () => {
+  assert.deepEqual(parseReplySubmission({ action: "answer", body: "Because." }), { action: "answer", body: "Because." });
+  assert.deepEqual(parseReplySubmission({ action: "review", body: "Starting a review.", ask: "Focus on locking." }), {
+    action: "review",
+    body: "Starting a review.",
+    ask: "Focus on locking.",
+  });
+  assert.deepEqual(parseReplySubmission({ action: "deep_review", body: "Starting a deep review." }), {
+    action: "deep_review",
+    body: "Starting a deep review.",
+  });
+  for (const bad of [
+    null,
+    undefined,
+    "hello",
+    { body: "missing action" },
+    { action: "ultra", body: "nope" },
+    { action: "answer", body: "" },
+    { action: "answer", body: "   \n  " },
+    { action: "review", body: "ok", extra: true },
+    { action: "review", body: "ok", ask: "x".repeat(4001) },
+  ]) {
+    assert.equal(parseReplySubmission(bad), undefined, JSON.stringify(bad));
+  }
 });
 
 test("the checklist asks for the callee's ordering requirement when a call moves", () => {
