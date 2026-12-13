@@ -10,19 +10,21 @@ import { piArgs, run } from "../src/run.ts";
 
 const PI = path.join(import.meta.dirname, "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
 
-/** serve answers each request with reply, given the parsed body and its 0-based index, and keeps every body. */
-async function serve(reply: (body: Record<string, unknown>, n: number, res: ServerResponse) => void): Promise<{ base: string; bodies: Record<string, unknown>[]; close(): void }> {
+/** serve answers each request with reply, given the parsed body and its 0-based index, and keeps every body and its headers. */
+async function serve(reply: (body: Record<string, unknown>, n: number, res: ServerResponse) => void): Promise<{ base: string; bodies: Record<string, unknown>[]; headers: IncomingMessage["headers"][]; close(): void }> {
   const bodies: Record<string, unknown>[] = [];
+  const headers: IncomingMessage["headers"][] = [];
   const server = createServer((req: IncomingMessage, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c)).on("end", () => {
       const body = JSON.parse(raw) as Record<string, unknown>;
       bodies.push(body);
+      headers.push(req.headers);
       reply(body, bodies.length - 1, res);
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  return { base: `http://127.0.0.1:${(server.address() as { port: number }).port}`, bodies, close: () => server.close() };
+  return { base: `http://127.0.0.1:${(server.address() as { port: number }).port}`, bodies, headers, close: () => server.close() };
 }
 
 test("ergoPayload caps Ergo's output and sends its effort as reasoning_config, without the sampling fields Ergo rejects", () => {
@@ -138,8 +140,114 @@ test("run.json carries no error for a request pi retried before the scout submit
   assert.equal(got.error, "");
 });
 
+const expired = (res: ServerResponse) =>
+  res.writeHead(401, { "content-type": "application/json" }).end('{"error":{"message":"Your authentication token has expired.","type":"invalid_request_error","code":"token_expired"}}');
+
+/** runOpenAI runs a federated openai/m scout against a fake OpenAI API and a fake OIDC/token-exchange server that mints sequential tokens. */
+async function runOpenAI(
+  replies: ((res: ServerResponse, tokens: string[]) => void)[],
+  refreshMs = 60_000,
+): Promise<{ got: Record<string, unknown>; auths: (string | undefined)[]; tokens: string[]; transcript: string }> {
+  const tokens: string[] = [];
+  const authServer = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url?.startsWith("/oidc")) return res.writeHead(200, { "content-type": "application/json" }).end('{"value":"gh-oidc-jwt"}');
+      const next = `openai-ephemeral-token-${tokens.length + 1}`;
+      tokens.push(next);
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ access_token: next }));
+    });
+  });
+  await new Promise<void>((r) => authServer.listen(0, "127.0.0.1", r));
+  const authBase = `http://127.0.0.1:${(authServer.address() as { port: number }).port}`;
+  const model = await serve((_, n, res) => replies[Math.min(n, replies.length - 1)](res, tokens));
+  const dir = mkdtempSync(path.join(tmpdir(), "openai-refresh-"));
+  const agent = path.join(dir, "agent");
+  mkdirSync(agent);
+  writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { openai: { baseUrl: model.base, api: "openai-completions", apiKey: "OPENAI_API_KEY", models: [{ id: "m" }] } } }));
+  writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ retry: { baseDelayMs: 10 } }));
+  writeFileSync(path.join(dir, "pr.diff"), "@@ -1 +1,2 @@\n-a\n+b\n+c\n");
+  const saved = { ...process.env };
+  const cwd = process.cwd();
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.env.ACTIONS_ID_TOKEN_REQUEST_URL = `${authBase}/oidc`;
+  process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = "gh-bearer-token";
+  process.env.OPENAI_IDENTITY_PROVIDER_ID = "idp_test";
+  process.env.OPENAI_SERVICE_ACCOUNT_ID = "sa_test";
+  process.chdir(dir);
+  try {
+    await run({
+      role: "scout",
+      request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4 },
+      outDir: path.join(dir, "out"),
+      model: "openai/m",
+      thinking: "high",
+      timeoutMs: 60_000,
+      transcript: true,
+      openAITokenUrl: `${authBase}/token`,
+      refreshMs,
+    });
+  } finally {
+    process.env = saved;
+    process.chdir(cwd);
+    model.close();
+    authServer.close();
+  }
+  return {
+    got: JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8")),
+    auths: model.headers.map((h) => h.authorization),
+    tokens,
+    transcript: readFileSync(path.join(dir, "out", "record", "transcript.jsonl"), "utf8"),
+  };
+}
+
 test("a scout's submission carries the changed lines pi's read tool showed it", async () => {
   const { submission } = await runAgainst("scout", [reads(1, 2), reads(4, 9), submits]);
   assert.deepEqual(submission, { findings: [], read: 2 });
   assert.equal((await runAgainst("scout", [submits])).submission?.read, 0);
+});
+
+test("federated OpenAI runs send refreshed tokens on later requests and scrub them from the transcript", async () => {
+  const { got, auths, tokens, transcript } = await runOpenAI(
+    [
+      (res, minted) => {
+        const before = minted.length;
+        const poll = setInterval(() => {
+          if (minted.length <= before) return;
+          clearInterval(poll);
+          reads(1, 2)(res);
+        }, 10);
+        poll.unref();
+      },
+      (res, minted) => {
+        const latest = minted.at(-1)!;
+        sse(res, chunk({ content: `leaked ${latest}`, tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "submit_findings", arguments: JSON.stringify({ findings: [] }) } }] }, null), chunk({}, "tool_calls"));
+      },
+    ],
+    100,
+  );
+  assert.equal(got.submitted, true);
+  assert.equal(got.error, "");
+  assert.equal(auths.length, 2);
+  const first = auths[0]!.replace(/^Bearer /, "");
+  const second = auths[1]!.replace(/^Bearer /, "");
+  assert.ok(tokens.includes(first));
+  assert.ok(tokens.includes(second));
+  assert.ok(tokens.indexOf(second) > tokens.indexOf(first));
+  for (const t of tokens) assert.doesNotMatch(transcript, new RegExp(t));
+  assert.match(transcript, /"withheld":"a credential this process holds"/);
+});
+
+test("federated OpenAI runs refresh once and retry after a 401 token_expired", async () => {
+  const { got, auths, tokens } = await runOpenAI([expired, submits]);
+  assert.equal(got.submitted, true);
+  assert.equal(got.error, "");
+  assert.deepEqual(auths, [`Bearer ${tokens[0]}`, `Bearer ${tokens[1]}`]);
+  assert.equal(tokens.length, 2);
+
+  const stuck = await runOpenAI([expired]);
+  assert.equal(stuck.got.submitted, false);
+  assert.match(String(stuck.got.error), /401.*token_expired/);
+  assert.deepEqual(stuck.auths, [`Bearer ${stuck.tokens[0]}`, `Bearer ${stuck.tokens[1]}`]);
+  assert.equal(stuck.tokens.length, 2);
 });

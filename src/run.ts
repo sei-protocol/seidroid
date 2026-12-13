@@ -1,9 +1,12 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { isTokenExpiredError } from "./extension.ts";
 import { DIFF, followUpPrompt, reviewPrompt, SINCE, type Request } from "./prompt.ts";
 import { replyPrompt, type ReplyRequest } from "./reply.ts";
 import { scoutPrompt, type ScoutRequest } from "./scout.ts";
@@ -16,6 +19,7 @@ const PLUGIN = path.join(HERE, "..", "plugin");
 const PI = path.join(HERE, "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
 const SESSION_ID = "seidroid";
 const OIDC_AUDIENCE = "https://api.anthropic.com";
+const OPENAI = "openai/";
 const OPENAI_AUDIENCE = "https://api.openai.com/v1";
 const OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const VERTEX = "google-vertex/";
@@ -102,6 +106,7 @@ export function tally(stats: Stats, record: string): void {
   stats.cost += m.usage?.cost?.total ?? 0;
   // "Unknown error" is how pi announces the retry of an error that has no message.
   if (m.stopReason === "error" || m.stopReason === "aborted") stats.error = m.errorMessage || (m.stopReason === "error" ? "Unknown error" : m.stopReason);
+  else if (isTokenExpiredError(stats.error)) stats.error = "";
 }
 
 /** RECORD is the directory under a run's outDir holding what the job uploads: the request, the submission and, when kept, the transcript. */
@@ -265,21 +270,33 @@ export function identityTokens(model: string): { file: string; audience: string 
   return tokens;
 }
 
-/** keepIdentityTokensFresh rewrites each of model's federation token files from GitHub's OIDC endpoint until stopped. */
-async function keepIdentityTokensFresh(model: string): Promise<() => void> {
+/** keepIdentityTokensFresh rewrites each of model's federation token files from GitHub's OIDC endpoint and runs any extra refreshers until stopped. */
+async function keepIdentityTokensFresh(model: string, extra: (() => Promise<unknown>)[] = [], intervalMs = OIDC_REFRESH_MS): Promise<() => void> {
   const tokens = identityTokens(model);
-  if (tokens.length === 0) return () => {};
+  if (tokens.length === 0 && extra.length === 0) return () => {};
   const write = () => Promise.all(tokens.map(async (t) => writeFileSync(t.file, await githubIdToken(t.audience), { mode: 0o600 })));
   await write();
-  const timer = setInterval(() => write().catch((e) => console.error(String(e))), OIDC_REFRESH_MS);
+  const tick = async () => {
+    const results = await Promise.allSettled([write(), ...extra.map((fn) => fn())]);
+    for (const r of results) if (r.status === "rejected") console.error(String(r.reason));
+  };
+  const timer = setInterval(() => void tick(), intervalMs);
+  timer.unref();
   return () => clearInterval(timer);
 }
 
+/** writePrivate writes text to file at mode 0600 by way of a sibling temp file, so a concurrent reader never sees a partial token. */
+function writePrivate(file: string, text: string): void {
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, text, { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+const openAIFederated = (): boolean => Boolean(process.env.OPENAI_IDENTITY_PROVIDER_ID && process.env.OPENAI_SERVICE_ACCOUNT_ID && canRequestIdToken());
+
 /** openAIAccessToken exchanges the job's GitHub OIDC token for a short-lived OpenAI access token, or returns undefined when OpenAI federation is not configured. */
 export async function openAIAccessToken(tokenUrl = OPENAI_TOKEN_URL): Promise<string | undefined> {
-  const provider = process.env.OPENAI_IDENTITY_PROVIDER_ID;
-  const account = process.env.OPENAI_SERVICE_ACCOUNT_ID;
-  if (!provider || !account || !canRequestIdToken()) return undefined;
+  if (!openAIFederated()) return undefined;
   const res = await fetch(tokenUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -287,13 +304,77 @@ export async function openAIAccessToken(tokenUrl = OPENAI_TOKEN_URL): Promise<st
       grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
       subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
       subject_token: await githubIdToken(OPENAI_AUDIENCE),
-      identity_provider_id: provider,
-      service_account_id: account,
+      identity_provider_id: process.env.OPENAI_IDENTITY_PROVIDER_ID,
+      service_account_id: process.env.OPENAI_SERVICE_ACCOUNT_ID,
     }),
     signal: AbortSignal.timeout(OIDC_REQUEST_MS),
   });
   if (!res.ok) throw new Error(`the OpenAI token exchange failed with ${res.status}: ${(await res.text()).slice(0, 300)}`);
   return ((await res.json()) as { access_token: string }).access_token;
+}
+
+interface OpenAIToken {
+  token: string;
+  file: string;
+  socket: string;
+  refresh(): Promise<string>;
+  close(): void;
+}
+
+/** startOpenAIToken exchanges an initial OpenAI access token into a 0600 file and opens a local socket pi can POST to for an on-demand refresh after a 401 token_expired. */
+async function startOpenAIToken(held: string[], tokenUrl = OPENAI_TOKEN_URL): Promise<OpenAIToken | undefined> {
+  if (!openAIFederated()) return undefined;
+  const dir = mkdtempSync(path.join(tmpdir(), "seidroid-openai-"));
+  const file = path.join(dir, "token");
+  const socket = path.join(dir, "refresh.sock");
+  let closed = false;
+  let inflight: Promise<string> | undefined;
+  const refresh = async (): Promise<string> => {
+    if (inflight) return inflight;
+    inflight = (async () => {
+      const next = await openAIAccessToken(tokenUrl);
+      if (typeof next !== "string" || !next.trim()) throw new Error("OpenAI token exchange returned an empty access_token");
+      held.push(next);
+      if (!closed) writePrivate(file, next);
+      return next;
+    })().finally(() => {
+      inflight = undefined;
+    });
+    return inflight;
+  };
+  let server: ReturnType<typeof createServer> | undefined;
+  const cleanup = () => {
+    closed = true;
+    server?.close();
+    server?.closeAllConnections?.();
+    rmSync(dir, { recursive: true, force: true });
+  };
+  try {
+    const token = await refresh();
+    server = createServer((req, res) => {
+      req.resume();
+      if (req.method !== "POST") return res.writeHead(405).end();
+      refresh().then(
+        () => res.writeHead(204).end(),
+        (e) => {
+          console.error(String(e));
+          res.writeHead(502).end();
+        },
+      );
+    });
+    server.unref();
+    await new Promise<void>((resolve, reject) => {
+      server!.once("error", reject);
+      server!.listen(socket, () => {
+        server!.off("error", reject);
+        resolve();
+      });
+    });
+    return { token, file, socket, refresh, close: cleanup };
+  } catch (e) {
+    cleanup();
+    throw e;
+  }
 }
 
 function promptFor(role: Role, request: unknown, sessionDir?: string): string {
@@ -305,7 +386,7 @@ function promptFor(role: Role, request: unknown, sessionDir?: string): string {
 /** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus the diff a scout's reading is counted on and an amazon-bedrock model's AWS federation. */
 export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string; diff?: string }): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, SEIDROID_THINKING: o.thinking, ...(o.diff ? { SEIDROID_DIFF: o.diff } : {}), ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
-  for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV]) delete env[k];
+  for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV, "SEIDROID_OPENAI_TOKEN_FILE", "SEIDROID_OPENAI_REFRESH_SOCKET"]) delete env[k];
   if (!o.model.startsWith(BEDROCK)) return env;
   const bedrock = bedrockFederation();
   if (!bedrock) throw new Error(NO_BEDROCK_FEDERATION);
@@ -314,7 +395,7 @@ export function modelEnv(o: { role: Role; model: string; thinking: string; submi
 }
 
 /** run drives one pi conversation, through cli in place of pi when set, and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
-export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; transcript?: boolean; cli?: string }): Promise<void> {
+export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; transcript?: boolean; cli?: string; openAITokenUrl?: string; refreshMs?: number }): Promise<void> {
   mkdirSync(o.outDir, { recursive: true });
   const submission = path.join(o.outDir, "submission.json");
   rmSync(submission, { force: true });
@@ -323,8 +404,8 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   mkdirSync(recordDir);
   const prompt = promptFor(o.role, o.request, o.sessionDir);
   let env: NodeJS.ProcessEnv = {};
-  const literals = () => [...WITHHELD_ENV, "OPENAI_API_KEY"].flatMap((k) => [process.env[k] ?? "", env[k] ?? ""]);
-  writeFileSync(path.join(recordDir, "request.json"), keep(JSON.stringify(o.request), literals()));
+  const held = [...WITHHELD_ENV, "OPENAI_API_KEY"].map((k) => process.env[k] ?? "");
+  writeFileSync(path.join(recordDir, "request.json"), keep(JSON.stringify(o.request), held));
 
   const started = Date.now();
   const stats = emptyStats();
@@ -332,24 +413,29 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
     writeFileSync(path.join(o.outDir, "run.json"), JSON.stringify({ role: o.role, model: o.model, thinking: o.thinking, submitted, exitCode, durationMs: Date.now() - started, promptSha256: sha256(prompt), ...stats }));
 
   let stopRefresh: () => void;
+  let openAI: OpenAIToken | undefined;
   try {
     const diff = o.role === "scout" ? ((o.request as ScoutRequest).since ? SINCE : DIFF) : undefined;
     env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home, diff });
-    if (o.model.startsWith("openai/")) {
-      const token = await openAIAccessToken();
-      if (token) env.OPENAI_API_KEY = token;
+    if (o.model.startsWith(OPENAI)) {
+      openAI = await startOpenAIToken(held, o.openAITokenUrl);
+      if (openAI) {
+        env.OPENAI_API_KEY = openAI.token;
+        env.SEIDROID_OPENAI_TOKEN_FILE = openAI.file;
+        env.SEIDROID_OPENAI_REFRESH_SOCKET = openAI.socket;
+      }
     }
     if (o.model.startsWith(VERTEX)) {
       const vertex = vertexFederation();
       if (!vertex) throw new Error(NO_VERTEX_FEDERATION);
       writeVertexCredentials(vertex);
     }
-    stopRefresh = await keepIdentityTokensFresh(o.model);
+    stopRefresh = await keepIdentityTokensFresh(o.model, openAI ? [openAI.refresh] : [], o.refreshMs);
   } catch (e) {
+    openAI?.close();
     stats.error = `no model credential: ${e instanceof Error ? e.message : String(e)}`;
     return record(null, false);
   }
-  const held = literals();
   const transcript = transcriber(o.transcript ? path.join(recordDir, "transcript.jsonl") : undefined, held);
   const child = spawn(process.execPath, [o.cli ?? PI, ...piArgs(o.role, o.model, o.thinking, o.sessionDir, o.home !== undefined)], { env, stdio: ["pipe", "pipe", "inherit"] });
   const timer = setTimeout(() => {
@@ -370,6 +456,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
   clearTimeout(timer);
   stopRefresh();
+  openAI?.close();
   tally(stats, pending);
   transcript.write(pending);
   transcript.close();
