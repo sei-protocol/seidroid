@@ -725,16 +725,7 @@ async function review(o: Record<string, string>): Promise<void> {
   process.chdir(work);
   const transcript = keepsTranscripts(o);
 
-  let ticket = o.ticket || process.env.SEIDROID_TICKET || undefined;
-  if (!ticket && process.env.GITHUB_EVENT_NAME === "workflow_dispatch" && process.env.GITHUB_EVENT_PATH) {
-    try {
-      const ev = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-      if (typeof ev?.inputs?.ticket === "string" && ev.inputs.ticket.trim()) ticket = ev.inputs.ticket.trim();
-    } catch {
-      // ignore malformed event payload
-    }
-  }
-  if (ticket && process.env.GITHUB_ACTIONS === "true") process.stdout.write(`::add-mask::${ticket}\n`);
+  const ticket = readTicket(o);
   const sessionDir = o["session-dir"] || undefined;
   const of = { pr, comment: Number(o.comment) || 0, shadow: o.shadow !== "false", ...(ticket ? { ticket } : {}) };
   const session = sessionDir ? await loadSession(o.service, of, sessionDir) : "off";
@@ -968,10 +959,25 @@ function cache(o: Record<string, string>): void {
   );
 }
 
+/** readTicket reads a signed ticket from CLI flags, env, or the workflow_dispatch event payload and masks it in Actions logs. */
+function readTicket(o: Record<string, string>): string | undefined {
+  let ticket = o.ticket || process.env.SEIDROID_TICKET || undefined;
+  if (!ticket && process.env.GITHUB_EVENT_NAME === "workflow_dispatch" && process.env.GITHUB_EVENT_PATH) {
+    try {
+      const ev = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+      if (typeof ev?.inputs?.ticket === "string" && ev.inputs.ticket.trim()) ticket = ev.inputs.ticket.trim();
+    } catch {
+      // ignore malformed event payload
+    }
+  }
+  if (ticket && process.env.GITHUB_ACTIONS === "true") process.stdout.write(`::add-mask::${ticket}\n`);
+  return ticket;
+}
+
 /** localFetch fetches the signed local review patch and read-only checkout token from the service and verifies the patch hash. */
 async function localFetch(o: Record<string, string>): Promise<void> {
-  const ticket = o.ticket || process.env.SEIDROID_TICKET;
-  if (!ticket) throw new Error("SEIDROID_TICKET is required");
+  const ticket = readTicket(o);
+  if (!ticket) throw new Error("signed local review ticket is required");
   const out = path.resolve(o.out);
   mkdirSync(out, { recursive: true, mode: 0o700 });
   const got = await service(o.service, "/local/patch", { ticket }) as {
@@ -1004,8 +1010,8 @@ async function localFetch(o: Record<string, string>): Promise<void> {
 /** localReview applies the fetched patch, runs scouts and Opus inside bwrap, and reports only the verdict to POST /local/result. */
 async function localReview(o: Record<string, string>): Promise<void> {
   const started = Date.now();
-  const ticket = o.ticket || process.env.SEIDROID_TICKET;
-  if (!ticket) throw new Error("SEIDROID_TICKET is required");
+  const ticket = readTicket(o);
+  if (!ticket) throw new Error("signed local review ticket is required");
   const meta = JSON.parse(readFileSync(path.resolve(o.meta), "utf8")) as {
     id: string;
     repo: string;
@@ -1126,8 +1132,8 @@ async function main(): Promise<void> {
   if (positionals[0] === "local-fetch") return localFetch(o);
   if (positionals[0] === "local-review") return localReview(o);
   if (positionals[0] === "local-fail") {
-    const ticket = o.ticket || process.env.SEIDROID_TICKET;
-    if (!ticket) throw new Error("SEIDROID_TICKET is required");
+    const ticket = readTicket(o);
+    if (!ticket) throw new Error("signed local review ticket is required");
     await service(o.service, "/local/result", { ticket, outcome: { failure: o.state || "runner failed before review" }, runs: [], durationMs: 0 });
     return;
   }

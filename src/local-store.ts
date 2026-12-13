@@ -5,8 +5,8 @@ import type { Conclusion, Decision, Finding, PreExisting } from "./verdict.ts";
 /** MAX_LOCAL_PATCH caps raw patch size at 4 MiB before base64 encoding. */
 export const MAX_LOCAL_PATCH = 4 << 20;
 
-/** LOCAL_JOB_TTL_MS is how long a local review job stays readable before expiring (2 hours). */
-export const LOCAL_JOB_TTL_MS = 2 * 60 * 60_000;
+/** LOCAL_JOB_TTL_MS is how long a local review job stays readable before expiring (3 hours, matching ticket TTL). */
+export const LOCAL_JOB_TTL_MS = 3 * 60 * 60_000;
 
 export interface LocalReviewResult {
   decision: Decision;
@@ -30,6 +30,7 @@ export interface LocalJob {
   requester: string;
   ask?: string;
   status: "queued" | "running" | "completed" | "failed";
+  claimedRun?: string;
   runUrl?: string;
   result?: LocalReviewResult;
   error?: string;

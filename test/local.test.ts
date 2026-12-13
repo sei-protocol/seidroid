@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -232,6 +232,9 @@ test("POST /local, GET /local, POST /local/patch, and POST /local/result enforce
       if (method === "GET" && p.startsWith("/repos/sei-protocol/seidroid/commits/")) {
         return { status: 404, data: {} as T };
       }
+      if (method === "GET" && p === "/repos/sei-protocol/seidroid") {
+        return { status: 200, data: { default_branch: "main", full_name: "sei-protocol/seidroid" } as T };
+      }
       if (method === "GET" && p === "/repos/sei-protocol/platform") {
         return { status: 200, data: { default_branch: "main" } as T };
       }
@@ -354,16 +357,30 @@ test("POST /local, GET /local, POST /local/patch, and POST /local/result enforce
   // Non-default branch rejected
   assert.equal((await call(serve, "POST", "/local/patch", { token: mintOidc({ ref: "refs/heads/feature" }), body: { ticket: ticket1 } })).status, 403);
 
-  // Valid runner fetches patch + read-only checkout token
-  const fetched = await call(serve, "POST", "/local/patch", { token: mintOidc(), body: { ticket: ticket1 } });
+  // Unbound ticket is rejected on /local/result before /local/patch binds it
+  assert.equal((await call(serve, "POST", "/local/result", { token: mintOidc({ run_id: "700", run_attempt: "1" }), body: { ticket: ticket1, outcome: { failure: "x" } } })).status, 403);
+
+  // Valid runner fetches patch + read-only checkout token and binds ticket1 to run 700:1
+  const fetched = await call(serve, "POST", "/local/patch", { token: mintOidc({ run_id: "700", run_attempt: "1" }), body: { ticket: ticket1 } });
   assert.equal(fetched.status, 200);
   assert.equal(fetched.body.checkoutToken, "ghs_readonly_scoped");
   assert.equal(fetched.body.ask, "check auth");
   assert.equal(fetched.body.patch, patchB64);
 
-  // Runner posts verdict to /local/result
-  const reported = await call(serve, "POST", "/local/result", {
-    token: mintOidc(),
+  // A different run_id or run_attempt replaying ticket1 is rejected on /local/patch and /local/result
+  for (const replay of [{ run_id: "700", run_attempt: "2" }, { run_id: "701", run_attempt: "1" }]) {
+    assert.equal((await call(serve, "POST", "/local/patch", { token: mintOidc(replay), body: { ticket: ticket1 } })).status, 403);
+    assert.equal((await call(serve, "POST", "/local/result", { token: mintOidc(replay), body: { ticket: ticket1, outcome: { failure: "x" } } })).status, 403);
+  }
+
+  // Fresh handler instance (service restart) still rejects replay via persisted LocalJob.claimedRun
+  const restarted = handler(cfg, deps);
+  assert.equal((await call(restarted, "POST", "/local/patch", { token: mintOidc({ run_id: "702", run_attempt: "1" }), body: { ticket: ticket1 } })).status, 403);
+  assert.equal((await call(restarted, "POST", "/local/result", { token: mintOidc({ run_id: "702", run_attempt: "1" }), body: { ticket: ticket1, outcome: { failure: "x" } } })).status, 403);
+
+  // Original bound runner posts verdict to /local/result
+  const reported = await call(restarted, "POST", "/local/result", {
+    token: mintOidc({ run_id: "700", run_attempt: "1" }),
     body: {
       ticket: ticket1,
       durationMs: 12345,
@@ -394,8 +411,12 @@ test("POST /local, GET /local, POST /local/patch, and POST /local/result enforce
   assert.equal(done.body.result.findings.length, 1);
 
   // Separate Prometheus metrics labels (mode="local", trigger="local")
-  const metricsRes = await call(serve, "GET", "/metrics");
+  const metricsRes = await call(restarted, "GET", "/metrics");
   assert.match(metricsRes.body, /seidroid_reviews_total\{[^}]*mode="local"[^}]*trigger="local"/);
+
+  // Reusable local-review workflow must not expose the ticket in step env
+  const localYml = readFileSync(new URL("../.github/workflows/local-review.yml", import.meta.url), "utf8");
+  assert.doesNotMatch(localYml, /SEIDROID_TICKET\s*:/);
 });
 
 test("CLI seidroid review --local polls by default, supports --no-wait and --json, and maps exit codes", async () => {

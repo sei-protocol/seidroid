@@ -753,16 +753,18 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
 
       const gh = await deps.github(owner, repo);
       if (!(await member(gh, login))) throw new HttpError(403, `${login} is not an active member of ${cfg.team}`, "team");
+      const targetInfo = await gh.rest<{ full_name?: string }>("GET", `/repos/${owner}/${repo}`);
+      const canonicalRepo = (targetInfo.status === 200 && targetInfo.data?.full_name) ? targetInfo.data.full_name : body.repo;
       const baseCommit = await gh.rest<{ sha: string }>("GET", `/repos/${owner}/${repo}/commits/${body.base}`);
-      if (baseCommit.status === 404) throw new HttpError(400, `base commit ${body.base} does not exist on ${body.repo}`);
-      if (baseCommit.status !== 200) throw new Error(`could not verify base commit ${body.base} on ${body.repo}: ${baseCommit.status}`);
+      if (baseCommit.status === 404) throw new HttpError(400, `base commit ${body.base} does not exist on ${canonicalRepo}`);
+      if (baseCommit.status !== 200) throw new Error(`could not verify base commit ${body.base} on ${canonicalRepo}: ${baseCommit.status}`);
 
       const id = randomUUID();
       const patchSha256 = createHash("sha256").update(patchBytes).digest("hex");
       const deepKey = `local:${id}`;
       let effectiveTier: Tier = tier;
       let deepCapped = false;
-      if (tier === "deep" && !admitDeepKey(body.repo, deepKey)) {
+      if (tier === "deep" && !admitDeepKey(canonicalRepo, deepKey)) {
         effectiveTier = "standard";
         deepCapped = true;
         m.refusals.inc({ route: "POST /local", reason: "deep_cap" });
@@ -772,7 +774,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const createdAt = now();
       const job: LocalJob = {
         id,
-        repo: body.repo,
+        repo: canonicalRepo,
         base: body.base,
         patchSha256,
         tier: effectiveTier,
@@ -786,7 +788,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       await deps.localStore.putJob(job);
 
       const ticket = deps.tickets.signLocal(
-        { id, repo: body.repo, base: body.base, patchSha256, tier: effectiveTier, deepCapped, requester: login },
+        { id, repo: canonicalRepo, base: body.base, patchSha256, tier: effectiveTier, deepCapped, requester: login },
         { ttlSeconds: cfg.ticketTtlSeconds, nowSeconds: Math.floor(createdAt / 1000) },
       );
       const [rOwner, rRepo] = cfg.localRunnerRepo.split("/") as [string, string];
@@ -799,7 +801,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
         { ref: runnerInfo.default_branch, inputs: { id, ticket }, return_run_details: true },
       );
       if (dispatched.status !== 200 && dispatched.status !== 204) {
-        if (effectiveTier === "deep") releaseDeepKey(body.repo, deepKey);
+        if (effectiveTier === "deep") releaseDeepKey(canonicalRepo, deepKey);
         await deps.localStore.deletePatch(id);
         await deps.localStore.putJob({ ...job, status: "failed", error: `dispatch failed (${dispatched.status})`, updatedAt: now() });
         if (dispatched.status === 403) {
@@ -816,7 +818,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       return {
         id,
         status: "queued",
-        repo: body.repo,
+        repo: canonicalRepo,
         base: body.base,
         tier: effectiveTier,
         requester: login,
@@ -854,6 +856,12 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const { claims, ticket, targetOwner, targetRepo } = await authorizeLocalRunner(req, body.ticket);
       const job = await deps.localStore!.getJob(ticket.id);
       if (!job) throw new HttpError(404, `local review ${ticket.id} not found`);
+      const runKey = `${claims.run_id}:${claims.run_attempt}`;
+      const existingClaim = job.claimedRun ?? claimedTickets.get(`local:${ticket.id}`)?.run;
+      if (existingClaim && existingClaim !== runKey) {
+        throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
+      }
+      claimedTickets.set(`local:${ticket.id}`, { run: runKey, exp: ticket.exp });
       const patch = await deps.localStore!.getPatch(ticket.id);
       if (!patch) throw new HttpError(404, `patch for local review ${ticket.id} not found`);
       const actualHash = createHash("sha256").update(patch).digest("hex");
@@ -863,7 +871,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (!deps.readOnlyToken) throw new HttpError(501, "read-only checkout tokens are not configured");
       const checkoutToken = await deps.readOnlyToken(targetOwner, targetRepo);
       const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
-      await deps.localStore!.putJob({ ...job, status: "running", runUrl, updatedAt: now() });
+      await deps.localStore!.putJob({ ...job, claimedRun: runKey, status: "running", runUrl, updatedAt: now() });
       return {
         id: ticket.id,
         repo: ticket.repo,
@@ -882,6 +890,14 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const { claims, ticket, targetGh, targetOwner, targetRepo } = await authorizeLocalRunner(req, body.ticket);
       const job = await deps.localStore!.getJob(ticket.id);
       if (!job) throw new HttpError(404, `local review ${ticket.id} not found`);
+      const runKey = `${claims.run_id}:${claims.run_attempt}`;
+      const existingClaim = job.claimedRun ?? claimedTickets.get(`local:${ticket.id}`)?.run;
+      if (!existingClaim) {
+        throw new HttpError(403, "ticket has not been admitted at /local/patch", "ticket_unbound");
+      }
+      if (existingClaim !== runKey) {
+        throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
+      }
       try {
         const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
         const durationSeconds = seconds(body.durationMs);

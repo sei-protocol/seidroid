@@ -93,7 +93,6 @@ jobs:
         id: fetch
         env:
           SERVICE: ${{ inputs.service-url }}
-          SEIDROID_TICKET: ${{ inputs.ticket }}
         run: node .seidroid/src/job.ts local-fetch --service "$SERVICE" --out "$RUNNER_TEMP/seidroid-local"
       - name: Check out target repository at base commit
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -123,7 +122,6 @@ jobs:
           AWS_BEDROCK_ROLE_ARN: ${{ vars.PLATFORM_CODE_AGENT_AWS_BEDROCK_ROLE_ARN }}
           AWS_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/aws-identity-token
           SERVICE: ${{ inputs.service-url }}
-          SEIDROID_TICKET: ${{ inputs.ticket }}
           REVIEW_MODEL: ${{ inputs.review-model }}
           SCOUT_MODELS: ${{ inputs.scout-models }}
           THINKING: ${{ inputs.thinking }}
@@ -141,7 +139,6 @@ jobs:
         if: failure() && steps.fetch.outcome == 'success' && steps.review.outcome == 'skipped'
         env:
           SERVICE: ${{ inputs.service-url }}
-          SEIDROID_TICKET: ${{ inputs.ticket }}
         run: node .seidroid/src/job.ts local-fail --service "$SERVICE" --state "failed to check out target repository at base commit"
       - name: Clean temporary files
         if: always()
