@@ -3,15 +3,10 @@ import { DIFF, SINCE, type ScoutFinding, type ScoutReading } from "./prompt.ts";
 import { prose } from "./prose.ts";
 import { MAX_DETAIL, MAX_FIELD } from "./history.ts";
 import { clip, oneLine } from "./text.ts";
-import type { ReviewSubmission } from "./verdict.ts";
 
 export const ScoutSubmission = Type.Object(
   {
     read: Type.Integer({ minimum: 0, description: "How many changed lines of the diff the read tool showed the scout, counted by seidroid." }),
-    inert: Type.Boolean({
-      description:
-        "True only when every changed line is a comment no tool reads, documentation prose or whitespace. When in doubt, false.",
-    }),
     findings: Type.Array(
       Type.Object(
         {
@@ -69,9 +64,6 @@ export function scoutPrompt(req: ScoutRequest): string {
 export const crossCheck = (i: number, n: number): string =>
   n === 1 ? "the cross-check" : `cross-check ${i < 26 ? String.fromCharCode(65 + i) : i + 1}`;
 
-/** crossChecks names all n scouts together, as they settle a pull request. */
-export const crossChecks = (n: number): string => (n === 1 ? "the cross-check" : n === 2 ? "both cross-checks" : `all ${n} cross-checks`);
-
 /** THINKING_LEVELS are the thinking levels pi takes. */
 export const THINKING_LEVELS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -100,28 +92,8 @@ export function scoutModel(entry: string, thinking: string): ScoutModel {
  * The reason stays in run.json: a provider's error can name the model.
  */
 export function readingOf(name: string, got: ScoutSubmission | string): ScoutReading {
-  if (typeof got === "string" && got.startsWith("timed out")) return { name, note: "it was cut off for time before it finished its reading", read: 0, inert: false, findings: [] };
-  if (typeof got === "string") return { name, note: "it did not finish its reading", read: 0, inert: false, findings: [] };
-  if (got.read <= 0) return { name, note: "it could not read the diff", read: 0, inert: false, findings: [] };
-  return { name, note: "", read: got.read, inert: got.inert, findings: got.findings };
-}
-
-/** MIN_SETTLING_SCOUTS is the fewest scouts that may approve an inert diff without a review turn. */
-export const MIN_SETTLING_SCOUTS = 2;
-
-/**
- * settleByScouts approves without a review turn when every scout (and at least
- * MIN_SETTLING_SCOUTS of them) read the whole diff, found nothing and called it inert;
- * otherwise it returns undefined.
- */
-export function settleByScouts(scouts: readonly ScoutReading[], diffLines: number): ReviewSubmission | undefined {
-  const clean = (s: ScoutReading) => s.note === "" && s.read >= diffLines && s.inert && s.findings.length === 0;
-  if (diffLines <= 0 || scouts.length < MIN_SETTLING_SCOUTS || !scouts.every(clean)) {
-    return undefined;
-  }
-  return {
-    read: Math.min(...scouts.map((s) => s.read)),
-    decision: "approve",
-    summary: prose("settled", { scouts: crossChecks(scouts.length) }),
-  };
+  if (typeof got === "string" && got.startsWith("timed out")) return { name, note: "it was cut off for time before it finished its reading", read: 0, findings: [] };
+  if (typeof got === "string") return { name, note: "it did not finish its reading", read: 0, findings: [] };
+  if (got.read <= 0) return { name, note: "it could not read the diff", read: 0, findings: [] };
+  return { name, note: "", read: got.read, findings: got.findings };
 }

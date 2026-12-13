@@ -32,10 +32,8 @@ as in `google-vertex/gemini-4-neon:medium`. Only a last `:` part that is a pi th
 as one, since model ids such as Bedrock's `...-v1:0` hold `:` too, and a last part of letters that
 is no level fails the job. Each scout may read for `scout-timeout-minutes`, 10 by default and never
 more than the review may take; one still reading then is stopped, and the review goes on with the
-others, saying that cross-check was cut off for time. When every scout — and at least two of
-them — reads the whole diff, finds nothing and reports every changed line inert, they settle the
-pull request without a review turn; with fewer scouts, the review always runs. Each scout's
-`run.json` records its thinking level and, when it was cut off, that it timed out.
+others, saying that cross-check was cut off for time. Each scout's `run.json` records its thinking
+level and, when it was cut off, that it timed out.
 
 ## The review's shell
 

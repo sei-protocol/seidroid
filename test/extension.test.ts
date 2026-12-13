@@ -128,15 +128,15 @@ test("a scout's submission carries the changed lines of the diff the read tool s
   await read({ path: "since.diff", offset: 8 }, { isError: true });
   await read({ path: "pr.diff" });
   await result({ toolName: "grep", isError: false, input: { path: "since.diff" } });
-  assert.deepEqual(await submit({ read: 99, inert: false, findings: [] }), { read: 2, inert: false, findings: [] });
+  assert.deepEqual(await submit({ read: 99, findings: [] }), { read: 2, findings: [] });
   await read({ path: "since.diff", offset: 8 });
-  assert.equal((await submit({ inert: false, findings: [] })).read, 3);
+  assert.equal((await submit({ findings: [] })).read, 3);
 });
 
 test("a scout reads a file's mode change by reading its header, and never a binary change", async () => {
   const { read, submit } = scoutOn({ "since.diff": "diff --git a/x b/x\nold mode 100644\nnew mode 100755\ndiff --git a/z b/z\nBinary files a/z and b/z differ\n" });
   await read({ path: "since.diff", limit: 2 });
-  assert.equal((await submit({ inert: false, findings: [] })).read, 1);
+  assert.equal((await submit({ findings: [] })).read, 1);
   await read({ path: "since.diff" });
-  assert.equal((await submit({ inert: false, findings: [] })).read, 2);
+  assert.equal((await submit({ findings: [] })).read, 2);
 });

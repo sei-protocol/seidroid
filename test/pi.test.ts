@@ -80,7 +80,7 @@ const chunk = (delta: object, finish_reason: string | null) => `data: ${JSON.str
 const sse = (res: ServerResponse, ...chunks: string[]) => res.writeHead(200, { "content-type": "text/event-stream" }).end(`${chunks.join("")}data: [DONE]\n\n`);
 const cutOff = (res: ServerResponse) => sse(res, chunk({ content: "Still reading" }, null), chunk({}, "length"));
 const submits = (res: ServerResponse) =>
-  sse(res, chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "submit_findings", arguments: JSON.stringify({ inert: false, findings: [] }) } }] }, null), chunk({}, "tool_calls"));
+  sse(res, chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "submit_findings", arguments: JSON.stringify({ findings: [] }) } }] }, null), chunk({}, "tool_calls"));
 const reads = (offset: number, limit: number) => (res: ServerResponse) =>
   sse(res, chunk({ tool_calls: [{ index: 0, id: `read_${offset}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path: "pr.diff", offset, limit }) } }] }, null), chunk({}, "tool_calls"));
 const throttled = (res: ServerResponse) => res.writeHead(429, { "content-type": "application/json" }).end('{"error":{"message":"Resource exhausted","code":429}}');
@@ -140,6 +140,6 @@ test("run.json carries no error for a request pi retried before the scout submit
 
 test("a scout's submission carries the changed lines pi's read tool showed it", async () => {
   const { submission } = await runAgainst("scout", [reads(1, 2), reads(4, 9), submits]);
-  assert.deepEqual(submission, { inert: false, findings: [], read: 2 });
+  assert.deepEqual(submission, { findings: [], read: 2 });
   assert.equal((await runAgainst("scout", [submits])).submission?.read, 0);
 });

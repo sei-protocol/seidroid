@@ -90,8 +90,7 @@ on:
           runs only where the PLATFORM_CODE_AGENT_GCP_* variables configure GCP workload identity federation,
           and an amazon-bedrock scout only where PLATFORM_CODE_AGENT_AWS_BEDROCK_ROLE_ARN names the IAM role
           it assumes; either is skipped with a notice elsewhere. A model may end in `:<level>`, such as
-          google-vertex/gemini-4-neon:medium, to read at that thinking level rather than at thinking. At least
-          two scouts are needed to settle an inert diff without a review turn.
+          google-vertex/gemini-4-neon:medium, to read at that thinking level rather than at thinking.
         type: string
         default: openai/gpt-6.1-terra
       thinking:

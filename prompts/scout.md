@@ -34,12 +34,3 @@ point at is not a finding.
 Finish by calling submit_findings once, with one entry per observation.
 Severity is high, medium or low. Report no decision — merging these into a
 verdict is not your job.
-
-inert is true only when every changed line is a comment, documentation prose
-(Markdown, plain text) or whitespace, so that nothing a machine executes, parses
-or renders into configuration changed. A doc comment on code counts as inert; a
-changed string literal, test, workflow, manifest, dependency pin or image tag
-does not, and neither does a comment a tool reads, such as a build constraint, a
-//go: or //nolint directive, a pragma or a shebang. When in doubt, false. A true
-with no findings can settle the pull request without a review turn, so it is a
-claim about every line.

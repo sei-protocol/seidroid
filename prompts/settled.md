@@ -1,1 +1,0 @@
-Settled by {{scouts}} without a review turn: the whole diff was read, nothing was found, and every changed line was reported inert — comments, documentation or whitespace only, with no executable surface changed.
