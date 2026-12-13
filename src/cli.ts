@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { formatLocalReview, localExitCode, runLocalReview, type LocalReviewOptions, type LocalReviewResponse } from "./local.ts";
 import { formatTriggerResult, parsePrArg, triggerExitCode, triggerReview, type TriggerOptions, type TriggerResult } from "./trigger.ts";
 
 export interface CliIO {
@@ -9,18 +10,27 @@ export interface CliIO {
 
 export interface CliDeps {
   triggerReview?: (opts: TriggerOptions) => Promise<TriggerResult>;
+  runLocalReview?: (opts: LocalReviewOptions) => Promise<LocalReviewResponse>;
 }
 
 const USAGE = `Usage:
+  seidroid review --local [options]
   seidroid review <pr> [options]
 
-Options:
+Local review options (--local):
+  --local                Upload local patch for private CI review and print verdict locally
+  --base <ref>           Base ref for merge-base (default: origin's default branch)
+  --staged               Review only staged changes (requires HEAD to exist on origin)
+  --wait / --no-wait     Wait for the verdict (default: on for --local, off for <pr>)
+
+Pull request options (<pr>):
   <pr>                   Pull request number, owner/repo#pr, or GitHub PR URL
-  --repo <owner/repo>    Repository override (default: inferred from git origin)
   --head <sha>           Require the pull request head to match this commit SHA
+
+Common options:
+  --repo <owner/repo>    Repository override (default: inferred from git origin)
   --deep                 Run deep review tier
   --ask <text>           Focus question or instructions for the review
-  --wait                 Wait for the dispatched workflow run to complete
   --service <url>        Seidroid service URL (default: $SEIDROID_SERVICE_URL)
   --json                 Write structured JSON to stdout (progress to stderr)
   -h, --help             Show this help
@@ -45,13 +55,17 @@ export async function runCli(
     parsed = parseArgs({
       args: argv.slice(1),
       allowPositionals: true,
+      allowNegative: true,
       options: {
+        local: { type: "boolean", default: false },
+        base: { type: "string" },
+        staged: { type: "boolean", default: false },
         deep: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         ask: { type: "string" },
         repo: { type: "string" },
         head: { type: "string" },
-        wait: { type: "boolean", default: false },
+        wait: { type: "boolean" },
         service: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -67,8 +81,46 @@ export async function runCli(
     return 0;
   }
 
+  if (values.local) {
+    if (positionals.length > 0) {
+      io.stderr("Error: --local does not take a pull request argument\n");
+      return 1;
+    }
+    if (typeof values.head === "string") {
+      io.stderr("Error: --head cannot be combined with --local\n");
+      return 1;
+    }
+    try {
+      const exec = deps.runLocalReview ?? runLocalReview;
+      const res = await exec({
+        repo: typeof values.repo === "string" ? values.repo : undefined,
+        base: typeof values.base === "string" ? values.base : undefined,
+        staged: Boolean(values.staged),
+        deep: Boolean(values.deep),
+        ask: typeof values.ask === "string" ? values.ask : undefined,
+        wait: values.wait === undefined ? true : Boolean(values.wait),
+        serviceUrl: typeof values.service === "string" ? values.service : undefined,
+        log: (line) => io.stderr(`${line}\n`),
+      });
+      if (values.json) {
+        io.stdout(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        io.stdout(`${formatLocalReview(res)}\n`);
+      }
+      return localExitCode(res);
+    } catch (e) {
+      io.stderr(`Error: ${e instanceof Error ? e.message : String(e)}\n`);
+      return 1;
+    }
+  }
+
+  if (values.staged || typeof values.base === "string") {
+    io.stderr("Error: --base and --staged require --local\n");
+    return 1;
+  }
+
   if (positionals.length !== 1) {
-    io.stderr("Error: seidroid review requires a pull request number or URL\n");
+    io.stderr("Error: seidroid review requires --local or a pull request number or URL\n");
     return 1;
   }
 

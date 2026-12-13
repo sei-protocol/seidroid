@@ -138,7 +138,8 @@
         "deepDailyCap",
         "audience",
         "compare",
-        "sessions"
+        "sessions",
+        "localRunner"
       ],
       "properties": {
         "team": {
@@ -239,6 +240,29 @@
                   "pattern": "^([a-z]{2}(-[a-z]+)+-[0-9]+)?$"
                 }
               }
+            }
+          }
+        },
+        "localRunner": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repo",
+            "workflow",
+            "reusable"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^([^/\\s]+/[^/\\s]+)?$"
+            },
+            "workflow": {
+              "type": "string",
+              "pattern": "^([^/\\s]+\\.ya?ml)?$"
+            },
+            "reusable": {
+              "type": "string",
+              "pattern": "^([^/\\s]+/[^/\\s]+/\\.github/workflows/[^/\\s]+\\.ya?ml)?$"
             }
           }
         }

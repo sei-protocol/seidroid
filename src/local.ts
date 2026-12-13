@@ -1,0 +1,263 @@
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { MAX_LOCAL_PATCH, type LocalReviewResult } from "./local-store.ts";
+import { DEFAULT_SERVICE_URL, originRepo, resolveGitHubToken } from "./trigger.ts";
+
+export interface LocalPatch {
+  repo: string;
+  base: string;
+  patch: Buffer;
+}
+
+export interface LocalReviewOptions {
+  cwd?: string;
+  repo?: string;
+  base?: string;
+  staged?: boolean;
+  deep?: boolean;
+  ask?: string;
+  wait?: boolean;
+  serviceUrl?: string;
+  token?: string;
+  pollIntervalMs?: number;
+  waitTimeoutMs?: number;
+  maxPatchBytes?: number;
+  log?: (line: string) => void;
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface LocalReviewResponse {
+  id: string;
+  status: "queued" | "running" | "completed" | "failed";
+  repo: string;
+  base: string;
+  tier: "standard" | "deep";
+  deepCapped?: boolean;
+  deepCap?: number;
+  runUrl?: string;
+  result?: LocalReviewResult;
+  error?: string;
+}
+
+const SHA = /^[0-9a-f]{40}$/;
+
+function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Buffer {
+  return execFileSync("git", args, { cwd, env: env ?? process.env, maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+function gitText(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string {
+  return git(cwd, args, env).toString("utf8").trim();
+}
+
+/** resolveOriginDefaultBranch returns the origin default branch ref (e.g. refs/remotes/origin/main) or throws if absent. */
+export function resolveOriginDefaultBranch(cwd: string): string {
+  try {
+    const sym = gitText(cwd, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+    if (sym) {
+      gitText(cwd, ["rev-parse", "--verify", "--quiet", `${sym}^{commit}`]);
+      return sym;
+    }
+  } catch {
+    // Fall through to common default branch names on origin.
+  }
+  for (const candidate of ["refs/remotes/origin/main", "refs/remotes/origin/master"]) {
+    try {
+      gitText(cwd, ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`]);
+      return candidate;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  throw new Error("origin default branch not found; run 'git fetch origin' or pass --base <origin-ref>");
+}
+
+/** isOnOrigin reports whether commit sha is reachable from at least one refs/remotes/origin/* ref. */
+function isOnOrigin(cwd: string, sha: string): boolean {
+  try {
+    const refs = gitText(cwd, ["for-each-ref", "--format=%(refname)", `--contains=${sha}`, "refs/remotes/origin/"]);
+    return refs.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * buildLocalPatch computes the merge base on origin and builds a binary-safe git patch
+ * covering either all local commits + uncommitted + untracked files, or staged changes only (--staged).
+ */
+export function buildLocalPatch(opts: { cwd?: string; repo?: string; base?: string; staged?: boolean; maxPatchBytes?: number } = {}): LocalPatch {
+  const cwd = opts.cwd ?? process.cwd();
+  const maxBytes = opts.maxPatchBytes ?? MAX_LOCAL_PATCH;
+  const repo = opts.repo ?? originRepo(cwd);
+  if (!repo) throw new Error("could not infer repository from git origin; pass --repo owner/repo");
+
+  const headSha = gitText(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  let baseSha: string;
+  let patch: Buffer;
+
+  if (opts.staged) {
+    if (opts.base) {
+      const refSha = gitText(cwd, ["rev-parse", "--verify", `${opts.base}^{commit}`]);
+      if (refSha !== headSha) {
+        throw new Error("--staged only reviews changes staged against HEAD; omit --base or --staged");
+      }
+    }
+    if (!isOnOrigin(cwd, headSha)) {
+      throw new Error("--staged requires HEAD to exist on origin; push local commits or omit --staged to include them");
+    }
+    baseSha = headSha;
+    patch = git(cwd, ["diff", "--cached", "--binary", "--full-index"]);
+  } else {
+    const baseRef = opts.base ?? resolveOriginDefaultBranch(cwd);
+    try {
+      gitText(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]);
+    } catch {
+      throw new Error(`base ref ${baseRef} does not exist locally; run 'git fetch origin'`);
+    }
+    baseSha = gitText(cwd, ["merge-base", baseRef, "HEAD"]);
+    if (!SHA.test(baseSha) || !isOnOrigin(cwd, baseSha)) {
+      throw new Error(`merge base ${baseSha} with ${baseRef} does not exist on origin; run 'git fetch origin'`);
+    }
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "seidroid-patch-"));
+    try {
+      const tmpIndex = path.join(tmpDir, "index");
+      const gitDir = path.resolve(cwd, gitText(cwd, ["rev-parse", "--git-dir"]));
+      const realIndex = path.join(gitDir, "index");
+      const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+      if (existsSync(realIndex)) {
+        copyFileSync(realIndex, tmpIndex);
+      } else {
+        git(cwd, ["read-tree", headSha], env);
+      }
+      git(cwd, ["add", "-A"], env);
+      patch = git(cwd, ["diff", "--cached", "--binary", "--full-index", baseSha], env);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  if (patch.length === 0) {
+    throw new Error(opts.staged ? "no staged changes to review" : "no local changes to review");
+  }
+  if (patch.length > maxBytes) {
+    const mib = (n: number) => `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+    throw new Error(`patch is ${mib(patch.length)}, exceeding the ${mib(maxBytes)} limit; narrow the diff or use --staged`);
+  }
+  return { repo, base: baseSha, patch };
+}
+
+/** runLocalReview submits the local patch to the seidroid service and polls for the verdict (default wait=true). */
+export async function runLocalReview(opts: LocalReviewOptions = {}): Promise<LocalReviewResponse> {
+  const fetchFn = opts.fetch ?? globalThis.fetch;
+  const serviceUrl = (opts.serviceUrl ?? process.env.SEIDROID_SERVICE_URL ?? DEFAULT_SERVICE_URL).replace(/\/+$/, "");
+  const token = opts.token ?? resolveGitHubToken();
+  const wait = opts.wait !== false;
+  const { repo, base, patch } = buildLocalPatch({
+    cwd: opts.cwd,
+    repo: opts.repo,
+    base: opts.base,
+    staged: opts.staged,
+    maxPatchBytes: opts.maxPatchBytes,
+  });
+
+  opts.log?.(`Uploading patch (${(patch.length / 1024).toFixed(1)} KiB) for ${repo} @ ${base.slice(0, 12)}...`);
+  const submitRes = await fetchFn(`${serviceUrl}/local`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      repo,
+      base,
+      tier: opts.deep ? "deep" : "standard",
+      ...(opts.ask ? { ask: opts.ask } : {}),
+      patch: patch.toString("base64"),
+    }),
+  });
+  const submitBody = (await submitRes.json().catch(() => ({}))) as LocalReviewResponse & { error?: string };
+  if (!submitRes.ok) {
+    throw new Error(submitBody.error ?? `POST /local failed with HTTP ${submitRes.status}`);
+  }
+  if (submitBody.deepCapped) {
+    opts.log?.(`Note: ${repo} reached its daily deep review limit; downgraded to standard review.`);
+  }
+  opts.log?.(`Local review ${submitBody.id} queued (${submitBody.tier})${submitBody.runUrl ? `: ${submitBody.runUrl}` : ""}`);
+
+  if (!wait) return submitBody;
+
+  const pollMs = opts.pollIntervalMs ?? 5_000;
+  const timeoutMs = opts.waitTimeoutMs ?? 30 * 60_000;
+  const deadline = Date.now() + timeoutMs;
+  let lastStatus = submitBody.status;
+
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    const pollRes = await fetchFn(`${serviceUrl}/local?id=${encodeURIComponent(submitBody.id)}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const pollBody = (await pollRes.json().catch(() => ({}))) as LocalReviewResponse & { error?: string };
+    if (!pollRes.ok) {
+      throw new Error(pollBody.error ?? `GET /local failed with HTTP ${pollRes.status}`);
+    }
+    if (pollBody.status !== lastStatus) {
+      lastStatus = pollBody.status;
+      opts.log?.(`Local review ${pollBody.id}: ${pollBody.status}`);
+    }
+    if (pollBody.status === "completed" || pollBody.status === "failed") {
+      return pollBody;
+    }
+  }
+  throw new Error(`timed out waiting for local review ${submitBody.id} after ${Math.round(timeoutMs / 1000)}s`);
+}
+
+/** formatLocalReview formats a local review response for human terminal output. */
+export function formatLocalReview(res: LocalReviewResponse): string {
+  if (res.status === "queued" || res.status === "running") {
+    return `Local review ${res.id} is ${res.status} (${res.repo} @ ${res.base.slice(0, 12)}, tier: ${res.tier})${res.runUrl ? `\nRun: ${res.runUrl}` : ""}`;
+  }
+  if (res.status === "failed" || !res.result) {
+    return `Local review ${res.id} failed: ${res.error ?? "unknown error"}`;
+  }
+  const r = res.result;
+  const lines: string[] = [];
+  const label = r.decision === "request_changes" ? "REQUEST CHANGES" : r.decision === "approve" ? "APPROVE" : "COMMENT";
+  lines.push(`Verdict: ${label} (${r.tier}${r.deepCapped ? ", downgraded from deep" : ""})`);
+  if (r.summary) lines.push("", r.summary);
+
+  const bySeverity = ["blocker", "suggestion", "nit"] as const;
+  for (const sev of bySeverity) {
+    const items = r.findings.filter((f) => f.severity === sev);
+    if (items.length === 0) continue;
+    lines.push("", `${sev.toUpperCase()}S (${items.length}):`);
+    for (const f of items) {
+      const loc = f.line ? `${f.file}:${f.line}` : f.file;
+      lines.push(`- ${loc} — ${f.detail.replace(/\n/g, "\n  ")}`);
+    }
+  }
+
+  if (r.preExisting.length > 0) {
+    lines.push("", `PRE-EXISTING (${r.preExisting.length}):`);
+    for (const p of r.preExisting) {
+      lines.push(`- [${p.severity}] ${p.body.replace(/\n/g, "\n  ")}`);
+    }
+  }
+
+  const secs = (r.durationMs / 1000).toFixed(1);
+  lines.push("", `Time: ${secs}s | Cost: $${r.cost.toFixed(4)}`);
+  return lines.join("\n");
+}
+
+/** localExitCode maps a local review response to a CLI exit code: 0 clean/queued, 2 blockers, 1 failure. */
+export function localExitCode(res: LocalReviewResponse): number {
+  if (res.status === "failed") return 1;
+  if (res.status === "completed") {
+    if (!res.result) return 1;
+    return res.result.decision === "request_changes" ? 2 : 0;
+  }
+  return 0;
+}
