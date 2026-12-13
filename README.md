@@ -27,7 +27,7 @@ for each review by commenting `@seidroid review`, unless the caller sets
 ## The scouts
 
 Before the review, each model in `scout-models` reads the diff on its own as a cross-check
-(`openai/gpt-6.1-terra` by default). A scout reads at `thinking` unless its entry ends in a level,
+(`openai/gpt-6.2-sol` by default). A scout reads at `thinking` unless its entry ends in a level,
 as in `google-vertex/gemini-4-neon:medium`. Only a last `:` part that is a pi thinking level counts
 as one, since model ids such as Bedrock's `...-v1:0` hold `:` too, and a last part of letters that
 is no level fails the job. Each scout may read for `scout-timeout-minutes`, 10 by default and never
