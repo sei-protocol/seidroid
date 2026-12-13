@@ -147,6 +147,45 @@ on:
         required: true
 ```
 
+## Install the CLI
+
+Tagged releases (`vX.Y.Z`) attach standalone `seidroid` executables (no Node installation required)
+and a `SHA256SUMS` file to the GitHub Release. Replace `VERSION` with a release tag such as
+`v0.5.0`.
+
+Linux (x64 or arm64):
+
+```sh
+VERSION=v0.5.0 ARCH=x64 # or arm64
+curl -fsSLO "https://github.com/sei-protocol/seidroid/releases/download/${VERSION}/seidroid-linux-${ARCH}" \
+  -O "https://github.com/sei-protocol/seidroid/releases/download/${VERSION}/SHA256SUMS" \
+  && grep "seidroid-linux-${ARCH}$" SHA256SUMS | sha256sum -c - \
+  && install -m 0755 "seidroid-linux-${ARCH}" /usr/local/bin/seidroid
+```
+
+macOS (Apple Silicon `arm64` or Intel `x64`):
+
+```sh
+VERSION=v0.5.0 ARCH=arm64 # or x64
+curl -fsSLO "https://github.com/sei-protocol/seidroid/releases/download/${VERSION}/seidroid-darwin-${ARCH}" \
+  -O "https://github.com/sei-protocol/seidroid/releases/download/${VERSION}/SHA256SUMS" \
+  && grep "seidroid-darwin-${ARCH}$" SHA256SUMS | shasum -a 256 -c - \
+  && install -m 0755 "seidroid-darwin-${ARCH}" /usr/local/bin/seidroid
+```
+
+macOS binaries are currently unsigned. If Gatekeeper blocks the downloaded executable, clear the
+quarantine attribute after verifying its checksum:
+
+```sh
+xattr -d com.apple.quarantine /usr/local/bin/seidroid
+```
+
+To build a standalone executable from a local checkout (requires Bun):
+
+```sh
+npm run build:cli
+```
+
 ## Development
 
 Node 24 runs the TypeScript directly, so there is no build step.

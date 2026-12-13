@@ -290,6 +290,7 @@ export async function localReview(opts: LocalReviewOptions = {}): Promise<LocalR
       return !missing;
     });
 
+    const cli = opts.cli ?? (process.env.SEIDROID_LOCAL_CLI || undefined);
     log(`seidroid: reviewing ${target.mode} (${diffLines} changed lines, ${tier} tier, ${sandbox})...`);
     const scoutReadings: ScoutReading[] = await Promise.all(
       availableScouts.map(async ({ model, thinking }, i) => {
@@ -301,7 +302,7 @@ export async function localReview(opts: LocalReviewOptions = {}): Promise<LocalR
           model,
           thinking,
           timeoutMs: scoutTimeoutMs,
-          cli: opts.cli,
+          cli,
           local: true,
         });
         const got = (submitted(dir) as ScoutSubmission | undefined) ?? failed(dir);
@@ -332,7 +333,7 @@ export async function localReview(opts: LocalReviewOptions = {}): Promise<LocalR
       thinking: reviewSpec.thinking,
       timeoutMs,
       home,
-      cli: opts.cli,
+      cli,
       local: true,
     });
 

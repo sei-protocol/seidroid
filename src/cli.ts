@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { isCompiledBinary } from "./embedded.ts";
 import { exitCodeFor, formatLocalResult, localReview, type LocalReviewOptions, type LocalReviewResult } from "./local.ts";
 import type { TriggerOptions, TriggerResult } from "./trigger.ts";
 
@@ -169,6 +170,6 @@ export async function runCli(
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (!isCompiledBinary() && process.argv[1] === fileURLToPath(import.meta.url)) {
   process.exitCode = await runCli(process.argv.slice(2));
 }

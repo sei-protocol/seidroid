@@ -139,3 +139,43 @@ jobs:
             echo "$out"
             exit 1
           fi
+
+  cli:
+    name: Build and publish CLI binaries
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+      - run: npm ci
+      - run: bun scripts/build-cli.ts --all --out-dir dist
+      - run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          PATH=/usr/bin:/bin ./dist/seidroid-linux-x64 --help > /dev/null
+      - if: needs.version.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          assets=(
+            dist/seidroid-linux-x64
+            dist/seidroid-linux-arm64
+            dist/seidroid-darwin-arm64
+            dist/seidroid-darwin-x64
+            dist/SHA256SUMS
+          )
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --title "$TAG" --generate-notes
+          fi

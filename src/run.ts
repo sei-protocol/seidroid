@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { ensureEmbeddedRuntime, isCompiledBinary } from "./embedded.ts";
 import { DIFF, followUpPrompt, reviewPrompt, SINCE, type Request } from "./prompt.ts";
 import { replyPrompt, type ReplyRequest } from "./reply.ts";
 import { scoutPrompt, type ScoutRequest } from "./scout.ts";
@@ -150,11 +151,12 @@ export const submitTool = (role: Role): string => ({ review: "submit_review", sc
 
 /** piArgs is pi's command line: headless, read-only tools (and a sandboxed shell when asked) plus the submit tool, and nothing loaded from the checkout. */
 export function piArgs(role: Role, model: string, thinking: string, sessionDir?: string, shell = false): string[] {
+  const embedded = ensureEmbeddedRuntime();
   return [
     "--mode", "json",
     "--no-context-files", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-themes",
-    "--extension", EXTENSION,
-    "--extension", PLUGIN,
+    "--extension", embedded?.extension ?? EXTENSION,
+    "--extension", embedded?.plugin ?? PLUGIN,
     "--tools", `read,grep,find,ls,${shell ? "bash," : ""}${submitTool(role)}`,
     "--model", model,
     "--thinking", thinking,
@@ -383,7 +385,11 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   }
   const held = literals();
   const transcript = transcriber(o.transcript ? path.join(recordDir, "transcript.jsonl") : undefined, held);
-  const child = spawn(process.execPath, [o.cli ?? PI, ...piArgs(o.role, o.model, o.thinking, o.sessionDir, o.home !== undefined)], { env, stdio: ["pipe", "pipe", "inherit"] });
+  const embedded = ensureEmbeddedRuntime();
+  const childEnv: NodeJS.ProcessEnv = isCompiledBinary()
+    ? { ...env, BUN_BE_BUN: "1", ...(embedded ? { SEIDROID_PROMPTS_DIR: embedded.prompts } : {}) }
+    : env;
+  const child = spawn(process.execPath, [o.cli ?? embedded?.pi ?? PI, ...piArgs(o.role, o.model, o.thinking, o.sessionDir, o.home !== undefined)], { env: childEnv, stdio: ["pipe", "pipe", "inherit"] });
   const timer = setTimeout(() => {
     stats.error = `timed out after ${o.timeoutMs / 1000}s`;
     child.kill("SIGTERM");
@@ -440,4 +446,4 @@ async function main(): Promise<void> {
   });
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) await main();
+if (!isCompiledBinary() && process.argv[1] === fileURLToPath(import.meta.url)) await main();
