@@ -76,6 +76,12 @@ export interface ScoutModel {
   thinking: string;
 }
 
+/** DEFAULT_SCOUTS is the standard review's default scout list, matching review.yml. */
+export const DEFAULT_SCOUTS: readonly ScoutModel[] = [{ model: "openai/gpt-6.2-sol", thinking: "high" }];
+
+/** DEFAULT_REVIEW is the standard review's default model and thinking level, matching review.yml. */
+export const DEFAULT_REVIEW = { model: "anthropic/claude-opus-5-5", thinking: "high" } as const;
+
 /** DEEP_SCOUTS is the fixed scout list for a deep review, not configurable by callers. */
 export const DEEP_SCOUTS: readonly ScoutModel[] = [{ model: "openai/gpt-6.3-astra", thinking: "medium" }];
 

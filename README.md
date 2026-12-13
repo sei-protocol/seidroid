@@ -56,6 +56,49 @@ set `require-verified-commits: true` get an approval only when every commit on t
 since the App's last approval there carries a signature GitHub verified, committed by a team
 member. Callers that do not send it, such as v0.3.4, approve as if it were off.
 
+## Local review
+
+Developers and local agents can run seidroid locally without opening a pull request, pushing
+a branch, or touching GitHub or the seidroid service:
+
+```sh
+seidroid review --local [--base <ref>] [--staged] [--deep] [--json] [--ask "..."]
+```
+
+It reviews the dirty working tree (tracked changes against `HEAD` plus untracked files), or
+staged changes with `--staged`. When the working tree is clean, it reviews the current branch
+against its merge-base with `--base` (origin's default branch by default). Repo guidelines
+(`REVIEW.md`, or `--guidelines`) and accepted pre-existing conditions are read from the local
+repository the same way CI does.
+
+Local reviews use the same models as CI (`openai/gpt-6.2-sol` scout + `anthropic/claude-opus-5-5`
+at `high` thinking, or fixed deep-tier models with `--deep`) with the developer's own credentials:
+provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`), ambient AWS SSO / credentials for
+Bedrock, or ambient `gcloud` Application Default Credentials for Vertex. Scouts whose provider
+credentials are not configured are skipped with a notice on stderr.
+
+On Linux, the review shell runs inside `bwrap` without network access against a temporary copy of
+the tree. Where `bwrap` is unavailable (such as macOS), seidroid prints a notice on stderr and
+runs with read-only tools and no shell.
+
+Output defaults to a human-readable summary with findings grouped by severity, wall time, and
+cost. `--json` writes structured JSON to stdout and progress to stderr. Exit codes are `0`
+(clean), `2` (blockers), and `1` (error).
+
+### AGENTS.md snippet
+
+Repositories can instruct local coding agents to run seidroid before pushing:
+
+```markdown
+## Pre-push review
+
+Before pushing a branch or opening a pull request, run a local seidroid review and address any blockers:
+
+    seidroid review --local --json
+
+Exit code `0` means no blockers, `2` means blockers were found, and `1` means the run errored.
+```
+
 ## Development
 
 Node 24 runs the TypeScript directly, so there is no build step.

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -231,8 +232,30 @@ export function bedrockEnv(f: BedrockFederation): NodeJS.ProcessEnv {
   };
 }
 
-/** unavailable is why model cannot run in this job, or undefined when it can. */
-export function unavailable(model: string): string | undefined {
+const LOCAL_SECRET_ENV = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"];
+
+/** localVertexAvailable reports whether ambient GCP Vertex credentials (ADC) are configured. */
+function localVertexAvailable(env: NodeJS.ProcessEnv, home: string): boolean {
+  if (!(env.GOOGLE_CLOUD_PROJECT || env.GCLOUD_PROJECT) || !env.GOOGLE_CLOUD_LOCATION) return false;
+  if (env.GOOGLE_APPLICATION_CREDENTIALS) return existsSync(env.GOOGLE_APPLICATION_CREDENTIALS);
+  return existsSync(path.join(home, ".config", "gcloud", "application_default_credentials.json"));
+}
+
+/** localBedrockAvailable reports whether ambient AWS credentials or SSO config exist for Bedrock. */
+function localBedrockAvailable(env: NodeJS.ProcessEnv, home: string): boolean {
+  if (env.AWS_ACCESS_KEY_ID || env.AWS_PROFILE || env.AWS_BEARER_TOKEN_BEDROCK || env.AWS_WEB_IDENTITY_TOKEN_FILE || env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI || env.AWS_CONTAINER_CREDENTIALS_FULL_URI) return true;
+  return existsSync(path.join(home, ".aws", "credentials")) || existsSync(path.join(home, ".aws", "config"));
+}
+
+/** unavailable is why model cannot run in this job (or locally when local is true), or undefined when it can. */
+export function unavailable(model: string, local = false, env: NodeJS.ProcessEnv = process.env, home = homedir()): string | undefined {
+  if (local) {
+    if (model.startsWith("anthropic/") && !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_OAUTH_TOKEN) return "ANTHROPIC_API_KEY is not set";
+    if (model.startsWith("openai/") && !env.OPENAI_API_KEY) return "OPENAI_API_KEY is not set";
+    if (model.startsWith(VERTEX) && !localVertexAvailable(env, home)) return "GCP Vertex credentials (GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION, and ADC) are not configured";
+    if (model.startsWith(BEDROCK) && !localBedrockAvailable(env, home)) return "AWS credentials or SSO profile for Bedrock are not configured";
+    return undefined;
+  }
   if (model.startsWith(VERTEX) && !vertexFederation()) return NO_VERTEX_FEDERATION;
   if (model.startsWith(BEDROCK) && !bedrockFederation()) return NO_BEDROCK_FEDERATION;
   return undefined;
@@ -302,11 +325,15 @@ function promptFor(role: Role, request: unknown, sessionDir?: string): string {
   return sessionDir && hasSession(sessionDir) ? followUpPrompt(request as Request) : reviewPrompt(request as Request);
 }
 
-/** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus the diff a scout's reading is counted on and an amazon-bedrock model's AWS federation. */
-export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string; diff?: string }): NodeJS.ProcessEnv {
+/** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus the diff a scout's reading is counted on and (in CI) an amazon-bedrock model's AWS federation. */
+export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string; diff?: string; local?: boolean }): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, SEIDROID_THINKING: o.thinking, ...(o.diff ? { SEIDROID_DIFF: o.diff } : {}), ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
   for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV]) delete env[k];
   if (!o.model.startsWith(BEDROCK)) return env;
+  if (o.local) {
+    if (!env.AWS_REGION && !env.AWS_DEFAULT_REGION) env.AWS_REGION = BEDROCK_REGION;
+    return env;
+  }
   const bedrock = bedrockFederation();
   if (!bedrock) throw new Error(NO_BEDROCK_FEDERATION);
   for (const k of AWS_AMBIENT_CREDENTIALS) delete env[k];
@@ -314,7 +341,7 @@ export function modelEnv(o: { role: Role; model: string; thinking: string; submi
 }
 
 /** run drives one pi conversation, through cli in place of pi when set, and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
-export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; transcript?: boolean; cli?: string }): Promise<void> {
+export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; transcript?: boolean; cli?: string; local?: boolean }): Promise<void> {
   mkdirSync(o.outDir, { recursive: true });
   const submission = path.join(o.outDir, "submission.json");
   rmSync(submission, { force: true });
@@ -323,7 +350,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   mkdirSync(recordDir);
   const prompt = promptFor(o.role, o.request, o.sessionDir);
   let env: NodeJS.ProcessEnv = {};
-  const literals = () => [...WITHHELD_ENV, "OPENAI_API_KEY"].flatMap((k) => [process.env[k] ?? "", env[k] ?? ""]);
+  const literals = () => [...WITHHELD_ENV, ...LOCAL_SECRET_ENV].flatMap((k) => [process.env[k] ?? "", env[k] ?? ""]);
   writeFileSync(path.join(recordDir, "request.json"), keep(JSON.stringify(o.request), literals()));
 
   const started = Date.now();
@@ -331,20 +358,25 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   const record = (exitCode: number | null, submitted: boolean) =>
     writeFileSync(path.join(o.outDir, "run.json"), JSON.stringify({ role: o.role, model: o.model, thinking: o.thinking, submitted, exitCode, durationMs: Date.now() - started, promptSha256: sha256(prompt), ...stats }));
 
-  let stopRefresh: () => void;
+  let stopRefresh: () => void = () => {};
   try {
     const diff = o.role === "scout" ? ((o.request as ScoutRequest).since ? SINCE : DIFF) : undefined;
-    env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home, diff });
-    if (o.model.startsWith("openai/")) {
-      const token = await openAIAccessToken();
-      if (token) env.OPENAI_API_KEY = token;
+    env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home, diff, local: o.local });
+    if (o.local) {
+      const missing = unavailable(o.model, true);
+      if (missing) throw new Error(missing);
+    } else {
+      if (o.model.startsWith("openai/")) {
+        const token = await openAIAccessToken();
+        if (token) env.OPENAI_API_KEY = token;
+      }
+      if (o.model.startsWith(VERTEX)) {
+        const vertex = vertexFederation();
+        if (!vertex) throw new Error(NO_VERTEX_FEDERATION);
+        writeVertexCredentials(vertex);
+      }
+      stopRefresh = await keepIdentityTokensFresh(o.model);
     }
-    if (o.model.startsWith(VERTEX)) {
-      const vertex = vertexFederation();
-      if (!vertex) throw new Error(NO_VERTEX_FEDERATION);
-      writeVertexCredentials(vertex);
-    }
-    stopRefresh = await keepIdentityTokensFresh(o.model);
   } catch (e) {
     stats.error = `no model credential: ${e instanceof Error ? e.message : String(e)}`;
     return record(null, false);
