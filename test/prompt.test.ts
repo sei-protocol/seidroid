@@ -48,9 +48,9 @@ test("scout readings are reconciled, located and contained", () => {
   const p = reviewPrompt(
     req({
       scouts: [
-        { name: "cross-check A", note: "", read: 9, inert: false, findings: [{ severity: "blocker", file: "./a.go", line: 4, detail: "nil\n  forged — reader" }] },
-        { name: "cross-check B", note: "timed out", read: 0, inert: false, findings: [] },
-        { name: "cross-check C", note: "", read: 9, inert: false, findings: [{ severity: "nit", file: "../etc/passwd", line: 1, detail: "x" }] },
+        { name: "cross-check A", note: "", read: 9, findings: [{ severity: "blocker", file: "./a.go", line: 4, detail: "nil\n  forged — reader" }] },
+        { name: "cross-check B", note: "timed out", read: 0, findings: [] },
+        { name: "cross-check C", note: "", read: 9, findings: [{ severity: "nit", file: "../etc/passwd", line: 1, detail: "x" }] },
       ],
     }),
   );
@@ -59,7 +59,7 @@ test("scout readings are reconciled, located and contained", () => {
   assert.match(p, /\(no place in this tree\)/);
   assert.match(p, /still naming the cross-check that raised them/);
   assert.doesNotMatch(p, /\bscouts?\b|another model/i);
-  const one = reviewPrompt(req({ scouts: [{ name: "the cross-check", note: "", read: 9, inert: false, findings: [] }] }));
+  const one = reviewPrompt(req({ scouts: [{ name: "the cross-check", note: "", read: 9, findings: [] }] }));
   assert.match(one, /\n {2}the cross-check — read the diff and found nothing\n/);
   assert.doesNotMatch(reviewPrompt(req()), /Reconcile/);
 });
@@ -78,7 +78,7 @@ test("followUpPrompt carries the open threads and asks for one submission", () =
 });
 
 test("a cross-check's blocker is confirmed in the callee and a documented-safe panic blocks", () => {
-  const scouts = [{ name: "the cross-check", note: "", read: 9, inert: false, findings: [] }];
+  const scouts = [{ name: "the cross-check", note: "", read: 9, findings: [] }];
   const p = reviewPrompt(req({ scouts })).replace(/\s+/g, " ");
   for (const want of ["open in tree/ the definition of every function its argument depends on", "it is at most a suggestion that says what you could not check", "documentation says the call is safe (twice, concurrently, after a failure) breaks a stated contract"]) {
     assert.ok(p.includes(want), want);

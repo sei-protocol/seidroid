@@ -374,7 +374,7 @@ test("changesSince leaves out what the base brought in, and is undefined for a h
 
 test("lastScouted needs a restored session and a well-formed record", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "session-"));
-  const record = { head: "a".repeat(40), base: "b".repeat(40), readings: { m: { read: 3, inert: false, findings: [] } } };
+  const record = { head: "a".repeat(40), base: "b".repeat(40), readings: { m: { read: 3, findings: [] } } };
   writeFileSync(path.join(dir, "scouts.json"), JSON.stringify(record));
   assert.equal(lastScouted(dir), undefined, "no conversation to continue");
   writeFileSync(path.join(dir, "s.jsonl"), "{}\n");
@@ -393,12 +393,11 @@ test("scout keeps a reading at the same thinking level when nothing changed sinc
   const sessionDir = path.join(work, "session");
   mkdirSync(sessionDir);
   writeFileSync(path.join(sessionDir, "s.jsonl"), "{}\n");
-  const reading = { read: 2, inert: false, findings: [{ file: "pr", line: 1, severity: "high" as const, detail: "wrong" }] };
+  const reading = { read: 2, findings: [{ file: "pr", line: 1, severity: "high" as const, detail: "wrong" }] };
   writeFileSync(path.join(sessionDir, "scouts.json"), JSON.stringify({ head: h.head, base: h.moved, readings: { "openai/m:high": reading, "n:high": reading } }));
   const got = await scout({ models: [{ model: "openai/m", thinking: "high" }, { model: "n", thinking: "medium" }], request: { repo: "o/r", pr: 7, diffLines: 2, fileLines: 9 }, work, out: path.join(work, "out"), sessionDir, base: h.moved, head: h.head, timeoutMs: 1, transcript: false });
-  assert.equal(got.since, true);
-  assert.deepEqual(got.readings[0], { name: "cross-check A", note: "", ...reading });
-  assert.equal(got.readings[1]!.read, 0);
+  assert.deepEqual(got[0], { name: "cross-check A", note: "", ...reading });
+  assert.equal(got[1]!.read, 0);
   assert.deepEqual(JSON.parse(readFileSync(path.join(sessionDir, "scouts.json"), "utf8")), { head: h.head, base: h.moved, readings: { "openai/m:high": reading } });
 });
 
@@ -412,7 +411,7 @@ test("scout leaves out a google-vertex or amazon-bedrock model the job has no fe
   console.log = (m: string) => notices.push(m);
   try {
     const got = await scout({ models: ["openai/m", "google-vertex/gemini-4-neon", "amazon-bedrock/global.amazon.ergo-1.0"].map((model) => ({ model, thinking: "high" })), request: { repo: "o/r", pr: 7, diffLines: 2, fileLines: 9 }, work, out: path.join(work, "out"), base: "b", head: "h", timeoutMs: 1, transcript: false });
-    assert.deepEqual(got.readings.map((r) => r.name), ["the cross-check"]);
+    assert.deepEqual(got.map((r) => r.name), ["the cross-check"]);
     assert.deepEqual(readdirSync(path.join(work, "out")), ["scout-0"]);
     assert.equal(JSON.parse(readFileSync(path.join(work, "out", "scout-0", "run.json"), "utf8")).model, "openai/m");
   } finally {
@@ -433,7 +432,7 @@ import path from "node:path";
 const args = process.argv.slice(2);
 writeFileSync(path.join(path.dirname(process.env.SEIDROID_OUT), "args.json"), JSON.stringify(args));
 if (args[args.indexOf("--model") + 1] === "openai/slow") setInterval(() => {}, 1000);
-else writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ read: 2, inert: true, findings: [] }));
+else writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ read: 2, findings: [] }));
 `);
   const notices: string[] = [];
   const log = console.log;
@@ -451,8 +450,8 @@ else writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ read: 2, inert: tr
   assert.deepEqual([0, 1].map((i) => [runOf(i).thinking, runOf(i).submitted, runOf(i).error]), [["medium", true, ""], ["high", false, "timed out after 2s"]]);
   const args = JSON.parse(readFileSync(path.join(work, "out", "scout-0", "args.json"), "utf8"));
   assert.deepEqual(args.slice(args.indexOf("--model"), args.indexOf("--model") + 4), ["--model", "openai/fast", "--thinking", "medium"]);
-  assert.deepEqual(got.readings.map((r) => [r.name, r.note, r.read]), [["cross-check A", "", 2], ["cross-check B", "it was cut off for time before it finished its reading", 0]]);
-  const prompt = reviewPrompt({ repo: "o/r", pr: 7, diffLines: 2, hasTree: true, hasStandards: false, includeNits: false, scouts: got.readings, threads: [] });
+  assert.deepEqual(got.map((r) => [r.name, r.note, r.read]), [["cross-check A", "", 2], ["cross-check B", "it was cut off for time before it finished its reading", 0]]);
+  const prompt = reviewPrompt({ repo: "o/r", pr: 7, diffLines: 2, hasTree: true, hasStandards: false, includeNits: false, scouts: got, threads: [] });
   assert.match(prompt, /cross-check B — no reading: it was cut off for time before it finished its reading/);
   assert.doesNotMatch(prompt, /openai/);
 });
@@ -484,7 +483,7 @@ test("scoutPlan builds on a reading only on the same base", () => {
 });
 
 test("readAll keeps only readings of everything the scout was asked to read", () => {
-  const got = (read: number) => ({ read, inert: false, findings: [] });
+  const got = (read: number) => ({ read, findings: [] });
   for (const [g, asked, want] of [[got(100), 100, true], [got(120), 100, true], [got(99), 100, false], [got(0), 0, false], [got(3), 0, true], ["it timed out", 0, false]] as const) {
     assert.equal(readAll(g, asked), want, `${JSON.stringify(g)} of ${asked}`);
   }

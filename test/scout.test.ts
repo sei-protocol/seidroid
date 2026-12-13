@@ -1,14 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { carriesOn, crossCheck, crossChecks, readingOf, scoutModel, scoutPrompt, settleByScouts } from "../src/scout.ts";
+import { carriesOn, crossCheck, readingOf, scoutModel, scoutPrompt } from "../src/scout.ts";
 
-const inert = { read: 4, inert: true, findings: [] };
+const clean = { read: 4, findings: [] };
 
 test("readingOf turns a missing or unread submission into a note that names no model", () => {
   assert.equal(readingOf("the cross-check", "no model credential: openai/gpt-x").note, "it did not finish its reading");
   assert.equal(readingOf("the cross-check", "timed out after 600s").note, "it was cut off for time before it finished its reading");
-  assert.equal(readingOf("codex", { ...inert, read: 0 }).note, "it could not read the diff");
-  assert.deepEqual(readingOf("codex", inert), { name: "codex", note: "", ...inert });
+  assert.equal(readingOf("codex", { ...clean, read: 0 }).note, "it could not read the diff");
+  assert.deepEqual(readingOf("codex", clean), { name: "codex", note: "", ...clean });
 });
 
 test("scoutModel reads a last :<level> as the scout's thinking level and leaves the rest of the id alone", () => {
@@ -29,25 +29,6 @@ test("crossCheck labels one scout alone and several by position", () => {
   assert.equal(crossCheck(0, 1), "the cross-check");
   assert.deepEqual([0, 1, 2].map((i) => crossCheck(i, 3)), ["cross-check A", "cross-check B", "cross-check C"]);
   assert.equal(crossCheck(26, 27), "cross-check 27");
-  assert.deepEqual([1, 2, 3].map(crossChecks), ["the cross-check", "both cross-checks", "all 3 cross-checks"]);
-});
-
-test("settleByScouts approves only when every scout read an inert, clean diff", () => {
-  const settled = settleByScouts([readingOf("cross-check A", inert), readingOf("cross-check B", { ...inert, read: 9 })], 4);
-  assert.equal(settled?.decision, "approve");
-  assert.equal(settled?.read, 4);
-  assert.match(settled!.summary, /^Settled by both cross-checks without a review turn: /);
-  assert.match(settleByScouts([readingOf("openai/gpt-x", inert)], 4)!.summary, /^Settled by the cross-check without a review turn: /);
-  assert.doesNotMatch(settleByScouts([readingOf("openai/gpt-x", inert)], 4)!.summary, /gpt|openai/);
-  for (const other of [
-    readingOf("b", "failed"),
-    readingOf("b", { ...inert, inert: false }),
-    readingOf("b", { ...inert, findings: [{ file: "a", line: 1, severity: "low", detail: "x" }] }),
-  ]) {
-    assert.equal(settleByScouts([readingOf("a", inert), other], 4), undefined);
-  }
-  assert.equal(settleByScouts([readingOf("a", inert)], 5), undefined, "read part of the diff");
-  assert.equal(settleByScouts([], 4), undefined);
 });
 
 test("scoutPrompt points at the diff and the submit tool", () => {
@@ -55,7 +36,6 @@ test("scoutPrompt points at the diff and the submit tool", () => {
   assert.match(p, /o\/r#3/);
   assert.match(p, /pr\.diff in your working directory, 30 lines/);
   assert.match(p, /submit_findings/);
-  assert.match(p, /build constraint/);
 });
 
 test("scoutPrompt with an earlier reading points at what changed and what it found then", () => {
