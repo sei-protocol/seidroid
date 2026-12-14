@@ -7,7 +7,7 @@ import { all, client, type GitHub } from "./github.ts";
 import { githubKeys, verifyToken, type Claims } from "./oidc.ts";
 import { parseAccepted } from "./accepted.ts";
 import { comparer, pending, type CompareConfig } from "./compare.ts";
-import { MAX_LOCAL_PATCH, s3LocalStore, type LocalJob, type LocalReviewResult, type LocalStore } from "./local-store.ts";
+import { LOCAL_STUCK_JOB_MS, MAX_LOCAL_PATCH, s3LocalStore, type LocalJob, type LocalReviewResult, type LocalStore } from "./local-store.ts";
 import { failureReason, metrics, recordRuns, runStats, type Metrics, type RunStats } from "./metrics.ts";
 import { publish, recordedHistory, type Outcome, type Report } from "./publish.ts";
 import { MARKER, replyBody, type Unapproved } from "./render.ts";
@@ -765,6 +765,11 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (baseCommit.status === 404) throw new HttpError(400, `base commit ${body.base} does not exist on ${canonicalRepo}`);
       if (baseCommit.status !== 200) throw new Error(`could not verify base commit ${body.base} on ${canonicalRepo}: ${baseCommit.status}`);
 
+      const [rOwner, rRepo] = cfg.localRunnerRepo.split("/") as [string, string];
+      const runnerGh = await deps.github(rOwner, rRepo);
+      const runnerInfo = await must(runnerGh.rest<{ default_branch: string }>("GET", `/repos/${cfg.localRunnerRepo}`), "read the local runner repository");
+      const runnerWorkflow = cfg.localRunnerWorkflow ?? DEFAULT_LOCAL_RUNNER_WORKFLOW;
+
       const id = randomUUID();
       const patchSha256 = createHash("sha256").update(patchBytes).digest("hex");
       const deepKey = `local:${id}`;
@@ -776,7 +781,6 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
         m.refusals.inc({ route: "POST /local", reason: "deep_cap" });
       }
 
-      await deps.localStore.putPatch(id, patchBytes);
       const createdAt = now();
       const job: LocalJob = {
         id,
@@ -791,25 +795,39 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
         createdAt,
         updatedAt: createdAt,
       };
-      await deps.localStore.putJob(job);
-
-      const ticket = deps.tickets.signLocal(
-        { id, repo: canonicalRepo, base: body.base, patchSha256, tier: effectiveTier, deepCapped, requester: login },
-        { ttlSeconds: cfg.ticketTtlSeconds, nowSeconds: Math.floor(createdAt / 1000) },
-      );
-      const [rOwner, rRepo] = cfg.localRunnerRepo.split("/") as [string, string];
-      const runnerGh = await deps.github(rOwner, rRepo);
-      const runnerInfo = await must(runnerGh.rest<{ default_branch: string }>("GET", `/repos/${cfg.localRunnerRepo}`), "read the local runner repository");
-      const runnerWorkflow = cfg.localRunnerWorkflow ?? DEFAULT_LOCAL_RUNNER_WORKFLOW;
-      const dispatched = await runnerGh.rest<{ workflow_run_id?: number; html_url?: string }>(
-        "POST",
-        `/repos/${cfg.localRunnerRepo}/actions/workflows/${encodeURIComponent(runnerWorkflow)}/dispatches`,
-        { ref: runnerInfo.default_branch, inputs: { id, ticket }, return_run_details: true },
-      );
-      if (dispatched.status !== 200 && dispatched.status !== 204) {
+      let patchStored = false;
+      let jobStored = false;
+      const rollback = async (reason: string) => {
         if (effectiveTier === "deep") releaseDeepKey(canonicalRepo, deepKey);
-        await deps.localStore.deletePatch(id);
-        await deps.localStore.putJob({ ...job, status: "failed", error: `dispatch failed (${dispatched.status})`, updatedAt: now() });
+        if (patchStored) await deps.localStore!.deletePatch(id).catch(() => {});
+        if (jobStored) {
+          await deps.localStore!.updateJob(id, { status: "failed", error: reason, updatedAt: now() }).catch(() => {});
+        }
+      };
+
+      let dispatched: { status: number; data?: { workflow_run_id?: number; html_url?: string } };
+      try {
+        await deps.localStore.putPatch(id, patchBytes);
+        patchStored = true;
+        await deps.localStore.putJob(job);
+        jobStored = true;
+
+        const ticket = deps.tickets.signLocal(
+          { id, repo: canonicalRepo, base: body.base, patchSha256, tier: effectiveTier, deepCapped, requester: login },
+          { ttlSeconds: cfg.ticketTtlSeconds, nowSeconds: Math.floor(createdAt / 1000) },
+        );
+        dispatched = await runnerGh.rest<{ workflow_run_id?: number; html_url?: string }>(
+          "POST",
+          `/repos/${cfg.localRunnerRepo}/actions/workflows/${encodeURIComponent(runnerWorkflow)}/dispatches`,
+          { ref: runnerInfo.default_branch, inputs: { id, ticket }, return_run_details: true },
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await rollback(`dispatch error: ${clip(oneLine(msg), 200)}`);
+        throw e;
+      }
+      if (dispatched.status !== 200 && dispatched.status !== 204) {
+        await rollback(`dispatch failed (${dispatched.status})`);
         if (dispatched.status === 403) {
           throw new HttpError(502, `the seidroid App lacks actions: write permission to dispatch ${runnerWorkflow} on ${cfg.localRunnerRepo}`);
         }
@@ -818,8 +836,12 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
 
       const runId = dispatched.data?.workflow_run_id;
       const runUrl = dispatched.data?.html_url ?? (runId !== undefined ? `https://github.com/${cfg.localRunnerRepo}/actions/runs/${runId}` : undefined);
-      if (runUrl) {
-        await deps.localStore.putJob({ ...job, runUrl, updatedAt: now() });
+      if (runId !== undefined || runUrl) {
+        await deps.localStore.updateJob(id, {
+          ...(runId !== undefined ? { dispatchedRunId: String(runId) } : {}),
+          ...(runUrl ? { runUrl } : {}),
+          updatedAt: now(),
+        });
       }
       return {
         id,
@@ -838,12 +860,50 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const { login } = await authenticateUser(req);
       const id = new URL(req.url ?? "", "http://local").searchParams.get("id") ?? "";
       if (!LOCAL_ID.test(id)) throw new HttpError(400, "id must be a local review id");
-      const job = await deps.localStore.getJob(id);
+      let job = await deps.localStore.getJob(id);
       if (!job) throw new HttpError(404, `local review ${id} not found`);
       if (job.requester !== login) throw new HttpError(403, "local review belongs to another requester", "requester");
       const [owner, repo] = job.repo.split("/") as [string, string];
       const gh = await deps.github(owner, repo);
       if (!(await member(gh, login))) throw new HttpError(403, `${login} is not an active member of ${cfg.team}`, "team");
+
+      // Reconcile stuck or externally terminated runner jobs so polling clients do not hang forever.
+      if (job.status === "queued" || job.status === "running") {
+        let terminalError: string | undefined;
+        const trackRunId = job.claimedRun ?? job.dispatchedRunId;
+        if (cfg.localRunnerRepo && trackRunId) {
+          const [rOwner, rRepo] = cfg.localRunnerRepo.split("/") as [string, string];
+          const runnerGh = await deps.github(rOwner, rRepo).catch(() => undefined);
+          const runRes = runnerGh
+            ? await runnerGh.rest<{ status?: string; conclusion?: string | null }>("GET", `/repos/${cfg.localRunnerRepo}/actions/runs/${trackRunId}`).catch(() => undefined)
+            : undefined;
+          if (runRes?.status === 200 && runRes.data?.status === "completed") {
+            const latest = await deps.localStore.getJob(id);
+            if (latest && (latest.status === "completed" || latest.status === "failed")) {
+              job = latest;
+            } else {
+              terminalError = `local review workflow run ended without reporting a verdict (${runRes.data.conclusion ?? "unknown"})`;
+            }
+          }
+        }
+        if (!terminalError && (job.status === "queued" || job.status === "running") && now() - job.updatedAt > LOCAL_STUCK_JOB_MS) {
+          terminalError = "local review timed out without reporting a verdict";
+        }
+        if (terminalError) {
+          const failedJob = await deps.localStore.updateJob(
+            id,
+            { status: "failed", error: terminalError, updatedAt: now() },
+            (j) => j.status === "queued" || j.status === "running",
+          );
+          if (failedJob) job = failedJob;
+          if (job.status === "failed") {
+            await deps.localStore.deletePatch(id).catch((e: unknown) => {
+              console.error(JSON.stringify({ route: "GET /local", id, warn: "deletePatch failed", error: e instanceof Error ? e.message : String(e) }));
+            });
+          }
+        }
+      }
+
       return {
         id: job.id,
         status: job.status,
@@ -862,9 +922,20 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const { claims, ticket, targetOwner, targetRepo } = await authorizeLocalRunner(req, body.ticket);
       const job = await deps.localStore!.getJob(ticket.id);
       if (!job) throw new HttpError(404, `local review ${ticket.id} not found`);
+      if (job.status === "completed" || job.status === "failed") {
+        throw new HttpError(409, `local review ${ticket.id} is already ${job.status}`, { code: "already_terminal" });
+      }
       const runKey = String(claims.run_id);
+      if (job.dispatchedRunId && job.dispatchedRunId !== runKey) {
+        throw new HttpError(403, "ticket is bound to another dispatched workflow run", "ticket_replay");
+      }
       const existingClaim = job.claimedRun ?? claimedTickets.get(`local:${ticket.id}`)?.run;
       if (existingClaim && existingClaim !== runKey) {
+        throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
+      }
+      const winner = await deps.localStore!.claimRun(ticket.id, runKey);
+      if (winner !== runKey) {
+        claimedTickets.set(`local:${ticket.id}`, { run: winner, exp: ticket.exp });
         throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
       }
       claimedTickets.set(`local:${ticket.id}`, { run: runKey, exp: ticket.exp });
@@ -877,7 +948,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (!deps.readOnlyToken) throw new HttpError(501, "read-only checkout tokens are not configured");
       const checkoutToken = await deps.readOnlyToken(targetOwner, targetRepo);
       const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
-      await deps.localStore!.putJob({ ...job, claimedRun: runKey, status: "running", runUrl, updatedAt: now() });
+      await deps.localStore!.updateJob(ticket.id, { claimedRun: runKey, status: "running", runUrl, updatedAt: now() });
       return {
         id: ticket.id,
         repo: ticket.repo,
@@ -897,24 +968,27 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const job = await deps.localStore!.getJob(ticket.id);
       if (!job) throw new HttpError(404, `local review ${ticket.id} not found`);
       const runKey = String(claims.run_id);
-      const existingClaim = job.claimedRun ?? claimedTickets.get(`local:${ticket.id}`)?.run;
+      const existingClaim = job.claimedRun ?? (await deps.localStore!.getClaim(ticket.id)) ?? claimedTickets.get(`local:${ticket.id}`)?.run;
       if (!existingClaim) {
         throw new HttpError(403, "ticket has not been admitted at /local/patch", "ticket_unbound");
       }
       if (existingClaim !== runKey) {
         throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
       }
-      try {
-        const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
-        const durationSeconds = seconds(body.durationMs);
-        const runs = runStats(body.runs);
-        const cost = runs.reduce((sum, r) => sum + r.cost, 0);
-        const outcome = await outcomeOf(targetGh, `/repos/${targetOwner}/${targetRepo}`, ticket.base, body.outcome, guidelinesPath(body.guidelines));
-        if ("failure" in outcome) {
-          await deps.localStore!.putJob({ ...job, status: "failed", runUrl, error: outcome.failure, updatedAt: now() });
-          observeLocal(m, ticket.repo, ticket.tier, outcome, durationSeconds, runs);
-          return { id: ticket.id, status: "failed" };
-        }
+      if (job.status === "completed" || job.status === "failed") {
+        throw new HttpError(409, `local review ${ticket.id} is already ${job.status}`, { code: "already_terminal" });
+      }
+      const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
+      const durationSeconds = seconds(body.durationMs);
+      const runs = runStats(body.runs);
+      const cost = runs.reduce((sum, r) => sum + r.cost, 0);
+      const outcome = await outcomeOf(targetGh, `/repos/${targetOwner}/${targetRepo}`, ticket.base, body.outcome, guidelinesPath(body.guidelines));
+      let response: { id: string; status: "completed" | "failed" };
+      if ("failure" in outcome) {
+        await deps.localStore!.updateJob(ticket.id, { status: "failed", runUrl, error: outcome.failure, updatedAt: now() });
+        observeLocal(m, ticket.repo, ticket.tier, outcome, durationSeconds, runs);
+        response = { id: ticket.id, status: "failed" };
+      } else {
         const v = outcome.verdict;
         const pos = standing(v);
         const result: LocalReviewResult = {
@@ -922,18 +996,22 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
           conclusion: pos.conclusion,
           summary: v.submission.summary,
           findings: reportedFindings(v),
+          blockers: blockers(v),
+          nonBlockers: nonBlockers(v),
           preExisting: preExisting(v),
           durationMs: typeof body.durationMs === "number" && Number.isFinite(body.durationMs) ? Math.max(0, Math.round(body.durationMs)) : 0,
           cost,
           tier: ticket.tier,
           deepCapped: ticket.deepCapped,
         };
-        await deps.localStore!.putJob({ ...job, status: "completed", runUrl, result, updatedAt: now() });
+        await deps.localStore!.updateJob(ticket.id, { status: "completed", runUrl, result, updatedAt: now() });
         observeLocal(m, ticket.repo, ticket.tier, outcome, durationSeconds, runs);
-        return { id: ticket.id, status: "completed" };
-      } finally {
-        await deps.localStore!.deletePatch(ticket.id);
+        response = { id: ticket.id, status: "completed" };
       }
+      await deps.localStore!.deletePatch(ticket.id).catch((e: unknown) => {
+        console.error(JSON.stringify({ route: "POST /local/result", id: ticket.id, warn: "deletePatch failed", error: e instanceof Error ? e.message : String(e) }));
+      });
+      return response;
     },
 
     "POST /allow": async (req) => {

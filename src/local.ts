@@ -43,6 +43,12 @@ export interface LocalReviewResponse {
 
 const SHA = /^[0-9a-f]{40}$/;
 
+/** DEFAULT_LOCAL_WAIT_TIMEOUT_MS exceeds the 45-minute default runner workflow timeout so slow/deep runs finish before the CLI times out. */
+export const DEFAULT_LOCAL_WAIT_TIMEOUT_MS = 50 * 60_000;
+
+/** DIFF_FLAGS keeps generated patches independent of developer git config (diff.noprefix, diff.external, color.diff, textconv). */
+const DIFF_FLAGS = ["--binary", "--full-index", "--no-ext-diff", "--no-color", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"] as const;
+
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Buffer {
   return execFileSync("git", args, { cwd, env: env ?? process.env, maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] });
 }
@@ -108,7 +114,7 @@ export function buildLocalPatch(opts: { cwd?: string; repo?: string; base?: stri
       throw new Error("--staged requires HEAD to exist on origin; push local commits or omit --staged to include them");
     }
     baseSha = headSha;
-    patch = git(cwd, ["diff", "--cached", "--binary", "--full-index"]);
+    patch = git(cwd, ["diff", "--cached", ...DIFF_FLAGS]);
   } else {
     const baseRef = opts.base ?? resolveOriginDefaultBranch(cwd);
     try {
@@ -133,7 +139,7 @@ export function buildLocalPatch(opts: { cwd?: string; repo?: string; base?: stri
         git(cwd, ["read-tree", headSha], env);
       }
       git(cwd, ["add", "-A"], env);
-      patch = git(cwd, ["diff", "--cached", "--binary", "--full-index", baseSha], env);
+      patch = git(cwd, ["diff", "--cached", ...DIFF_FLAGS, baseSha], env);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -190,7 +196,7 @@ export async function runLocalReview(opts: LocalReviewOptions = {}): Promise<Loc
   if (!wait) return submitBody;
 
   const pollMs = opts.pollIntervalMs ?? 5_000;
-  const timeoutMs = opts.waitTimeoutMs ?? 30 * 60_000;
+  const timeoutMs = opts.waitTimeoutMs ?? DEFAULT_LOCAL_WAIT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   let lastStatus = submitBody.status;
 
@@ -229,12 +235,41 @@ export function formatLocalReview(res: LocalReviewResponse): string {
   lines.push(`Verdict: ${label} (${r.tier}${r.deepCapped ? ", downgraded from deep" : ""})`);
   if (r.summary) lines.push("", r.summary);
 
-  const bySeverity = ["blocker", "suggestion", "nit"] as const;
-  for (const sev of bySeverity) {
-    const items = r.findings.filter((f) => f.severity === sev);
-    if (items.length === 0) continue;
-    lines.push("", `${sev.toUpperCase()}S (${items.length}):`);
-    for (const f of items) {
+  const lineBlockers = r.findings.filter((f) => f.severity === "blocker");
+  const freeBlockers = r.blockers ?? [];
+  const totalBlockers = lineBlockers.length + freeBlockers.length;
+  if (totalBlockers > 0) {
+    lines.push("", `BLOCKERS (${totalBlockers}):`);
+    for (const f of lineBlockers) {
+      const loc = f.line ? `${f.file}:${f.line}` : f.file;
+      lines.push(`- ${loc} — ${f.detail.replace(/\n/g, "\n  ")}`);
+    }
+    for (const b of freeBlockers) {
+      lines.push(`- ${b.replace(/\n/g, "\n  ")}`);
+    }
+  }
+
+  const suggestions = r.findings.filter((f) => f.severity === "suggestion");
+  if (suggestions.length > 0) {
+    lines.push("", `SUGGESTIONS (${suggestions.length}):`);
+    for (const f of suggestions) {
+      const loc = f.line ? `${f.file}:${f.line}` : f.file;
+      lines.push(`- ${loc} — ${f.detail.replace(/\n/g, "\n  ")}`);
+    }
+  }
+
+  const freeNonBlockers = r.nonBlockers ?? [];
+  if (freeNonBlockers.length > 0) {
+    lines.push("", `NON-BLOCKING (${freeNonBlockers.length}):`);
+    for (const n of freeNonBlockers) {
+      lines.push(`- ${n.replace(/\n/g, "\n  ")}`);
+    }
+  }
+
+  const nits = r.findings.filter((f) => f.severity === "nit");
+  if (nits.length > 0) {
+    lines.push("", `NITS (${nits.length}):`);
+    for (const f of nits) {
       const loc = f.line ? `${f.file}:${f.line}` : f.file;
       lines.push(`- ${loc} — ${f.detail.replace(/\n/g, "\n  ")}`);
     }

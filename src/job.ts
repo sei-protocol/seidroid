@@ -1039,18 +1039,20 @@ async function localReview(o: Record<string, string>): Promise<void> {
   };
 
   let shell: Shell = { ready: Promise.resolve(), stop: () => {} };
+  let reported = false;
   try {
     const patchPath = path.resolve(o.patch);
     try {
-      execFileSync("git", ["-C", tree, "apply", "--binary", "--index", patchPath], { stdio: ["ignore", "ignore", "pipe"] });
+      execFileSync("git", ["-C", tree, "apply", "--binary", "--index", "-p1", patchPath], { stdio: ["ignore", "ignore", "pipe"] });
     } catch {
       await report({ failure: "could not apply local patch cleanly onto the base commit" });
+      reported = true;
       return;
     } finally {
       rmSync(patchPath, { force: true });
     }
 
-    const diff = git(tree, "diff", "--cached", "--no-ext-diff");
+    const diff = git(tree, "diff", "--cached", "--no-ext-diff", "--no-color", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/");
     writeFileSync(path.join(work, DIFF), diff);
     let standards = "";
     try {
@@ -1104,10 +1106,13 @@ async function localReview(o: Record<string, string>): Promise<void> {
     const s = submitted(dir);
     let outcome: unknown = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
     if (scanSecrets(JSON.stringify(outcome), held())) outcome = { failure: "the review's answer carried a credential, so it was withheld" };
+    reported = true;
     await report(outcome);
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    await report({ failure: `local review failed: ${clip(oneLine(msg), 400)}` }).catch(() => {});
+    if (!reported) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await report({ failure: `local review failed: ${clip(oneLine(msg), 400)}` }).catch(() => {});
+    }
     throw e;
   } finally {
     shell.stop();

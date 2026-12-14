@@ -136,7 +136,7 @@ jobs:
           --thinking "$THINKING" --extra-instructions="$EXTRA" --guidelines-file "$GUIDELINES"
           --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))" --scout-timeout-minutes "$SCOUT_TIMEOUT_MINUTES"
       - name: Report early runner failure
-        if: failure() && steps.fetch.outcome == 'success' && steps.review.outcome == 'skipped'
+        if: (failure() || cancelled()) && steps.fetch.outcome == 'success' && steps.review.outcome == 'skipped'
         env:
           SERVICE: ${{ inputs.service-url }}
         run: node .seidroid/src/job.ts local-fail --service "$SERVICE" --state "failed to check out target repository at base commit"
