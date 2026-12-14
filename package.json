@@ -2,6 +2,9 @@
   "name": "@sei-protocol/seidroid",
   "private": true,
   "type": "module",
+  "bin": {
+    "seidroid": "./bin/seidroid"
+  },
   "engines": {
     "node": ">=24"
   },
