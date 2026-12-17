@@ -2,9 +2,10 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import path from "node:path";
 import { createBashToolDefinition, type AgentBeforeSettleEvent, type AgentBeforeSettleEventResult, type ExtensionAPI, type ReadToolDetails } from "@earendil-works/pi-coding-agent";
+import { goEnv } from "./go.ts";
 import { TREE } from "./prompt.ts";
 import { ReplySubmission } from "./reply.ts";
-import { commandTimeout, sandboxed } from "./sandbox.ts";
+import { commandTimeout, sandboxed, type Jail } from "./sandbox.ts";
 import { ScoutFindings } from "./scout.ts";
 import { changes, opaque } from "./text.ts";
 import { ReviewSubmission } from "./verdict.ts";
@@ -124,7 +125,14 @@ export default function seidroid(pi: ExtensionAPI): void {
   });
 
   if (home) {
-    const jail = { work: path.join(root, TREE), readOnly: root, home, path: process.env.PATH ?? "/usr/bin:/bin" };
+    const goModCache = process.env.SEIDROID_GO_MODCACHE;
+    const jail: Jail = {
+      work: path.join(root, TREE),
+      readOnly: root,
+      home,
+      path: process.env.PATH ?? "/usr/bin:/bin",
+      ...(goModCache ? { roBinds: [goModCache], env: goEnv(home, goModCache, "offline") } : {}),
+    };
     pi.registerTool(
       createBashToolDefinition(root, {
         exposeSessionEnvironment: false,

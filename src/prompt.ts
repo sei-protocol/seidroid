@@ -39,6 +39,8 @@ export interface Request {
   hasStandards: boolean;
   /** hasShell is set when the review has a sandboxed bash to build and test the tree with. */
   hasShell?: boolean;
+  /** goVersion is the Go toolchain provisioned in the sandboxed shell, when any. */
+  goVersion?: string;
   includeNits: boolean;
   extraInstructions?: string;
   /** ask is what the person who asked for this review added to the request. */
@@ -64,7 +66,8 @@ export function location(file: string, line: number): string {
 }
 
 function readStep(req: Request): string[] {
-  const shell = req.hasTree && req.hasShell ? `\n\n${prose("shell", { tree: TREE, seconds: COMMAND_SECONDS })}` : "";
+  const go = req.hasShell && req.goVersion ? `\n\n${prose("shell-go", { goVersion: req.goVersion })}` : "";
+  const shell = req.hasTree && req.hasShell ? `\n\n${prose("shell", { tree: TREE, seconds: COMMAND_SECONDS })}${go}` : "";
   const tree = req.hasTree ? prose("tree", { tree: TREE }) + shell : prose("no-tree");
   return block("read", { diff: DIFF, lines: req.diffLines, tree });
 }
