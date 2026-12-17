@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MAX_LOCAL_PATCH, type LocalReviewResult } from "./local-store.ts";
@@ -47,8 +47,8 @@ const SHA = /^[0-9a-f]{40}$/;
 /** DEFAULT_LOCAL_WAIT_TIMEOUT_MS exceeds the 45-minute default runner workflow timeout so slow/deep runs finish before the CLI times out. */
 export const DEFAULT_LOCAL_WAIT_TIMEOUT_MS = 50 * 60_000;
 
-/** DIFF_FLAGS keeps generated patches independent of developer git config (diff.noprefix, diff.relative, diff.external, color.diff, textconv). */
-const DIFF_FLAGS = ["--binary", "--full-index", "--no-ext-diff", "--no-color", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/"] as const;
+/** DIFF_FLAGS keeps generated patches independent of developer git config (diff.noprefix, diff.relative, diff.context, diff.submodule, diff.external, color.diff, textconv). */
+const DIFF_FLAGS = ["--binary", "--full-index", "-U3", "--submodule=short", "--no-ext-diff", "--no-color", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/"] as const;
 
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Buffer {
   return execFileSync("git", args, { cwd, env: env ?? process.env, maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] });
@@ -132,9 +132,23 @@ export function buildLocalPatch(opts: { cwd?: string; repo?: string; base?: stri
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "seidroid-patch-"));
     try {
       const tmpIndex = path.join(tmpDir, "index");
+      const tmpObjects = path.join(tmpDir, "objects");
+      mkdirSync(tmpObjects, { recursive: true });
       const gitDir = path.resolve(root, gitText(root, ["rev-parse", "--git-dir"]));
+      const gitCommonDir = path.resolve(root, gitText(root, ["rev-parse", "--git-common-dir"]));
       const realIndex = path.join(gitDir, "index");
-      const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+      const realObjects = process.env.GIT_OBJECT_DIRECTORY
+        ? path.resolve(root, process.env.GIT_OBJECT_DIRECTORY)
+        : path.join(gitCommonDir, "objects");
+      const alternates = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES
+        ? `${realObjects}${path.delimiter}${process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES}`
+        : realObjects;
+      const env = {
+        ...process.env,
+        GIT_INDEX_FILE: tmpIndex,
+        GIT_OBJECT_DIRECTORY: tmpObjects,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates,
+      };
       if (existsSync(realIndex)) {
         copyFileSync(realIndex, tmpIndex);
       } else {

@@ -921,10 +921,12 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
           terminalError = "local review timed out without reporting a verdict";
         }
         if (terminalError) {
+          const expectedStatus = job.status;
+          const expectedUpdatedAt = job.updatedAt;
           const failedJob = await deps.localStore.updateJob(
             id,
             { status: "failed", error: terminalError, updatedAt: t },
-            (j) => j.status === "queued" || j.status === "running",
+            (j) => (j.status === "queued" || j.status === "running") && j.status === expectedStatus && j.updatedAt === expectedUpdatedAt,
           );
           if (failedJob) job = failedJob;
           if (job.status === "failed") {
@@ -1015,10 +1017,21 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (!job) throw new HttpError(404, `local review ${ticket.id} not found`);
       const runKey = String(claims.run_id);
       const existingClaim = job.claimedRun ?? (await deps.localStore!.getClaim(ticket.id)) ?? claimedTickets.get(`local:${ticket.id}`)?.run;
+      const isFailureReport = typeof (body.outcome as { failure?: unknown } | undefined)?.failure === "string";
       if (!existingClaim) {
-        throw new HttpError(403, "ticket has not been admitted at /local/patch", "ticket_unbound");
-      }
-      if (existingClaim !== runKey) {
+        if (!isFailureReport) {
+          throw new HttpError(403, "ticket has not been admitted at /local/patch", "ticket_unbound");
+        }
+        if (job.dispatchedRunId && job.dispatchedRunId !== runKey) {
+          throw new HttpError(403, "ticket is bound to another dispatched workflow run", "ticket_replay");
+        }
+        const winner = await deps.localStore!.claimRun(ticket.id, runKey);
+        if (winner !== runKey) {
+          claimedTickets.set(`local:${ticket.id}`, { run: winner, exp: ticket.exp });
+          throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
+        }
+        claimedTickets.set(`local:${ticket.id}`, { run: runKey, exp: ticket.exp });
+      } else if (existingClaim !== runKey) {
         throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
       }
       if (job.status === "completed" || job.status === "failed") {

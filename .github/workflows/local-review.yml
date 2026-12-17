@@ -80,7 +80,8 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: .seidroid/package-lock.json
-      - run: npm ci --ignore-scripts --omit=dev
+      - id: deps
+        run: npm ci --ignore-scripts --omit=dev
         working-directory: .seidroid
       - name: Install bubblewrap
         if: runner.os == 'Linux'
@@ -136,10 +137,10 @@ jobs:
           --thinking "$THINKING" --extra-instructions="$EXTRA" --guidelines-file "$GUIDELINES"
           --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))" --scout-timeout-minutes "$SCOUT_TIMEOUT_MINUTES"
       - name: Report early runner failure
-        if: (failure() || cancelled()) && steps.fetch.outcome == 'success' && steps.review.outcome == 'skipped'
+        if: (failure() || cancelled()) && steps.deps.outcome == 'success' && steps.review.outcome == 'skipped'
         env:
           SERVICE: ${{ inputs.service-url }}
-        run: node .seidroid/src/job.ts local-fail --service "$SERVICE" --state "failed to check out target repository at base commit"
+        run: node .seidroid/src/job.ts local-fail --service "$SERVICE" --state "local review runner failed before review started"
       - name: Clean temporary files
         if: always()
         run: rm -rf review "$RUNNER_TEMP/seidroid-local" "$RUNNER_TEMP/seidroid-out" "$RUNNER_TEMP/seidroid-home"

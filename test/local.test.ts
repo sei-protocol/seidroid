@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -372,8 +372,9 @@ test("POST /local, GET /local, POST /local/patch, and POST /local/result enforce
   // Non-default branch rejected
   assert.equal((await call(serve, "POST", "/local/patch", { token: mintOidc({ ref: "refs/heads/feature" }), body: { ticket: ticket1 } })).status, 403);
 
-  // Unbound ticket is rejected on /local/result before /local/patch binds it
-  assert.equal((await call(serve, "POST", "/local/result", { token: mintOidc({ run_id: "999", run_attempt: "1" }), body: { ticket: ticket1, outcome: { failure: "x" } } })).status, 403);
+  // Unbound ticket verdict is rejected on /local/result before /local/patch binds it (and wrong run_id early failure is rejected)
+  assert.equal((await call(serve, "POST", "/local/result", { token: mintOidc({ run_id: "999", run_attempt: "1" }), body: { ticket: ticket1, outcome: { submission: { decision: "approve", summary: "ok", read: 1, comments: [], blockers: [], non_blockers: [] } } } })).status, 403);
+  assert.equal((await call(serve, "POST", "/local/result", { token: mintOidc({ run_id: "700", run_attempt: "1" }), body: { ticket: ticket1, outcome: { failure: "x" } } })).status, 403);
 
   // Wrong run_id rejected when dispatchedRunId (999) is known
   assert.equal((await call(serve, "POST", "/local/patch", { token: mintOidc({ run_id: "700", run_attempt: "1" }), body: { ticket: ticket1 } })).status, 403);
@@ -1409,7 +1410,7 @@ test("POST /local/patch and POST /local/result do not overwrite a concurrently t
       durationMs: 1000,
       runs: [{ role: "opus", model: "claude", turns: 1, input: 10, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0.01, submitted: true }],
       outcome: {
-        submission: { decision: "approve", summary: "late verdict", findings: [], blockers: [], non_blockers: [], lines_reviewed: 1 },
+        submission: { decision: "approve", summary: "late verdict", read: 1, comments: [], blockers: [], non_blockers: [] },
       },
     },
   });
@@ -1434,4 +1435,148 @@ test("POST /local/patch and POST /local/result do not overwrite a concurrently t
   assert.equal(patch2.body.code, "already_terminal");
   const job2 = await inner.getJob(sub2.body.id);
   assert.equal(job2?.status, "failed");
+
+  // 3) Early failure report before /local/patch claims and fails the job (unclaimed verdict still rejected)
+  const sub3 = await call(serve, "POST", "/local", {
+    token: "alice",
+    body: { repo: "sei-protocol/seidroid", base: BASE_SHA, tier: "standard", patch: Buffer.from("diff3\n").toString("base64") },
+  });
+  assert.equal(sub3.status, 200);
+  const ticket3 = dispatchedTicket;
+  const unboundVerdict = await call(serve, "POST", "/local/result", {
+    token: "oidc",
+    body: {
+      ticket: ticket3,
+      durationMs: 100,
+      runs: [],
+      outcome: { submission: { decision: "approve", summary: "ok", read: 1, comments: [], blockers: [], non_blockers: [] } },
+    },
+  });
+  assert.equal(unboundVerdict.status, 403);
+  const earlyFail = await call(serve, "POST", "/local/result", {
+    token: "oidc",
+    body: { ticket: ticket3, durationMs: 0, runs: [], outcome: { failure: "local review runner failed before review started" } },
+  });
+  assert.equal(earlyFail.status, 200);
+  assert.equal((await inner.getJob(sub3.body.id))?.status, "failed");
+  assert.equal(await inner.getPatch(sub3.body.id), undefined);
+});
+
+test("buildLocalPatch ignores diff.context=0 and diff.submodule=log and leaves .git/objects untouched", () => {
+  const { dir, origin, baseSha, cleanup } = makeTempRepo();
+  const applyDir = mkdtempSync(path.join(os.tmpdir(), "seidroid-apply-ctx-"));
+  try {
+    writeFileSync(path.join(dir, "lines.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n");
+    git(dir, ["add", "lines.txt"]);
+    git(dir, ["commit", "-m", "add lines"]);
+    const pushedBase = git(dir, ["rev-parse", "HEAD"]);
+    git(dir, ["push", origin, "main"]);
+    git(dir, ["update-ref", "refs/remotes/origin/main", pushedBase]);
+
+    git(dir, ["config", "diff.context", "0"]);
+    git(dir, ["config", "diff.submodule", "log"]);
+
+    const listObjects = (): string[] => {
+      const objRoot = path.join(dir, ".git", "objects");
+      const out: string[] = [];
+      for (const entry of readdirSync(objRoot, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^[0-9a-f]{2}$/.test(entry.name)) {
+          for (const f of readdirSync(path.join(objRoot, entry.name))) {
+            out.push(`${entry.name}/${f}`);
+          }
+        }
+      }
+      return out.sort();
+    };
+    const beforeObjects = listObjects();
+
+    writeFileSync(path.join(dir, "lines.txt"), "1\n2\n3\nFOUR\n5\n6\n7\n8\n");
+    writeFileSync(path.join(dir, "untracked-new.txt"), "should not enter real git object store\n");
+
+    const { base, patch } = buildLocalPatch({ cwd: dir, repo: "sei-protocol/seidroid" });
+    assert.equal(base, pushedBase);
+    assert.notEqual(base, baseSha);
+    assert.deepEqual(listObjects(), beforeObjects);
+    const text = patch.toString("utf8");
+    assert.ok(text.includes(" 2\n 3\n-4\n+FOUR\n 5\n 6\n"), "expected -U3 context lines despite diff.context=0");
+
+    execFileSync("git", ["clone", origin, applyDir]);
+    git(applyDir, ["checkout", pushedBase]);
+    const patchFile = path.join(applyDir, ".tmp.patch");
+    writeFileSync(patchFile, patch);
+    execFileSync("git", ["-C", applyDir, "apply", "--binary", "--index", "-p1", patchFile]);
+    assert.equal(readFileSync(path.join(applyDir, "lines.txt"), "utf8"), "1\n2\n3\nFOUR\n5\n6\n7\n8\n");
+    assert.equal(readFileSync(path.join(applyDir, "untracked-new.txt"), "utf8"), "should not enter real git object store\n");
+  } finally {
+    rmSync(applyDir, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test("GET /local stuck-job reconciliation does not overwrite a concurrent queued->running transition", async () => {
+  let clock = 1_700_000_000_000;
+  const inner = memoryLocalStore(() => clock);
+  let raceToRunningOnNextUpdate = false;
+  const localStore: LocalStore = {
+    ...inner,
+    updateJob: async (id, patch, onlyIf) => {
+      if (raceToRunningOnNextUpdate) {
+        raceToRunningOnNextUpdate = false;
+        await inner.updateJob(id, { status: "running", claimedRun: "901", updatedAt: clock });
+      }
+      return inner.updateJob(id, patch, onlyIf);
+    },
+  };
+  const tickets = hmacTicketSigner("test-local-reconcile-race-secret-32b");
+  const cfg: Config = {
+    owners: ["sei-protocol"],
+    workflow: "sei-protocol/seidroid/.github/workflows/review.yml",
+    team: "sei-protocol/eng",
+    bots: [],
+    checkName: "AI Review",
+    trunk: "main",
+    localRunnerRepo: "sei-protocol/platform",
+    localWorkflow: LOCAL_WORKFLOW,
+  };
+  const gh: GitHub = {
+    async rest<T = unknown>(method: string, p: string): Promise<{ status: number; data: T }> {
+      if (p.includes("/teams/eng/memberships/alice")) return { status: 200, data: { state: "active" } as T };
+      if (p === "/repos/sei-protocol/seidroid") return { status: 200, data: { full_name: "sei-protocol/seidroid", default_branch: "main" } as T };
+      if (p === "/repos/sei-protocol/platform") return { status: 200, data: { full_name: "sei-protocol/platform", default_branch: "main" } as T };
+      if (p === `/repos/sei-protocol/seidroid/commits/${BASE_SHA}`) return { status: 200, data: { sha: BASE_SHA } as T };
+      if (method === "POST" && p.includes("/dispatches")) return { status: 204, data: {} as T };
+      return { status: 404, data: {} as T };
+    },
+    async graphql<T = unknown>(): Promise<T> { return {} as T; },
+  };
+  const serve = handler(cfg, {
+    verify: async () => { throw new Error("unused"); },
+    publish: async () => { throw new Error("unused"); },
+    bot: async () => "seidroid[bot]",
+    github: async () => gh,
+    userClient: () => ({
+      async rest<T = unknown>(_m: string, p: string): Promise<{ status: number; data: T }> {
+        if (p === "/user") return { status: 200, data: { login: "alice", type: "User" } as T };
+        return { status: 200, data: { full_name: "sei-protocol/seidroid" } as T };
+      },
+      async graphql<T = unknown>(): Promise<T> { return {} as T; },
+    }),
+    tickets,
+    localStore,
+    now: () => clock,
+  });
+
+  const sub = await call(serve, "POST", "/local", {
+    token: "alice",
+    body: { repo: "sei-protocol/seidroid", base: BASE_SHA, tier: "standard", patch: Buffer.from("diff\n").toString("base64") },
+  });
+  assert.equal(sub.status, 200);
+
+  // Advance past LOCAL_STUCK_JOB_MS; /local/patch transitions to running right before GET /local writes failed
+  clock += LOCAL_STUCK_JOB_MS + 1_000;
+  raceToRunningOnNextUpdate = true;
+  const poll = await call(serve, "GET", `/local?id=${sub.body.id}`, { token: "alice" });
+  assert.equal(poll.status, 200);
+  assert.equal(poll.body.status, "running");
+  assert.ok(await inner.getPatch(sub.body.id), "patch must not be deleted when reconciliation lost the race");
 });
