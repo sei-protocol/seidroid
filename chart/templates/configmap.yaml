@@ -17,6 +17,11 @@ data:
   SEIDROID_COMPARE_JOB: {{ .compare.job | quote }}
   SEIDROID_COMPARE_GUARD: {{ .compare.guard | quote }}
   SEIDROID_COMPARE_WAIT_MINUTES: {{ .compare.waitMinutes | quote }}
+  {{- with .localRunner }}
+  SEIDROID_LOCAL_RUNNER_REPO: {{ .repo | quote }}
+  SEIDROID_LOCAL_RUNNER_WORKFLOW: {{ .workflow | quote }}
+  SEIDROID_LOCAL_WORKFLOW: {{ .reusable | quote }}
+  {{- end }}
   {{- end }}
   {{- with .Values.config.sessions }}
   SEIDROID_SESSION_STORE: {{ .store | quote }}

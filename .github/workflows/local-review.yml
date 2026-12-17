@@ -1,0 +1,146 @@
+# seidroid local review: runs unpushed local diffs inside a private runner repository
+# (e.g. sei-protocol/platform) so code, patches, transcripts, and findings never appear
+# in public Actions logs or artifacts.
+name: seidroid local review
+
+on:
+  workflow_call:
+    inputs:
+      id:
+        description: Unique local review request ID.
+        type: string
+        required: true
+      ticket:
+        description: Short-lived signed local review ticket issued by the seidroid service.
+        type: string
+        required: true
+      service-url:
+        description: The seidroid service URL.
+        type: string
+        default: https://seidroid.dev.platform.sei.io
+      review-model:
+        type: string
+        default: anthropic/claude-opus-5-5
+      scout-models:
+        type: string
+        default: openai/gpt-6.2-sol
+      thinking:
+        type: string
+        default: high
+      scout-timeout-minutes:
+        type: number
+        default: 10
+      guidelines-file:
+        type: string
+        default: ''
+      extra-instructions:
+        type: string
+        default: ''
+      timeout-minutes:
+        type: number
+        default: 45
+      runs-on:
+        type: string
+        default: ubuntu-latest
+    secrets:
+      openai-api-key:
+        description: Needed by OpenAI scouts only where the org has not set up OpenAI workload identity federation.
+        required: false
+
+permissions: {}
+
+jobs:
+  local-review:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    concurrency:
+      group: seidroid-local-${{ inputs.id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Find this workflow's commit
+        id: self
+        run: |
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=seidroid" | jq -r .value)
+          # shellcheck disable=SC2016 # the single quotes hold JavaScript, not shell
+          node -e '
+            const c = JSON.parse(Buffer.from(process.argv[1].split(".")[1], "base64url"));
+            console.log(`repo=${c.job_workflow_ref.split("/").slice(0, 2).join("/")}\nsha=${c.job_workflow_sha}`);
+          ' "$token" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ steps.self.outputs.repo }}
+          ref: ${{ steps.self.outputs.sha }}
+          path: .seidroid
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: .seidroid/package-lock.json
+      - id: deps
+        run: npm ci --ignore-scripts --omit=dev
+        working-directory: .seidroid
+      - name: Install bubblewrap
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq bubblewrap
+          fi
+      - name: Fetch patch and read-only checkout token
+        id: fetch
+        env:
+          SERVICE: ${{ inputs.service-url }}
+        run: node .seidroid/src/job.ts local-fetch --service "$SERVICE" --out "$RUNNER_TEMP/seidroid-local"
+      - name: Check out target repository at base commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ steps.fetch.outputs.repo }}
+          ref: ${{ steps.fetch.outputs.base }}
+          token: ${{ steps.fetch.outputs.checkout_token }}
+          path: review/tree
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Run local review in sandbox and report verdict
+        id: review
+        env:
+          OPENAI_API_KEY: ${{ secrets.openai-api-key }}
+          OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.PLATFORM_CODE_AGENT_OPENAI_IDP_ID }}
+          OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.PLATFORM_CODE_AGENT_OPENAI_SVAC_ID }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.PLATFORM_CODE_AGENT_ANTHROPIC_FDRL_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.SEI_LABS_ANTHROPIC_ORG_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.PLATFORM_CODE_AGENT_ANTHROPIC_SVAC_ID }}
+          ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-identity-token
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.PLATFORM_CODE_AGENT_GCP_WIF_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.PLATFORM_CODE_AGENT_GCP_SERVICE_ACCOUNT }}
+          GCP_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/gcp-identity-token
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/gcp-credentials.json
+          GOOGLE_CLOUD_PROJECT: ${{ vars.PLATFORM_CODE_AGENT_GCP_PROJECT }}
+          GOOGLE_CLOUD_LOCATION: ${{ vars.PLATFORM_CODE_AGENT_GCP_LOCATION }}
+          AWS_BEDROCK_ROLE_ARN: ${{ vars.PLATFORM_CODE_AGENT_AWS_BEDROCK_ROLE_ARN }}
+          AWS_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/aws-identity-token
+          SERVICE: ${{ inputs.service-url }}
+          REVIEW_MODEL: ${{ inputs.review-model }}
+          SCOUT_MODELS: ${{ inputs.scout-models }}
+          THINKING: ${{ inputs.thinking }}
+          SCOUT_TIMEOUT_MINUTES: ${{ inputs.scout-timeout-minutes }}
+          EXTRA: ${{ inputs.extra-instructions }}
+          GUIDELINES: ${{ inputs.guidelines-file }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        run: >-
+          node .seidroid/src/job.ts local-review --service "$SERVICE" --work review --out "$RUNNER_TEMP/seidroid-out"
+          --meta "$RUNNER_TEMP/seidroid-local/meta.json" --patch "$RUNNER_TEMP/seidroid-local/patch.bin"
+          --home "$RUNNER_TEMP/seidroid-home" --review-model "$REVIEW_MODEL" --scout-models "$SCOUT_MODELS"
+          --thinking "$THINKING" --extra-instructions="$EXTRA" --guidelines-file "$GUIDELINES"
+          --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))" --scout-timeout-minutes "$SCOUT_TIMEOUT_MINUTES"
+      - name: Report early runner failure
+        if: (failure() || cancelled()) && steps.deps.outcome == 'success' && steps.review.outcome == 'skipped'
+        env:
+          SERVICE: ${{ inputs.service-url }}
+        run: node .seidroid/src/job.ts local-fail --service "$SERVICE" --state "local review runner failed before review started"
+      - name: Clean temporary files
+        if: always()
+        run: rm -rf review "$RUNNER_TEMP/seidroid-local" "$RUNNER_TEMP/seidroid-out" "$RUNNER_TEMP/seidroid-home"

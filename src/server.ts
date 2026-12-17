@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { GetObjectCommand, ListObjectsV2Command, NoSuchKey, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
@@ -7,6 +7,7 @@ import { all, client, type GitHub } from "./github.ts";
 import { githubKeys, verifyToken, type Claims } from "./oidc.ts";
 import { parseAccepted } from "./accepted.ts";
 import { comparer, pending, type CompareConfig } from "./compare.ts";
+import { LOCAL_STUCK_JOB_MS, MAX_LOCAL_PATCH, s3LocalStore, type LocalJob, type LocalReviewResult, type LocalStore } from "./local-store.ts";
 import { failureReason, metrics, recordRuns, runStats, type Metrics, type RunStats } from "./metrics.ts";
 import { publish, recordedHistory, type Outcome, type Report } from "./publish.ts";
 import { MARKER, replyBody, type Unapproved } from "./render.ts";
@@ -14,8 +15,8 @@ import type { Tier } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { files, MAX_SESSION } from "./session.ts";
 import { clip, guidelinesPath, oneLine } from "./text.ts";
-import { clipUtf8, DEFAULT_TICKET_TTL_SECONDS, MAX_TICKET_ASK_BYTES, type TicketSigner, type TriggerTicket } from "./ticket.ts";
-import { blockers, nonBlockers, parseSubmission, preExisting, reportedFindings, verdictOf, type Verdict } from "./verdict.ts";
+import { clipUtf8, DEFAULT_TICKET_TTL_SECONDS, MAX_TICKET_ASK_BYTES, type LocalTicket, type TicketSigner, type TriggerTicket } from "./ticket.ts";
+import { blockers, nonBlockers, parseSubmission, preExisting, reportedFindings, standing, verdictOf, type Verdict } from "./verdict.ts";
 
 export interface Config {
   /** Organisations whose repositories may publish. */
@@ -34,6 +35,12 @@ export interface Config {
   skipLabel?: string;
   /** Caller workflow filename dispatched by POST /trigger. Defaults to "seidroid.yml". */
   callerWorkflow?: string;
+  /** Private runner repository for CI-run local reviews (e.g. "sei-protocol/platform"). */
+  localRunnerRepo?: string;
+  /** Caller workflow filename dispatched in localRunnerRepo. Defaults to "seidroid-local.yml". */
+  localRunnerWorkflow?: string;
+  /** Reusable workflow a local-review runner's OIDC token must come from. */
+  localWorkflow?: string;
   /** Lifetime of a signed workflow_dispatch trigger ticket in seconds. Defaults to 3600. */
   ticketTtlSeconds?: number;
   /** Where to find v1's verdict on a commit reviewed in shadow; without it nothing is compared. */
@@ -45,11 +52,15 @@ export interface Config {
 export interface Deps {
   verify(token: string): Promise<Claims>;
   github(owner: string, repo: string): Promise<GitHub>;
+  /** readOnlyToken mints a contents:read installation token scoped to owner/repo for local review checkouts. */
+  readOnlyToken?(owner: string, repo: string): Promise<string>;
   bot(): Promise<string>;
-  /** userClient builds a GitHub client authenticated with a caller's user token for POST /trigger. */
+  /** userClient builds a GitHub client authenticated with a caller's user token for POST /trigger and /local. */
   userClient?(token: string): GitHub;
-  /** tickets signs and verifies short-lived workflow_dispatch trigger tickets. */
+  /** tickets signs and verifies short-lived workflow_dispatch trigger and local tickets. */
   tickets?: TicketSigner;
+  /** localStore keeps local review patches and job state (private S3 under review/<env>/local/). */
+  localStore?: LocalStore;
   /** repos lists the repositories the App is installed on, which the comparison looks at again after a restart. */
   repos?(): Promise<{ owner: string; repo: string }[]>;
   publish: typeof publish;
@@ -128,8 +139,10 @@ const REACTION: Record<string, string | null> = { working: "eyes", success: "+1"
 const REACTED_AT: Record<string, string> = { issue_comment: "issues", pull_request_review_comment: "pulls" };
 
 const MAX_REQUEST = 1 << 20;
+const MAX_LOCAL_REQUEST = 6 << 20;
 const COMPARE_EVERY_MS = 2 * 60_000;
 const SHA = /^[0-9a-f]{40}$/;
+const LOCAL_ID = /^[0-9a-f-]{8,64}$/;
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CALLER = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 const COMMITS_MS = 30_000;
@@ -141,6 +154,8 @@ const MAX_ASK_CHARS = 4000;
 export const DEFAULT_DEEP_DAILY_CAP = 10;
 export const DEFAULT_SKIP_LABEL = "ai: skip-review";
 export const DEFAULT_CALLER_WORKFLOW = "seidroid.yml";
+export const DEFAULT_LOCAL_RUNNER_WORKFLOW = "seidroid-local.yml";
+export const DEFAULT_LOCAL_WORKFLOW = "sei-protocol/seidroid/.github/workflows/local-review.yml";
 
 /** parseDeepDailyCap parses SEIDROID_DEEP_DAILY_CAP as a non-negative integer. */
 export function parseDeepDailyCap(raw: string): number {
@@ -177,6 +192,10 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
   const inFlight = new Map<string, { runId?: number; runUrl?: string; tier: Tier; at: number; ticketId?: string; exp?: number }>();
   const used = new Map<string, number>();
   const claimedTickets = new Map<string, { run: string; exp: number }>();
+  const memberCache = new Map<string, { ok: boolean; exp: number }>();
+  const runStatusCache = new Map<string, { checkedAt: number; status?: string; conclusion?: string | null }>();
+  const MEMBER_CACHE_TTL_MS = 5 * 60_000;
+  const LOCAL_RECONCILE_INTERVAL_MS = 60_000;
   const m = metrics();
   const cmp = cfg.compare && comparer(m, { ...cfg.compare, checkName: cfg.checkName }, deps);
   if (cmp) deps.schedule?.(() => cmp.tick());
@@ -435,20 +454,84 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
     return { sessions, key: `${prefix}${owner}/${repo}/${pr}/${q.get("shadow") === "false" ? "live" : "shadow"}/session.tar.zst` };
   };
 
+  /** authenticateUser verifies a human GitHub user token via GET /user, rejecting bots and installation tokens. */
+  const authenticateUser = async (req: IncomingMessage): Promise<{ login: string; callerGh: GitHub }> => {
+    const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
+    if (!token) throw new HttpError(401, "no token", "token");
+    const callerGh = userClient(token);
+    const who = await callerGh.rest<{ login?: string; type?: string }>("GET", "/user");
+    if (who.status === 0 || who.status === 429 || who.status >= 500) {
+      throw new HttpError(503, `GitHub temporarily unavailable when verifying user token (HTTP ${who.status})`, "github_unavailable");
+    }
+    if (who.status !== 200) throw new HttpError(401, "invalid GitHub user token", "token");
+    const login = who.data?.login;
+    if (who.data?.type !== "User" || typeof login !== "string" || login === "" || login.endsWith("[bot]")) {
+      throw new HttpError(403, "only a human GitHub user token may trigger reviews", "bot");
+    }
+    return { login, callerGh };
+  };
+
+  /** authorizeLocalRunner verifies that a local-review runner OIDC token comes from localRunnerRepo calling localWorkflow on trunk. */
+  const authorizeLocalRunner = async (req: IncomingMessage, rawTicket: unknown): Promise<{ claims: Claims; ticket: LocalTicket; targetGh: GitHub; targetOwner: string; targetRepo: string }> => {
+    if (!cfg.localRunnerRepo || !deps.tickets || !deps.localStore) {
+      throw new HttpError(501, "local review runner is not configured");
+    }
+    const localWorkflow = cfg.localWorkflow ?? DEFAULT_LOCAL_WORKFLOW;
+    const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
+    if (!token) throw new HttpError(401, "no token", "token");
+    const claims = await deps.verify(token).catch((e: Error) => {
+      throw new HttpError(401, e.message, "token");
+    });
+    if (claims.repository !== cfg.localRunnerRepo) {
+      throw new HttpError(403, `${claims.repository} is not the configured local runner ${cfg.localRunnerRepo}`, "runner");
+    }
+    if (claims.event_name !== "workflow_dispatch") {
+      throw new HttpError(403, `local review runner must run on workflow_dispatch, not ${claims.event_name}`, "event");
+    }
+    if (!claims.job_workflow_ref.startsWith(`${localWorkflow}@`)) {
+      throw new HttpError(403, `${claims.job_workflow_ref} is not ${localWorkflow}`, "workflow");
+    }
+    const nowSec = now() / 1000;
+    for (const [jti, exp] of used) if (exp < nowSec - 120) used.delete(jti);
+    if (used.has(claims.jti)) throw new HttpError(401, "token already used", "replay");
+    used.set(claims.jti, claims.exp);
+
+    const [rOwner, rRepo] = cfg.localRunnerRepo.split("/") as [string, string];
+    const runnerGh = await deps.github(rOwner, rRepo);
+    const [wOwner, wRepo] = localWorkflow.split("/");
+    const onTrunk = await runnerGh.rest<{ status: string }>("GET", `/repos/${wOwner}/${wRepo}/compare/${claims.job_workflow_sha}...${cfg.trunk}`);
+    if (onTrunk.status !== 200 || !["identical", "ahead"].includes(onTrunk.data.status)) {
+      throw new HttpError(403, `${claims.job_workflow_sha} is not on ${wOwner}/${wRepo}@${cfg.trunk}`, "trunk");
+    }
+    const runnerInfo = await must(runnerGh.rest<{ default_branch: string }>("GET", `/repos/${cfg.localRunnerRepo}`), "read the local runner repository");
+    if (claims.ref !== `refs/heads/${runnerInfo.default_branch}`) {
+      throw new HttpError(403, `local review runner must run on refs/heads/${runnerInfo.default_branch}, not ${claims.ref}`, "ref");
+    }
+
+    if (typeof rawTicket !== "string" || rawTicket === "") {
+      throw new HttpError(403, "local review runner requires a signed local ticket", "ticket");
+    }
+    let ticket: LocalTicket;
+    try {
+      ticket = deps.tickets.verifyLocal(rawTicket, Math.floor(now() / 1000));
+    } catch (e) {
+      throw new HttpError(403, `invalid local ticket: ${e instanceof Error ? e.message : String(e)}`, "ticket");
+    }
+    const [targetOwner, targetRepo] = ticket.repo.split("/") as [string, string];
+    if (!cfg.owners.includes(targetOwner)) throw new HttpError(403, `${targetOwner} may not use this service`, "owner");
+    const targetGh = await deps.github(targetOwner, targetRepo);
+    if (!(await member(targetGh, ticket.requester))) {
+      throw new HttpError(403, `${ticket.requester} is not an active member of ${cfg.team}`, "team");
+    }
+    return { claims, ticket, targetGh, targetOwner, targetRepo };
+  };
+
   const routes: Record<string, (req: IncomingMessage) => Promise<unknown>> = {
     "GET /healthz": async () => ({ ok: true }),
 
     "POST /trigger": async (req) => {
       if (!deps.tickets) throw new HttpError(501, "programmatic trigger is not configured");
-      const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
-      if (!token) throw new HttpError(401, "no token", "token");
-      const callerGh = userClient(token);
-      const who = await callerGh.rest<{ login?: string; type?: string }>("GET", "/user");
-      if (who.status !== 200) throw new HttpError(401, "invalid GitHub user token", "token");
-      const login = who.data?.login;
-      if (who.data?.type !== "User" || typeof login !== "string" || login === "" || login.endsWith("[bot]")) {
-        throw new HttpError(403, "only a human GitHub user token may trigger reviews", "bot");
-      }
+      const { login, callerGh } = await authenticateUser(req);
       const body = await json(req);
       if (typeof body.repo !== "string" || !REPO_NAME.test(body.repo)) throw new HttpError(400, "repo must be owner/repo");
       const [owner, repo] = body.repo.split("/") as [string, string];
@@ -653,6 +736,362 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
         inFlight.delete(flightKey);
         throw err;
       }
+    },
+
+    "POST /local": async (req) => {
+      if (!deps.tickets || !deps.localStore || !cfg.localRunnerRepo) {
+        throw new HttpError(501, "local review is not configured");
+      }
+      const { login, callerGh } = await authenticateUser(req);
+      const body = await json(req, MAX_LOCAL_REQUEST);
+      if (typeof body.repo !== "string" || !REPO_NAME.test(body.repo)) throw new HttpError(400, "repo must be owner/repo");
+      const [owner, repo] = body.repo.split("/") as [string, string];
+      if (!cfg.owners.includes(owner)) throw new HttpError(403, `${owner} may not use this service`, "owner");
+      if (typeof body.base !== "string" || !SHA.test(body.base)) throw new HttpError(400, "base must be a commit sha");
+      const tier = parseTier(body.tier);
+      if (body.ask !== undefined && typeof body.ask !== "string") throw new HttpError(400, "ask must be a string");
+      const ask = typeof body.ask === "string" ? clip(body.ask.trim(), MAX_ASK_CHARS) : "";
+      if (typeof body.patch !== "string" || body.patch.length === 0) throw new HttpError(400, "patch must be a non-empty base64 string");
+      const patchBytes = Buffer.from(body.patch, "base64");
+      if (patchBytes.length === 0) throw new HttpError(400, "patch must not be empty");
+      if (patchBytes.length > MAX_LOCAL_PATCH) {
+        throw new HttpError(413, `patch is ${patchBytes.length} bytes, exceeding the ${MAX_LOCAL_PATCH} byte limit`, { code: "patch_too_large" });
+      }
+
+      // Verify the caller's own token can read the target repository before acting as the App.
+      const callerRepo = await callerGh.rest<{ full_name?: string }>("GET", `/repos/${owner}/${repo}`);
+      if (callerRepo.status !== 200) {
+        throw new HttpError(403, `caller token cannot read ${owner}/${repo} (GitHub answered ${callerRepo.status}); grant repository read access`, "repo_access");
+      }
+
+      const gh = await deps.github(owner, repo);
+      if (!(await member(gh, login))) throw new HttpError(403, `${login} is not an active member of ${cfg.team}`, "team");
+      const targetInfo = await gh.rest<{ full_name?: string }>("GET", `/repos/${owner}/${repo}`);
+      const canonicalRepo = (targetInfo.status === 200 && targetInfo.data?.full_name) ? targetInfo.data.full_name : body.repo;
+      const baseCommit = await gh.rest<{ sha: string }>("GET", `/repos/${owner}/${repo}/commits/${body.base}`);
+      if (baseCommit.status === 404) throw new HttpError(400, `base commit ${body.base} does not exist on ${canonicalRepo}`);
+      if (baseCommit.status !== 200) throw new Error(`could not verify base commit ${body.base} on ${canonicalRepo}: ${baseCommit.status}`);
+
+      const [rOwner, rRepo] = cfg.localRunnerRepo.split("/") as [string, string];
+      const runnerGh = await deps.github(rOwner, rRepo);
+      const runnerInfo = await must(runnerGh.rest<{ default_branch: string }>("GET", `/repos/${cfg.localRunnerRepo}`), "read the local runner repository");
+      const runnerWorkflow = cfg.localRunnerWorkflow ?? DEFAULT_LOCAL_RUNNER_WORKFLOW;
+
+      const id = randomUUID();
+      const patchSha256 = createHash("sha256").update(patchBytes).digest("hex");
+      const deepKey = `local:${id}`;
+      let effectiveTier: Tier = tier;
+      let deepCapped = false;
+      if (tier === "deep" && !admitDeepKey(canonicalRepo, deepKey)) {
+        effectiveTier = "standard";
+        deepCapped = true;
+        m.refusals.inc({ route: "POST /local", reason: "deep_cap" });
+      }
+
+      const createdAt = now();
+      const job: LocalJob = {
+        id,
+        repo: canonicalRepo,
+        base: body.base,
+        patchSha256,
+        tier: effectiveTier,
+        deepCapped,
+        requester: login,
+        ...(ask ? { ask } : {}),
+        status: "queued",
+        createdAt,
+        updatedAt: createdAt,
+      };
+      let patchStored = false;
+      let jobStored = false;
+      const rollback = async (reason: string) => {
+        if (effectiveTier === "deep") releaseDeepKey(canonicalRepo, deepKey);
+        if (patchStored) await deps.localStore!.deletePatch(id).catch(() => {});
+        if (jobStored) {
+          await deps.localStore!.updateJob(id, { status: "failed", error: reason, updatedAt: now() }).catch(() => {});
+        }
+      };
+
+      let dispatched: { status: number; data?: { workflow_run_id?: number; html_url?: string } };
+      try {
+        await deps.localStore.putPatch(id, patchBytes);
+        patchStored = true;
+        await deps.localStore.putJob(job);
+        jobStored = true;
+
+        const ticket = deps.tickets.signLocal(
+          { id, repo: canonicalRepo, base: body.base, patchSha256, tier: effectiveTier, deepCapped, requester: login },
+          { ttlSeconds: cfg.ticketTtlSeconds, nowSeconds: Math.floor(createdAt / 1000) },
+        );
+        dispatched = await runnerGh.rest<{ workflow_run_id?: number; html_url?: string }>(
+          "POST",
+          `/repos/${cfg.localRunnerRepo}/actions/workflows/${encodeURIComponent(runnerWorkflow)}/dispatches`,
+          { ref: runnerInfo.default_branch, inputs: { id, ticket }, return_run_details: true },
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await rollback(`dispatch error: ${clip(oneLine(msg), 200)}`);
+        throw e;
+      }
+      if (dispatched.status !== 200 && dispatched.status !== 204) {
+        await rollback(`dispatch failed (${dispatched.status})`);
+        if (dispatched.status === 403) {
+          throw new HttpError(502, `the seidroid App lacks actions: write permission to dispatch ${runnerWorkflow} on ${cfg.localRunnerRepo}`);
+        }
+        throw new HttpError(502, `could not dispatch ${runnerWorkflow} on ${cfg.localRunnerRepo}@${runnerInfo.default_branch}: ${dispatched.status}`);
+      }
+
+      const runId = dispatched.data?.workflow_run_id;
+      const runUrl = dispatched.data?.html_url ?? (runId !== undefined ? `https://github.com/${cfg.localRunnerRepo}/actions/runs/${runId}` : undefined);
+      if (runId !== undefined || runUrl) {
+        await deps.localStore.updateJob(id, {
+          ...(runId !== undefined ? { dispatchedRunId: String(runId) } : {}),
+          ...(runUrl ? { runUrl } : {}),
+          updatedAt: now(),
+        }).catch((e: unknown) => {
+          console.error(JSON.stringify({ route: "POST /local", id, warn: "updateJob after dispatch failed", error: e instanceof Error ? e.message : String(e) }));
+        });
+      }
+      return {
+        id,
+        status: "queued",
+        repo: canonicalRepo,
+        base: body.base,
+        tier: effectiveTier,
+        requester: login,
+        ...(deepCapped ? { deepCapped: true, deepCap } : {}),
+        ...(runUrl ? { runUrl } : {}),
+      };
+    },
+
+    "GET /local": async (req) => {
+      if (!deps.localStore) throw new HttpError(501, "local review is not configured");
+      const { login } = await authenticateUser(req);
+      const id = new URL(req.url ?? "", "http://local").searchParams.get("id") ?? "";
+      if (!LOCAL_ID.test(id)) throw new HttpError(400, "id must be a local review id");
+      let job = await deps.localStore.getJob(id);
+      if (!job) throw new HttpError(404, `local review ${id} not found`);
+      if (job.requester !== login) throw new HttpError(403, "local review belongs to another requester", "requester");
+      const t = now();
+      const memberKey = login.toLowerCase();
+      const cachedMember = memberCache.get(memberKey);
+      if (!cachedMember || !cachedMember.ok || cachedMember.exp <= t) {
+        const [owner, repo] = job.repo.split("/") as [string, string];
+        const gh = await deps.github(owner, repo);
+        const ok = await member(gh, login);
+        if (!ok) {
+          memberCache.delete(memberKey);
+          throw new HttpError(403, `${login} is not an active member of ${cfg.team}`, "team");
+        }
+        if (memberCache.size > 1000) memberCache.clear();
+        memberCache.set(memberKey, { ok: true, exp: t + MEMBER_CACHE_TTL_MS });
+      }
+
+      // Reconcile stuck or externally terminated runner jobs so polling clients do not hang forever.
+      if (job.status === "queued" || job.status === "running") {
+        let terminalError: string | undefined;
+        let runActive = false;
+        const trackRunId = job.claimedRun ?? job.dispatchedRunId;
+        if (cfg.localRunnerRepo && trackRunId) {
+          let cached = runStatusCache.get(id);
+          if (!cached || t - cached.checkedAt >= LOCAL_RECONCILE_INTERVAL_MS) {
+            const [rOwner, rRepo] = cfg.localRunnerRepo.split("/") as [string, string];
+            const runnerGh = await deps.github(rOwner, rRepo).catch(() => undefined);
+            const runRes = runnerGh
+              ? await runnerGh.rest<{ status?: string; conclusion?: string | null }>("GET", `/repos/${cfg.localRunnerRepo}/actions/runs/${trackRunId}`).catch(() => undefined)
+              : undefined;
+            cached = runRes?.status === 200
+              ? { checkedAt: t, status: runRes.data?.status, conclusion: runRes.data?.conclusion }
+              : { checkedAt: t };
+            if (runStatusCache.size > 1000) runStatusCache.clear();
+            runStatusCache.set(id, cached);
+          }
+          if (cached.status === "completed") {
+            const latest = await deps.localStore.getJob(id);
+            if (latest && (latest.status === "completed" || latest.status === "failed")) {
+              job = latest;
+            } else {
+              terminalError = `local review workflow run ended without reporting a verdict (${cached.conclusion ?? "unknown"})`;
+            }
+          } else if (cached.status) {
+            runActive = true;
+          }
+        }
+        if (!terminalError && !runActive && (job.status === "queued" || job.status === "running") && t - job.updatedAt > LOCAL_STUCK_JOB_MS) {
+          terminalError = "local review timed out without reporting a verdict";
+        }
+        if (terminalError) {
+          const expectedStatus = job.status;
+          const expectedUpdatedAt = job.updatedAt;
+          const failedJob = await deps.localStore.updateJob(
+            id,
+            { status: "failed", error: terminalError, updatedAt: t },
+            (j) => (j.status === "queued" || j.status === "running") && j.status === expectedStatus && j.updatedAt === expectedUpdatedAt,
+          );
+          if (failedJob) job = failedJob;
+          if (job.status === "failed") {
+            runStatusCache.delete(id);
+            await deps.localStore.deletePatch(id).catch((e: unknown) => {
+              console.error(JSON.stringify({ route: "GET /local", id, warn: "deletePatch failed", error: e instanceof Error ? e.message : String(e) }));
+            });
+          }
+        }
+      } else {
+        runStatusCache.delete(id);
+      }
+
+      return {
+        id: job.id,
+        status: job.status,
+        repo: job.repo,
+        base: job.base,
+        tier: job.tier,
+        deepCapped: job.deepCapped,
+        ...(job.runUrl ? { runUrl: job.runUrl } : {}),
+        ...(job.result ? { result: job.result } : {}),
+        ...(job.error ? { error: job.error } : {}),
+      };
+    },
+
+    "POST /local/patch": async (req) => {
+      const body = await json(req);
+      const { claims, ticket, targetOwner, targetRepo } = await authorizeLocalRunner(req, body.ticket);
+      const job = await deps.localStore!.getJob(ticket.id);
+      if (!job) throw new HttpError(404, `local review ${ticket.id} not found`);
+      if (job.status === "completed" || job.status === "failed") {
+        throw new HttpError(409, `local review ${ticket.id} is already ${job.status}`, { code: "already_terminal" });
+      }
+      const runKey = String(claims.run_id);
+      if (job.dispatchedRunId && job.dispatchedRunId !== runKey) {
+        throw new HttpError(403, "ticket is bound to another dispatched workflow run", "ticket_replay");
+      }
+      const existingClaim = job.claimedRun ?? claimedTickets.get(`local:${ticket.id}`)?.run;
+      if (existingClaim && existingClaim !== runKey) {
+        throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
+      }
+      const winner = await deps.localStore!.claimRun(ticket.id, runKey);
+      if (winner !== runKey) {
+        claimedTickets.set(`local:${ticket.id}`, { run: winner, exp: ticket.exp });
+        throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
+      }
+      claimedTickets.set(`local:${ticket.id}`, { run: runKey, exp: ticket.exp });
+      const patch = await deps.localStore!.getPatch(ticket.id);
+      if (!patch) throw new HttpError(404, `patch for local review ${ticket.id} not found`);
+      const actualHash = createHash("sha256").update(patch).digest("hex");
+      if (actualHash !== ticket.patchSha256) {
+        throw new HttpError(409, "stored patch hash does not match signed ticket");
+      }
+      if (!deps.readOnlyToken) throw new HttpError(501, "read-only checkout tokens are not configured");
+      const checkoutToken = await deps.readOnlyToken(targetOwner, targetRepo);
+      const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
+      let applied = false;
+      const updated = await deps.localStore!.updateJob(
+        ticket.id,
+        { claimedRun: runKey, status: "running", runUrl, updatedAt: now() },
+        (j) => {
+          applied = j.status === "queued" || j.status === "running";
+          return applied;
+        },
+      );
+      if (!updated) throw new HttpError(404, `local review ${ticket.id} not found`);
+      if (!applied) {
+        throw new HttpError(409, `local review ${ticket.id} is already ${updated.status}`, { code: "already_terminal" });
+      }
+      return {
+        id: ticket.id,
+        repo: ticket.repo,
+        base: ticket.base,
+        tier: ticket.tier,
+        deepCapped: ticket.deepCapped,
+        ask: job.ask ?? "",
+        patchSha256: ticket.patchSha256,
+        patch: patch.toString("base64"),
+        checkoutToken,
+      };
+    },
+
+    "POST /local/result": async (req) => {
+      const body = await json(req);
+      const { claims, ticket, targetGh, targetOwner, targetRepo } = await authorizeLocalRunner(req, body.ticket);
+      const job = await deps.localStore!.getJob(ticket.id);
+      if (!job) throw new HttpError(404, `local review ${ticket.id} not found`);
+      const runKey = String(claims.run_id);
+      const existingClaim = job.claimedRun ?? (await deps.localStore!.getClaim(ticket.id)) ?? claimedTickets.get(`local:${ticket.id}`)?.run;
+      const isFailureReport = typeof (body.outcome as { failure?: unknown } | undefined)?.failure === "string";
+      if (!existingClaim) {
+        if (!isFailureReport) {
+          throw new HttpError(403, "ticket has not been admitted at /local/patch", "ticket_unbound");
+        }
+        if (job.dispatchedRunId && job.dispatchedRunId !== runKey) {
+          throw new HttpError(403, "ticket is bound to another dispatched workflow run", "ticket_replay");
+        }
+        const winner = await deps.localStore!.claimRun(ticket.id, runKey);
+        if (winner !== runKey) {
+          claimedTickets.set(`local:${ticket.id}`, { run: winner, exp: ticket.exp });
+          throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
+        }
+        claimedTickets.set(`local:${ticket.id}`, { run: runKey, exp: ticket.exp });
+      } else if (existingClaim !== runKey) {
+        throw new HttpError(403, "ticket is already bound to another workflow run", "ticket_replay");
+      }
+      if (job.status === "completed" || job.status === "failed") {
+        throw new HttpError(409, `local review ${ticket.id} is already ${job.status}`, { code: "already_terminal" });
+      }
+      const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
+      const durationSeconds = seconds(body.durationMs);
+      const runs = runStats(body.runs);
+      const cost = runs.reduce((sum, r) => sum + r.cost, 0);
+      const outcome = await outcomeOf(targetGh, `/repos/${targetOwner}/${targetRepo}`, ticket.base, body.outcome, guidelinesPath(body.guidelines));
+      let response: { id: string; status: "completed" | "failed" };
+      let applied = false;
+      const isActive = (j: LocalJob) => {
+        applied = j.status === "queued" || j.status === "running";
+        return applied;
+      };
+      if ("failure" in outcome) {
+        const updated = await deps.localStore!.updateJob(
+          ticket.id,
+          { status: "failed", runUrl, error: outcome.failure, updatedAt: now() },
+          isActive,
+        );
+        if (!updated) throw new HttpError(404, `local review ${ticket.id} not found`);
+        if (!applied) {
+          throw new HttpError(409, `local review ${ticket.id} is already ${updated.status}`, { code: "already_terminal" });
+        }
+        observeLocal(m, ticket.repo, ticket.tier, outcome, durationSeconds, runs);
+        response = { id: ticket.id, status: "failed" };
+      } else {
+        const v = outcome.verdict;
+        const pos = standing(v);
+        const result: LocalReviewResult = {
+          decision: pos.decision,
+          conclusion: pos.conclusion,
+          summary: v.submission.summary,
+          findings: reportedFindings(v),
+          blockers: blockers(v),
+          nonBlockers: nonBlockers(v),
+          preExisting: preExisting(v),
+          durationMs: typeof body.durationMs === "number" && Number.isFinite(body.durationMs) ? Math.max(0, Math.round(body.durationMs)) : 0,
+          cost,
+          tier: ticket.tier,
+          deepCapped: ticket.deepCapped,
+        };
+        const updated = await deps.localStore!.updateJob(
+          ticket.id,
+          { status: "completed", runUrl, result, updatedAt: now() },
+          isActive,
+        );
+        if (!updated) throw new HttpError(404, `local review ${ticket.id} not found`);
+        if (!applied) {
+          throw new HttpError(409, `local review ${ticket.id} is already ${updated.status}`, { code: "already_terminal" });
+        }
+        observeLocal(m, ticket.repo, ticket.tier, outcome, durationSeconds, runs);
+        response = { id: ticket.id, status: "completed" };
+      }
+      await deps.localStore!.deletePatch(ticket.id).catch((e: unknown) => {
+        console.error(JSON.stringify({ route: "POST /local/result", id: ticket.id, warn: "deletePatch failed", error: e instanceof Error ? e.message : String(e) }));
+      });
+      return response;
     },
 
     "POST /allow": async (req) => {
@@ -888,6 +1327,23 @@ function observe(m: Metrics, claims: Claims, shadow: boolean, includeNits: boole
   m.sessions.inc({ repo, mode, session: SESSION_STATES.includes(body.session) ? body.session : "unknown" });
 }
 
+/** observeLocal records a CI-run local review under separate local labels, with no GitHub placement or v1 comparison. */
+function observeLocal(m: Metrics, repo: string, tier: Tier, outcome: Outcome, took: number | undefined, runs: readonly RunStats[]): void {
+  const mode = "local";
+  const trigger = "local";
+  const v: Verdict | undefined = "verdict" in outcome ? outcome.verdict : undefined;
+  const conclusion = v ? standing(v).conclusion : "neutral";
+  m.reviews.inc({ repo, mode, trigger, tier, conclusion, settled: !v ? "none" : v.settledBy ? "scouts" : "review" });
+  if ("failure" in outcome) m.reviewFailures.inc({ repo, tier, reason: failureReason(outcome.failure) });
+  if (took !== undefined) m.reviewSeconds.observe({ repo, mode, tier }, took);
+  if (v) {
+    const severity = { blocker: blockers(v).length, suggestion: nonBlockers(v).length, nit: 0, pre_existing: preExisting(v).length };
+    for (const f of reportedFindings(v)) severity[f.severity]++;
+    for (const [s, n] of Object.entries(severity)) m.findings.inc({ repo, mode, tier, severity: s }, n);
+  }
+  recordRuns(m, repo, runs, tier);
+}
+
 /** sessionPrefix is a key prefix with its segments joined by single slashes and a trailing one, refusing . and .. segments. */
 export function sessionPrefix(raw: string): string {
   const segments = raw.split("/").filter((s) => s !== "");
@@ -970,8 +1426,8 @@ async function read(req: IncomingMessage, max: number): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-async function json(req: IncomingMessage): Promise<any> {
-  const raw = await read(req, MAX_REQUEST);
+async function json(req: IncomingMessage, max = MAX_REQUEST): Promise<any> {
+  const raw = await read(req, max);
   try {
     const body = JSON.parse(raw.toString("utf8"));
     if (typeof body !== "object" || body === null) throw new Error();
@@ -999,12 +1455,29 @@ if (import.meta.main) {
     deepDailyCap: parseDeepDailyCap(env("SEIDROID_DEEP_DAILY_CAP", String(DEFAULT_DEEP_DAILY_CAP))),
     skipLabel: env("SEIDROID_SKIP_LABEL", DEFAULT_SKIP_LABEL),
     callerWorkflow: env("SEIDROID_CALLER_WORKFLOW", DEFAULT_CALLER_WORKFLOW),
+    localRunnerRepo: env("SEIDROID_LOCAL_RUNNER_REPO", ""),
+    localRunnerWorkflow: env("SEIDROID_LOCAL_RUNNER_WORKFLOW", DEFAULT_LOCAL_RUNNER_WORKFLOW),
+    localWorkflow: env("SEIDROID_LOCAL_WORKFLOW", DEFAULT_LOCAL_WORKFLOW),
     sessionPrefix: env("SEIDROID_SESSION_PREFIX", ""),
   };
   const v1Check = env("SEIDROID_COMPARE_CHECK", "review");
   if (v1Check) cfg.compare = { check: v1Check, job: env("SEIDROID_COMPARE_JOB", "seidroid-review / Review"), guard: env("SEIDROID_COMPARE_GUARD", "seidroid-review / Guard"), waitMs: Number(env("SEIDROID_COMPARE_WAIT_MINUTES", "180")) * 60_000 };
   const audience = env("SEIDROID_AUDIENCE");
   if (!URL.canParse(audience) || new URL(audience).origin !== audience) throw new Error(`SEIDROID_AUDIENCE must be the service's own origin, such as https://seidroid.example, not ${JSON.stringify(audience)}`);
-  const serve = handler(cfg, { verify: (t) => verifyToken(t, audience, keys), github: (o, r) => app.forRepo(o, r), bot: () => app.bot(), tickets: app.ticketSigner(), repos: () => app.repos(cfg.owners), publish, schedule: (tick) => setInterval(() => void tick(), COMPARE_EVERY_MS), sessions: sessionStore(process.env) });
+  const localStore = process.env.SEIDROID_SESSION_STORE === "s3" && process.env.SEIDROID_SESSION_BUCKET
+    ? s3LocalStore(process.env.SEIDROID_SESSION_BUCKET, cfg.sessionPrefix ?? "")
+    : undefined;
+  const serve = handler(cfg, {
+    verify: (t) => verifyToken(t, audience, keys),
+    github: (o, r) => app.forRepo(o, r),
+    readOnlyToken: (o, r) => app.readOnlyToken(o, r),
+    bot: () => app.bot(),
+    tickets: app.ticketSigner(),
+    localStore,
+    repos: () => app.repos(cfg.owners),
+    publish,
+    schedule: (tick) => setInterval(() => void tick(), COMPARE_EVERY_MS),
+    sessions: sessionStore(process.env),
+  });
   createServer((req, res) => void serve(req, res)).listen(Number(env("PORT", "8080")));
 }

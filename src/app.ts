@@ -70,6 +70,19 @@ export class App {
     return this.login;
   }
 
+  /** readOnlyToken mints a short-lived contents:read installation token scoped strictly to owner/repo. */
+  async readOnlyToken(owner: string, repo: string): Promise<string> {
+    const app = client(this.jwt(), this.api);
+    const inst = await app.rest<{ id: number }>("GET", `/repos/${owner}/${repo}/installation`);
+    if (inst.status !== 200) throw new Error(`the App is not installed on ${owner}/${repo}: ${inst.status}`);
+    const res = await app.rest<{ token: string }>("POST", `/app/installations/${inst.data.id}/access_tokens`, {
+      repositories: [repo],
+      permissions: { contents: "read" },
+    });
+    if (res.status !== 201) throw new Error(`could not mint a read-only token for ${owner}/${repo}: ${res.status}`);
+    return res.data.token;
+  }
+
   /** ticketSigner signs and verifies short-lived workflow_dispatch trigger tickets using the App's key. */
   ticketSigner(): TicketSigner {
     return rsaTicketSigner(this.key);

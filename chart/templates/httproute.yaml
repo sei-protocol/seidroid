@@ -16,7 +16,7 @@ spec:
     {{- toYaml .Values.httpRoute.hostnames | nindent 4 }}
   rules:
     - matches:
-        {{- range list "/healthz" "/allow" "/history" "/publish" "/react" "/reply" "/session" "/trigger" }}
+        {{- range list "/healthz" "/allow" "/history" "/local" "/local/patch" "/local/result" "/publish" "/react" "/reply" "/session" "/trigger" }}
         - path:
             type: Exact
             value: {{ . }}

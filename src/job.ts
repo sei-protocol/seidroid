@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,7 @@ import { parseReplySubmission, QUESTION } from "./reply.ts";
 import { carriesOn, crossCheck, DEEP_REVIEW, readingOf, ScoutSubmission, scoutsFor, type ScoutModel, type ScoutRequest, type Tier } from "./scout.ts";
 import { scanSecrets } from "./secrets.ts";
 import { MAX_SESSION, pack, unpack } from "./session.ts";
-import { changedLines, clip, guidelinesPath, lineCount } from "./text.ts";
+import { changedLines, clip, guidelinesPath, lineCount, oneLine } from "./text.ts";
 import { TICKET_FORMAT } from "./ticket.ts";
 
 /** Event is the part of a workflow run's trigger the guard reads. */
@@ -725,16 +725,7 @@ async function review(o: Record<string, string>): Promise<void> {
   process.chdir(work);
   const transcript = keepsTranscripts(o);
 
-  let ticket = o.ticket || process.env.SEIDROID_TICKET || undefined;
-  if (!ticket && process.env.GITHUB_EVENT_NAME === "workflow_dispatch" && process.env.GITHUB_EVENT_PATH) {
-    try {
-      const ev = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-      if (typeof ev?.inputs?.ticket === "string" && ev.inputs.ticket.trim()) ticket = ev.inputs.ticket.trim();
-    } catch {
-      // ignore malformed event payload
-    }
-  }
-  if (ticket && process.env.GITHUB_ACTIONS === "true") process.stdout.write(`::add-mask::${ticket}\n`);
+  const ticket = readTicket(o);
   const sessionDir = o["session-dir"] || undefined;
   const of = { pr, comment: Number(o.comment) || 0, shadow: o.shadow !== "false", ...(ticket ? { ticket } : {}) };
   const session = sessionDir ? await loadSession(o.service, of, sessionDir) : "off";
@@ -968,9 +959,170 @@ function cache(o: Record<string, string>): void {
   );
 }
 
+/** readTicket reads a signed ticket from CLI flags, env, or the workflow_dispatch event payload and masks it in Actions logs. */
+function readTicket(o: Record<string, string>): string | undefined {
+  let ticket = o.ticket || process.env.SEIDROID_TICKET || undefined;
+  if (!ticket && process.env.GITHUB_EVENT_NAME === "workflow_dispatch" && process.env.GITHUB_EVENT_PATH) {
+    try {
+      const ev = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+      if (typeof ev?.inputs?.ticket === "string" && ev.inputs.ticket.trim()) ticket = ev.inputs.ticket.trim();
+    } catch {
+      // ignore malformed event payload
+    }
+  }
+  if (ticket && !TICKET_FORMAT.test(ticket)) return undefined;
+  if (ticket && process.env.GITHUB_ACTIONS === "true") process.stdout.write(`::add-mask::${ticket}\n`);
+  return ticket;
+}
+
+/** localFetch fetches the signed local review patch and read-only checkout token from the service and verifies the patch hash. */
+async function localFetch(o: Record<string, string>): Promise<void> {
+  const ticket = readTicket(o);
+  if (!ticket) throw new Error("signed local review ticket is required");
+  const out = path.resolve(o.out);
+  mkdirSync(out, { recursive: true, mode: 0o700 });
+  const got = await service(o.service, "/local/patch", { ticket }) as {
+    id: string;
+    repo: string;
+    base: string;
+    tier: Tier;
+    deepCapped: boolean;
+    ask?: string;
+    patchSha256: string;
+    patch: string;
+    checkoutToken: string;
+  };
+  if (got.checkoutToken) console.log(`::add-mask::${got.checkoutToken}`);
+  const patchBytes = Buffer.from(got.patch, "base64");
+  const actualHash = createHash("sha256").update(patchBytes).digest("hex");
+  if (actualHash !== got.patchSha256) {
+    throw new Error("fetched patch SHA-256 does not match signed ticket");
+  }
+  const patchPath = path.join(out, "patch.bin");
+  const metaPath = path.join(out, "meta.json");
+  writeFileSync(patchPath, patchBytes, { mode: 0o600 });
+  writeFileSync(metaPath, JSON.stringify({ id: got.id, repo: got.repo, base: got.base, tier: got.tier, deepCapped: got.deepCapped, ask: got.ask ?? "" }), { mode: 0o600 });
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `id=${got.id}\nrepo=${got.repo}\nbase=${got.base}\ntier=${got.tier}\ncheckout_token=${got.checkoutToken}\n`);
+  }
+  console.log(`fetched local review ${got.id} (${got.repo} @ ${got.base.slice(0, 12)}, tier: ${got.tier})`);
+}
+
+/** localReview applies the fetched patch, runs scouts and Opus inside bwrap, and reports only the verdict to POST /local/result. */
+async function localReview(o: Record<string, string>): Promise<void> {
+  const started = Date.now();
+  const ticket = readTicket(o);
+  if (!ticket) throw new Error("signed local review ticket is required");
+  const meta = JSON.parse(readFileSync(path.resolve(o.meta), "utf8")) as {
+    id: string;
+    repo: string;
+    base: string;
+    tier: Tier;
+    deepCapped: boolean;
+    ask: string;
+  };
+  const work = path.resolve(o.work);
+  const tree = path.join(work, TREE);
+  const out = path.resolve(o.out);
+  mkdirSync(out, { recursive: true, mode: 0o700 });
+  const guidelines = guidelinesPath(o["guidelines-file"]);
+
+  const report = async (outcome: unknown) => {
+    const res = await service(o.service, "/local/result", {
+      ticket,
+      outcome,
+      guidelines,
+      runs: runsIn(out),
+      durationMs: Date.now() - started,
+    });
+    console.log(`local review ${meta.id}: ${res?.status ?? "reported"}`);
+  };
+
+  let shell: Shell = { ready: Promise.resolve(), stop: () => {} };
+  let reported = false;
+  try {
+    const patchPath = path.resolve(o.patch);
+    try {
+      execFileSync("git", ["-C", tree, "apply", "--binary", "--index", "-p1", patchPath], { stdio: ["ignore", "ignore", "pipe"] });
+    } catch {
+      await report({ failure: "could not apply local patch cleanly onto the base commit" });
+      reported = true;
+      return;
+    } finally {
+      rmSync(patchPath, { force: true });
+    }
+
+    const diff = git(tree, "diff", "--cached", "-U3", "--submodule=short", "--no-ext-diff", "--no-color", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/");
+    writeFileSync(path.join(work, DIFF), diff);
+    let standards = "";
+    try {
+      standards = git(tree, "show", `${meta.base}:${guidelines}`);
+    } catch {}
+    if (standards) writeFileSync(path.join(work, STANDARDS), standards);
+    writeFileSync(path.join(work, INTENT), `# Local review\n\nUnpushed local changes on ${meta.repo} against ${meta.base}.\n`);
+
+    const diffLines = changedLines(diff);
+    const fileLines = lineCount(diff);
+    const hasStandards = standards !== "";
+    const tier: Tier = meta.tier === "deep" ? "deep" : "standard";
+    const timeoutMs = Number(o["timeout-seconds"]) * 1000;
+    const scouts = scoutsFor(tier, lines(o["scout-models"]), o.thinking);
+    const reviewModel = tier === "deep" ? DEEP_REVIEW.model : o["review-model"];
+    const reviewThinking = tier === "deep" ? DEEP_REVIEW.thinking : o.thinking;
+    const scoutMs = scoutTimeout(o["scout-timeout-minutes"], timeoutMs);
+
+    shell = readyShell({ ...o, prepare: "", warm: "" }, work, { prepare: PREPARE_MS, warm: WARM_MS, by: Date.now() + scoutMs });
+    process.chdir(work);
+
+    const pinsCheck = verifyActionPins(diff).catch((): ActionPinReport => ({ pins: [], omitted: 0 }));
+    const readings = await scout({
+      models: scouts,
+      request: { repo: meta.repo, pr: 0, diffLines, fileLines },
+      work,
+      out,
+      base: meta.base,
+      head: meta.base,
+      timeoutMs: scoutMs,
+      transcript: false,
+    });
+    const actionPins = await pinsCheck;
+    await shell.ready;
+    const request: Request = {
+      repo: meta.repo,
+      pr: 0,
+      diffLines,
+      hasTree: true,
+      hasStandards,
+      hasShell: shell.home !== undefined,
+      includeNits: false,
+      extraInstructions: o["extra-instructions"] || undefined,
+      ask: meta.ask || undefined,
+      actionPins,
+      scouts: readings,
+      threads: [],
+    };
+    const dir = path.join(out, "review");
+    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs, home: shell.home, transcript: false });
+    const s = submitted(dir);
+    let outcome: unknown = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
+    if (scanSecrets(JSON.stringify(outcome), held())) outcome = { failure: "the review's answer carried a credential, so it was withheld" };
+    reported = true;
+    await report(outcome);
+  } catch (e) {
+    if (!reported) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await report({ failure: `local review failed: ${clip(oneLine(msg), 400)}` }).catch(() => {});
+    }
+    throw e;
+  } finally {
+    shell.stop();
+    await shell.ready;
+  }
+}
+
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier", "deep-capped", "ticket",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier", "deep-capped", "ticket", "meta", "patch",
 ];
 
 async function main(): Promise<void> {
@@ -983,7 +1135,15 @@ async function main(): Promise<void> {
   if (positionals[0] === "reply") return reply(o);
   if (positionals[0] === "react") return react(o);
   if (positionals[0] === "cache") return cache(o);
-  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache [--option value ...]");
+  if (positionals[0] === "local-fetch") return localFetch(o);
+  if (positionals[0] === "local-review") return localReview(o);
+  if (positionals[0] === "local-fail") {
+    const ticket = readTicket(o);
+    if (!ticket) throw new Error("signed local review ticket is required");
+    await service(o.service, "/local/result", { ticket, outcome: { failure: o.state || "runner failed before review" }, runs: [], durationMs: 0 });
+    return;
+  }
+  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache|local-fetch|local-review [--option value ...]");
   const ev: Event = { name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR!, payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")) };
   const opts = { phrase: o["trigger-phrase"], skipLabel: o["skip-review-label"], reReviewOnPush: o["re-review-on-push"] === "true", allowedBots: lines(o["allowed-bots"]), shadow: o.shadow !== "false" };
   const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment, tier, ticket) => service(o.service, "/allow", { pr, comment, ...(tier === "deep" ? { tier } : {}), ...(ticket ? { ticket } : {}) }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));

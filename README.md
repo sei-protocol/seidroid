@@ -56,6 +56,35 @@ set `require-verified-commits: true` get an approval only when every commit on t
 since the App's last approval there carries a signature GitHub verified, committed by a team
 member. Callers that do not send it, such as v0.3.4, approve as if it were off.
 
+## Local review
+
+Developers and agents can request a review of unpushed local changes without opening a pull request
+or exposing code in public GitHub Actions logs:
+
+```sh
+seidroid review --local [--base <ref>] [--staged] [--resume <id>] [--deep] [--ask "..."] [--json] [--no-wait]
+```
+
+Nothing runs on the developer's machine except git patch generation and polling. By default the CLI
+computes the merge base with `origin`'s default branch (which must exist on `origin`), builds a
+binary-safe patch (`git diff --binary`) covering all local commits, uncommitted changes, untracked
+files, and binary files (or staged changes only with `--staged`), enforces a 4 MiB patch cap, and
+uploads it to `POST /local` using the developer's GitHub user token.
+
+The service stores the patch in its private S3 bucket under `review/<env>/local/`, applies the
+per-repository daily deep cap, and dispatches the private runner workflow in `sei-protocol/platform`
+(`.github/workflows/seidroid-local.yml`) with a signed ticket bound to the request ID, repository,
+base SHA, patch SHA-256, tier, and requester. The reusable workflow
+(`.github/workflows/local-review.yml`) checks out the target repository at the base SHA with a
+short-lived `contents: read` App installation token, fetches and verifies the patch, runs the
+scouts and Opus review inside `bwrap` via OIDC model federation, reports only the verdict back to
+the service, and deletes the patch from S3. No reviews, checks, comments, reactions, or artifacts
+are created on GitHub.
+
+`--wait` is enabled by default; the CLI polls `GET /local?id=<id>` (authorized only to the
+requester) and prints the verdict locally. Exit codes are `0` (clean or queued with `--no-wait`),
+`2` (blockers / request changes), and `1` (error).
+
 ## Programmatic CI trigger
 
 Agents and scripts can request a CI review without posting a PR comment via `POST /trigger` on

@@ -64,6 +64,14 @@ config:
       prefix: ""
       # The bucket's region. Empty leaves it to the pod's AWS environment.
       region: ""
+  # Private runner repository and workflow for CI-run local reviews (seidroid review --local).
+  localRunner:
+    # Private repository whose GitHub Actions runs local reviews. Empty disables /local.
+    repo: sei-protocol/platform
+    # Workflow filename dispatched in localRunner.repo.
+    workflow: seidroid-local.yml
+    # Reusable workflow a local-review runner's OIDC token must come from.
+    reusable: sei-protocol/seidroid/.github/workflows/local-review.yml
 
 # More ConfigMaps or Secrets to load settings from, as container envFrom
 # entries. The chart's own settings win over the same key in one of these.
