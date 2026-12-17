@@ -36,6 +36,14 @@ test("scoutPrompt points at the diff and the submit tool", () => {
   assert.match(p, /o\/r#3/);
   assert.match(p, /pr\.diff in your working directory, 30 lines/);
   assert.match(p, /submit_findings/);
+  assert.doesNotMatch(p, /standards\.md/);
+});
+
+test("scoutPrompt includes standards.md when hasStandards is set", () => {
+  const p = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30, hasStandards: true });
+  assert.match(p, /Also read standards\.md, the repository's own review standards and agent guides/);
+  const s = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30, hasStandards: true, since: { lines: 4, fileLines: 12, findings: [] } });
+  assert.match(s, /Also read standards\.md/);
 });
 
 test("scoutPrompt with an earlier reading points at what changed and what it found then", () => {
