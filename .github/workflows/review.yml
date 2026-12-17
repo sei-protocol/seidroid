@@ -140,8 +140,9 @@ on:
       go-toolchain:
         description: >-
           Provision the Go version pinned by the root go.mod and a pre-downloaded module cache for
-          the offline sandbox: `auto` (default) enables it when go.mod exists and prepare is empty,
-          `on` enables it whenever go.mod exists, and `off` disables it.
+          the offline sandbox: `auto` (default) enables it for public repos when go.mod exists and
+          prepare is empty, `on` enables it whenever go.mod exists (explicit opt-in for private
+          repos or with prepare), and `off` disables it.
         type: string
         default: auto
       # Optional build/dependency cache restored before the review (and reply) and saved after
@@ -337,6 +338,7 @@ jobs:
         env:
           GO_TOOLCHAIN: ${{ inputs.go-toolchain }}
           PREPARE: ${{ inputs.prepare }}
+          PRIVATE: ${{ github.event.repository.private == true }}
           CACHE_OS: ${{ runner.os }}
           CACHE_ARCH: ${{ runner.arch }}
           SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-go-cache-ok
@@ -405,7 +407,6 @@ jobs:
           WARM: ${{ inputs.warm }}
           GO_MODCACHE: ${{ steps.setup-go.outcome == 'success' && steps.go-config.outputs.path || '' }}
           GO_VERSION: ${{ steps.setup-go.outcome == 'success' && steps.go-config.outputs.version || '' }}
-          GO_MOD_OK: ${{ runner.temp }}/seidroid-go/mod-ok
           APPROVE: ${{ inputs.approve-on-success }}
           VERIFIED_COMMITS: ${{ inputs.require-verified-commits }}
           GUIDELINES: ${{ inputs.guidelines-file }}
@@ -417,7 +418,7 @@ jobs:
           --review-model "$REVIEW_MODEL" --scout-models "$SCOUT_MODELS" --thinking "$THINKING"
           --nitpick-label "$NITPICK" --extra-instructions="$EXTRA" --ask="$ASK"
           --home "$RUNNER_TEMP/seidroid-home" --prepare="$PREPARE" --warm="$WARM"
-          --go-modcache "$GO_MODCACHE" --go-version "$GO_VERSION" --go-mod-ok "$GO_MOD_OK"
+          --go-modcache "$GO_MODCACHE" --go-version "$GO_VERSION"
           --approve-on-success "$APPROVE" --require-verified-commits "$VERIFIED_COMMITS" --guidelines-file "$GUIDELINES" --private "$PRIVATE"
           --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))" --scout-timeout-minutes "$SCOUT_TIMEOUT_MINUTES"
       # Save only on pull_request (scoped to refs/pull/<N>/merge), never on comment events
@@ -440,27 +441,6 @@ jobs:
         with:
           path: ${{ steps.cache-config.outputs.path }}
           key: ${{ steps.cache-config.outputs.key }}
-      - name: Validate Go module cache
-        id: go-cache-save-check
-        if: >-
-          steps.setup-go.outcome == 'success' &&
-          steps.go-config.outputs.path != '' &&
-          steps.go-cache.outputs.cache-hit != 'true' &&
-          github.event_name == 'pull_request'
-        continue-on-error: true
-        env:
-          CACHE_PATH: ~/mod
-          SEIDROID_GO_MOD_OK: ${{ runner.temp }}/seidroid-go/mod-ok
-        run: >-
-          test -f "$SEIDROID_GO_MOD_OK" &&
-          node .seidroid/src/job.ts cache --check true --work review --home "$RUNNER_TEMP/seidroid-go"
-      - name: Save Go module cache
-        if: steps.go-cache-save-check.outcome == 'success' && steps.go-cache-save-check.outputs.ok == 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ steps.go-config.outputs.path }}
-          key: ${{ steps.go-config.outputs.key }}
       - name: React to the outcome
         if: always() && inputs.shadow == false && needs.guard.outputs.comment != '0' && github.event_name != 'pull_request_review'
         env:
@@ -573,6 +553,7 @@ jobs:
         env:
           GO_TOOLCHAIN: ${{ inputs.go-toolchain }}
           PREPARE: ${{ inputs.prepare }}
+          PRIVATE: ${{ github.event.repository.private == true }}
           CACHE_OS: ${{ runner.os }}
           CACHE_ARCH: ${{ runner.arch }}
           SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-go-cache-ok
@@ -599,7 +580,6 @@ jobs:
         with:
           path: ${{ steps.go-config.outputs.path }}
           key: ${{ steps.go-config.outputs.key }}
-          restore-keys: ${{ steps.go-config.outputs.restore-keys }}
       - name: Verify Go module cache restore
         if: steps.go-cache.outputs.cache-matched-key != ''
         run: test -f "$RUNNER_TEMP/seidroid-go-cache-ok"
@@ -632,15 +612,15 @@ jobs:
           THINKING: ${{ inputs.thinking }}
           EXTRA: ${{ inputs.extra-instructions }}
           PREPARE: ${{ inputs.prepare }}
-          GO_MODCACHE: ${{ steps.setup-go.outcome == 'success' && steps.go-config.outputs.path || '' }}
-          GO_VERSION: ${{ steps.setup-go.outcome == 'success' && steps.go-config.outputs.version || '' }}
+          GO_MODCACHE: ${{ steps.setup-go.outcome == 'success' && steps.go-cache.outputs.cache-hit == 'true' && steps.go-config.outputs.path || '' }}
+          GO_VERSION: ${{ steps.setup-go.outcome == 'success' && steps.go-cache.outputs.cache-hit == 'true' && steps.go-config.outputs.version || '' }}
           PRIVATE: ${{ github.event.repository.private == true }}
         run: >-
           node .seidroid/src/job.ts reply --service "$SERVICE" --pr "$PR" --head "$HEAD" --comment "$COMMENT" --shadow "$SHADOW"
           --trigger-phrase "$PHRASE" --skip-review-label "$SKIP" --work review --out "$RUNNER_TEMP/seidroid-out" --session-dir "$RUNNER_TEMP/seidroid-session"
           --review-model "$REVIEW_MODEL" --thinking "$THINKING"
           --extra-instructions="$EXTRA" --home "$RUNNER_TEMP/seidroid-home" --prepare="$PREPARE"
-          --go-modcache "$GO_MODCACHE" --go-version "$GO_VERSION" --timeout-seconds 600 --private "$PRIVATE"
+          --go-modcache "$GO_MODCACHE" --go-version "$GO_VERSION" --go-mod-download false --timeout-seconds 600 --private "$PRIVATE"
       - name: Take the eyes back
         if: always() && steps.reply.outputs.run != 'true' && github.event_name != 'pull_request_review'
         env:

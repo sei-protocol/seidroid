@@ -38,11 +38,14 @@ level and, when it was cut off, that it timed out.
 ## The review's shell
 
 The review and replies get a shell where each command the model runs is sandboxed in the
-reviewed tree without the network. For Go repositories with a root `go.mod` and no custom
-`prepare`, `go-toolchain` (`auto` by default; `on` or `off` to override) installs the Go version
-pinned by `go.mod`, pre-downloads its module cache inside the sandbox while the scouts read,
-caches that module cache per pull request, and mounts it read-only during the review with
-`GOPROXY=off`, `GOSUMDB=off`, and `GOTOOLCHAIN=local`. A caller's `prepare` runs first in that tree
+reviewed tree without the network. For public Go repositories with a root `go.mod` and no custom
+`prepare`, `go-toolchain` (`auto` by default; `on` to opt in for private repos or with `prepare`,
+`off` to disable) installs the Go version pinned by `go.mod`, restores any default-branch
+`seidroid-go-mod-*` cache, pre-downloads missing modules inside a read-only-tree sandbox while the
+scouts read (replies are restore-only so comments never block on a cold download, and `pull_request`
+runs do not save per-PR module caches so open PRs cannot exhaust the Actions cache quota), and
+mounts the cache read-only during offline steps with `GOPROXY=off`, `GOSUMDB=off`, and
+`GOTOOLCHAIN=local`. A caller's `prepare` runs first in that tree
 with the network, to fetch what building it needs, such as `cargo fetch --locked`. A review also runs
 `warm`, if set, after `prepare` and offline in the review's sandbox, to build the tree while the
 scouts read: `cargo test --workspace --no-run --offline` for a Rust workspace, or

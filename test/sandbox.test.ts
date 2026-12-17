@@ -27,6 +27,9 @@ test("bwrapArgs mounts roBinds read-only, rwBinds writable, keeps .git read-only
   assert.ok(proxyIdx > clearIdx, "extra env must come after --clearenv");
   assert.equal(args[proxyIdx + 1], "off");
   assert.equal(args[args.indexOf("GOTOOLCHAIN") + 1], "local");
+
+  const roWork = bwrapArgs({ work: "/w/tree", readOnlyWork: true, home: "/h", path: "/usr/bin:/bin" });
+  assert.equal(roWork[roWork.indexOf("/w/tree") - 1], "--ro-bind");
 });
 
 test("a sandboxed command sees no credential, network, process or file outside its jail, and cannot change the checkout's git metadata", { skip: !canSandbox() && "bubblewrap cannot sandbox here" }, () => {

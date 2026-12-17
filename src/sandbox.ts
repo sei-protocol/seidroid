@@ -8,6 +8,8 @@ const HIDDEN = ["/tmp", "/home", "/root", "/run", "/mnt"];
 export interface Jail {
   /** work is the directory the command may change, besides home. */
   work: string;
+  /** readOnlyWork mounts work read-only instead of writable (e.g. for dependency downloads that must not mutate the tree). */
+  readOnlyWork?: boolean;
   /** readOnly is a directory around work the command may read but not change. */
   readOnly?: string;
   /** roBinds are additional host paths mounted read-only inside the sandbox. */
@@ -35,7 +37,7 @@ export function bwrapArgs(j: Jail, cwd = j.work): string[] {
     ...(j.net ? ["--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"] : []),
     ...(j.readOnly ? ["--ro-bind", j.readOnly, j.readOnly] : []),
     ...(j.roBinds ?? []).flatMap((d) => ["--ro-bind", d, d]),
-    "--bind", j.home, j.home, "--bind", j.work, j.work,
+    "--bind", j.home, j.home, j.readOnlyWork ? "--ro-bind" : "--bind", j.work, j.work,
     ...(j.rwBinds ?? []).flatMap((d) => ["--bind", d, d]),
     "--ro-bind-try", path.join(j.work, ".git"), path.join(j.work, ".git"), "--chdir", cwd,
     "--clearenv", "--setenv", "PATH", j.path, "--setenv", "HOME", j.home, "--setenv", "TMPDIR", "/tmp", "--setenv", "LANG", "C.UTF-8",

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { goConfig, goEnv, parseGoMode, parseGoVersion } from "../src/go.ts";
+import { readyShell } from "../src/job.ts";
 import { modelEnv } from "../src/run.ts";
 import { canSandbox } from "../src/sandbox.ts";
 
@@ -61,6 +62,8 @@ test("goConfig respects auto/on/off, prepare, and derives module cache keys from
   assert.notEqual(withSum.key, noSum.key);
 
   assert.equal(goConfig({ mode: "auto", prepare: "go mod download", tree, home, os: "Linux", arch: "X64" }).enabled, false);
+  assert.equal(goConfig({ mode: "auto", prepare: "", isPrivate: true, tree, home, os: "Linux", arch: "X64" }).enabled, false);
+  assert.equal(goConfig({ mode: "on", prepare: "", isPrivate: true, tree, home, os: "Linux", arch: "X64" }).enabled, true);
   assert.equal(goConfig({ mode: "on", prepare: "echo hi", tree, home, os: "Linux", arch: "X64" }).enabled, true);
   assert.equal(goConfig({ mode: "off", prepare: "", tree, home, os: "Linux", arch: "X64" }).enabled, false);
 });
@@ -83,8 +86,8 @@ test("goEnv isolates offline builds and sets writable download flags", () => {
     GOCACHE: "/tmp/home/.cache/go-build",
     GOTOOLCHAIN: "local",
     GOFLAGS: "-modcacherw",
-    GOWORK: "off",
   });
+  assert.equal("GOWORK" in dl, "GOWORK" in off);
 });
 
 test("modelEnv strips ambient SEIDROID_GO_MODCACHE and sets it only when passed", () => {
@@ -117,8 +120,16 @@ test("job.ts go-config emits GITHUB_OUTPUT and respects go-toolchain=off", () =>
   assert.match(readFileSync(ghOut, "utf8"), /enabled=false/);
 
   writeFileSync(ghOut, "");
+  const priv = spawnSync(process.execPath, [path.resolve("src/job.ts"), "go-config", "--work", work, "--home", home], {
+    env: { ...process.env, GITHUB_OUTPUT: ghOut, GO_TOOLCHAIN: "auto", PREPARE: "", PRIVATE: "true", CACHE_OS: "Linux", CACHE_ARCH: "X64" },
+    encoding: "utf8",
+  });
+  assert.equal(priv.status, 0, priv.stderr);
+  assert.match(readFileSync(ghOut, "utf8"), /enabled=false/);
+
+  writeFileSync(ghOut, "");
   const auto = spawnSync(process.execPath, [path.resolve("src/job.ts"), "go-config", "--work", work, "--home", home], {
-    env: { ...process.env, GITHUB_OUTPUT: ghOut, GO_TOOLCHAIN: "auto", PREPARE: "", CACHE_OS: "Linux", CACHE_ARCH: "X64" },
+    env: { ...process.env, GITHUB_OUTPUT: ghOut, GO_TOOLCHAIN: "auto", PREPARE: "", PRIVATE: "false", CACHE_OS: "Linux", CACHE_ARCH: "X64" },
     encoding: "utf8",
   });
   assert.equal(auto.status, 0, auto.stderr);
@@ -130,4 +141,32 @@ test("job.ts go-config emits GITHUB_OUTPUT and respects go-toolchain=off", () =>
   } else {
     assert.match(out, /enabled=false/);
   }
+});
+
+test("readyShell keeps tree read-only during go mod download, keeps GOMODCACHE writable during prepare, and supports restore-only mode", { skip: !canSandbox() && "bubblewrap cannot sandbox here" }, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "go-shell-"));
+  const work = path.join(root, "review");
+  const tree = path.join(work, "tree");
+  const home = path.join(root, "home");
+  const modCache = path.join(root, "mod");
+  const out = path.join(root, "out");
+  mkdirSync(tree, { recursive: true });
+
+  // Restore-only mode (used by replies on cache hit) skips download and marks goReady immediately.
+  const restored = readyShell({ home, out, "go-modcache": modCache, "go-mod-download": "false" }, work);
+  await restored.ready;
+  assert.equal(restored.goReady, true);
+  assert.equal(existsSync(path.join(out, "shell.json")), false);
+
+  // Download with a broken go.mod fails without mutating tree and leaves goReady false; prepare can still write GOMODCACHE.
+  writeFileSync(path.join(tree, "go.mod"), "not a valid go.mod\n");
+  const s = readyShell(
+    { home, out, "go-modcache": modCache, prepare: 'touch "$GOMODCACHE/prepare-ok"' },
+    work,
+    { prepare: 30_000, warm: 30_000 },
+  );
+  await s.ready;
+  assert.equal(s.goReady, false);
+  assert.equal(existsSync(path.join(tree, "go.sum")), false);
+  assert.equal(existsSync(path.join(modCache, "prepare-ok")), true);
 });

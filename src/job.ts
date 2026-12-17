@@ -595,6 +595,7 @@ const told = (name: string, s: Step): string => `${name} ${s.outcome}${s.detail 
 export interface Shell {
   home?: string;
   goModCache?: string;
+  goReady?: boolean;
   ready: Promise<void>;
   stop: () => void;
 }
@@ -615,31 +616,37 @@ export function readyShell(o: Record<string, string>, work: string, ms: { prepar
     return none;
   }
   const goModCache = o["go-modcache"] || undefined;
+  const goDownload = Boolean(goModCache) && o["go-mod-download"] !== "false";
   mkdirSync(o.home, { recursive: true });
   if (goModCache) mkdirSync(goModCache, { recursive: true });
-  if (!o.prepare && !o.warm && !goModCache) return { ...none, home: o.home };
+  if (!o.prepare && !o.warm && !goDownload) return { ...none, home: o.home, ...(goModCache ? { goModCache, goReady: true } : {}) };
   const stopping = new AbortController();
+  const shell: Shell = {
+    home: o.home,
+    ...(goModCache ? { goModCache, goReady: !goDownload } : {}),
+    ready: Promise.resolve(),
+    stop: () => stopping.abort(),
+  };
   const jail = { work: path.join(work, TREE), home: o.home, path: process.env.PATH ?? "/usr/bin:/bin" };
-  const ready = (async () => {
+  shell.ready = (async () => {
     mkdirSync(o.out, { recursive: true });
     const file = path.join(o.out, "shell.log");
     const log = openSync(file, "w");
     let goModDownload: Step | undefined, prepare: Step | undefined, warm: Step | undefined;
     try {
-      if (goModCache) {
-        if (o["go-mod-ok"]) rmSync(o["go-mod-ok"], { force: true });
+      if (goModCache && goDownload) {
         goModDownload = await inSandbox(
           "go mod download",
-          { ...jail, net: true, rwBinds: [goModCache], env: goEnv(o.home, goModCache, "download") },
+          { ...jail, readOnlyWork: true, net: true, rwBinds: [goModCache], env: goEnv(o.home, goModCache, "download") },
           ms.prepare,
           log,
           stopping.signal,
         );
-        if (goModDownload.outcome === "ok" && o["go-mod-ok"]) writeFileSync(o["go-mod-ok"], "ok\n");
+        if (goModDownload.outcome === "ok") shell.goReady = true;
       }
       const roGo = goModCache ? { roBinds: [goModCache], env: goEnv(o.home, goModCache, "offline") } : {};
       if (o.prepare) {
-        const prepareGo = goModCache ? { roBinds: [goModCache], env: { ...goEnv(o.home, goModCache, "offline"), GOPROXY: "https://proxy.golang.org,direct", GOSUMDB: "sum.golang.org" } } : {};
+        const prepareGo = goModCache ? { rwBinds: [goModCache], env: goEnv(o.home, goModCache, "download") } : {};
         prepare = await inSandbox(o.prepare, { ...jail, ...prepareGo, net: true }, ms.prepare, log, stopping.signal);
       }
       const left = Math.min(ms.warm, (ms.by ?? Infinity) - Date.now());
@@ -661,7 +668,7 @@ export function readyShell(o: Record<string, string>, work: string, ms: { prepar
     if (warm && warm.outcome !== "ok" && warm.outcome !== "stopped") console.log(`::notice::${told("warm", warm)}, so the shell starts its builds cold`);
     writeFileSync(path.join(o.out, "shell.json"), JSON.stringify({ ...(goModDownload ? { goModDownload } : {}), prepare, warm }));
   })().catch((e) => console.log(`::warning::could not ready the shell: ${e instanceof Error ? e.message : String(e)}`));
-  return { home: o.home, ...(goModCache ? { goModCache } : {}), ready, stop: () => stopping.abort() };
+  return shell;
 }
 
 /** SessionState is how a run got the pull request's session: restored, none kept yet, off when the service keeps none, or unavailable. */
@@ -769,7 +776,7 @@ async function review(o: Record<string, string>): Promise<void> {
     const actionPins = await pinsCheck;
     await shell.ready;
     const threads = await earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
-    const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, goVersion: shell.goModCache && o["go-version"] ? o["go-version"] : undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, actionPins, scouts: readings, threads };
+    const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, goVersion: shell.goReady && o["go-version"] ? o["go-version"] : undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, actionPins, scouts: readings, threads };
     const dir = path.join(o.out, "review");
     await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs, sessionDir, home: shell.home, goModCache: shell.goModCache, transcript });
     const s = submitted(dir);
@@ -905,7 +912,7 @@ async function reply(o: Record<string, string>): Promise<void> {
   const home = shell.home;
   process.chdir(work);
   const dir = path.join(o.out, "reply");
-  const request = { repo: `${owner}/${repo}`, pr, diffLines, hasShell: home !== undefined, goVersion: shell.goModCache && o["go-version"] ? o["go-version"] : undefined, extraInstructions: o["extra-instructions"] || undefined };
+  const request = { repo: `${owner}/${repo}`, pr, diffLines, hasShell: home !== undefined, goVersion: shell.goReady && o["go-version"] ? o["go-version"] : undefined, extraInstructions: o["extra-instructions"] || undefined };
   const sessionDir = o["session-dir"] || undefined;
   if (sessionDir) await loadSession(o.service, { pr, comment, shadow: o.shadow !== "false" }, sessionDir);
   await run({ role: "reply", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs: Number(o["timeout-seconds"]) * 1000, sessionDir, home, goModCache: shell.goModCache, transcript: keepsTranscripts(o) });
@@ -1005,6 +1012,7 @@ function goConfigCmd(o: Record<string, string>): void {
   const resolved = goConfig({
     mode: process.env.GO_TOOLCHAIN ?? "auto",
     prepare: process.env.PREPARE ?? "",
+    isPrivate: process.env.PRIVATE === "true",
     tree,
     home: o.home,
     os: process.env.CACHE_OS ?? "",
@@ -1184,7 +1192,7 @@ async function localReview(o: Record<string, string>): Promise<void> {
 
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "go-modcache", "go-version", "go-mod-ok", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier", "deep-capped", "ticket", "meta", "patch",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "go-modcache", "go-version", "go-mod-download", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier", "deep-capped", "ticket", "meta", "patch",
 ];
 
 async function main(): Promise<void> {

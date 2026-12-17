@@ -61,6 +61,7 @@ export interface GoConfig {
 export function goConfig(o: {
   mode: string;
   prepare: string;
+  isPrivate?: boolean;
   tree: string;
   home: string;
   os: string;
@@ -69,7 +70,7 @@ export function goConfig(o: {
   const disabled: GoConfig = { enabled: false, version: "", path: "", key: "", restoreKeys: "" };
   const mode = parseGoMode(o.mode);
   if (mode === "off") return disabled;
-  if (mode === "auto" && o.prepare.trim() !== "") return disabled;
+  if (mode === "auto" && (o.isPrivate || o.prepare.trim() !== "")) return disabled;
   const version = parseGoVersion(o.tree);
   if (!version) return disabled;
   const resolved = cacheConfig({
@@ -95,7 +96,7 @@ export function goEnv(home: string, modCache: string, mode: "offline" | "downloa
     GOTOOLCHAIN: "local",
   };
   if (mode === "download") {
-    return { ...base, GOFLAGS: "-modcacherw", GOWORK: "off" };
+    return { ...base, GOFLAGS: "-modcacherw" };
   }
   return { ...base, GOPROXY: "off", GOSUMDB: "off" };
 }
