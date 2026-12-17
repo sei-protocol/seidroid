@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { goConfig, goEnv, parseGoMode, parseGoVersion } from "../src/go.ts";
 import { modelEnv } from "../src/run.ts";
+import { canSandbox } from "../src/sandbox.ts";
 
 test("parseGoMode accepts auto, on, off and rejects unknown values", () => {
   assert.equal(parseGoMode(""), "auto");
@@ -94,5 +96,38 @@ test("modelEnv strips ambient SEIDROID_GO_MODCACHE and sets it only when passed"
   } finally {
     if (prev === undefined) delete process.env.SEIDROID_GO_MODCACHE;
     else process.env.SEIDROID_GO_MODCACHE = prev;
+  }
+});
+
+test("job.ts go-config emits GITHUB_OUTPUT and respects go-toolchain=off", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "go-cli-"));
+  const work = path.join(root, "review");
+  const tree = path.join(work, "tree");
+  const home = path.join(root, "seidroid-go");
+  const ghOut = path.join(root, "github_output");
+  mkdirSync(tree, { recursive: true });
+  writeFileSync(path.join(tree, "go.mod"), "module example.com/a\n\ngo 1.27.5\n");
+  writeFileSync(ghOut, "");
+
+  const off = spawnSync(process.execPath, [path.resolve("src/job.ts"), "go-config", "--work", work, "--home", home], {
+    env: { ...process.env, GITHUB_OUTPUT: ghOut, GO_TOOLCHAIN: "off", CACHE_OS: "Linux", CACHE_ARCH: "X64" },
+    encoding: "utf8",
+  });
+  assert.equal(off.status, 0, off.stderr);
+  assert.match(readFileSync(ghOut, "utf8"), /enabled=false/);
+
+  writeFileSync(ghOut, "");
+  const auto = spawnSync(process.execPath, [path.resolve("src/job.ts"), "go-config", "--work", work, "--home", home], {
+    env: { ...process.env, GITHUB_OUTPUT: ghOut, GO_TOOLCHAIN: "auto", PREPARE: "", CACHE_OS: "Linux", CACHE_ARCH: "X64" },
+    encoding: "utf8",
+  });
+  assert.equal(auto.status, 0, auto.stderr);
+  const out = readFileSync(ghOut, "utf8");
+  if (canSandbox()) {
+    assert.match(out, /enabled=true/);
+    assert.match(out, /version=1\.27\.5/);
+    assert.ok(existsSync(path.join(root, "seidroid-go-cache-bin", "tar")));
+  } else {
+    assert.match(out, /enabled=false/);
   }
 });

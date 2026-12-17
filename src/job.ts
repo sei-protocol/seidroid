@@ -1206,7 +1206,7 @@ async function main(): Promise<void> {
     await service(o.service, "/local/result", { ticket, outcome: { failure: o.state || "runner failed before review" }, runs: [], durationMs: 0 });
     return;
   }
-  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache|local-fetch|local-review [--option value ...]");
+  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache|go-config|local-fetch|local-review [--option value ...]");
   const ev: Event = { name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR!, payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")) };
   const opts = { phrase: o["trigger-phrase"], skipLabel: o["skip-review-label"], reReviewOnPush: o["re-review-on-push"] === "true", allowedBots: lines(o["allowed-bots"]), shadow: o.shadow !== "false" };
   const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment, tier, ticket) => service(o.service, "/allow", { pr, comment, ...(tier === "deep" ? { tier } : {}), ...(ticket ? { ticket } : {}) }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));
