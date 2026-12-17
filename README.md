@@ -62,7 +62,7 @@ Developers and agents can request a review of unpushed local changes without ope
 or exposing code in public GitHub Actions logs:
 
 ```sh
-seidroid review --local [--base <ref>] [--staged] [--deep] [--ask "..."] [--json] [--no-wait]
+seidroid review --local [--base <ref>] [--staged] [--resume <id>] [--deep] [--ask "..."] [--json] [--no-wait]
 ```
 
 Nothing runs on the developer's machine except git patch generation and polling. By default the CLI

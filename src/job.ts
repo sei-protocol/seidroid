@@ -1052,7 +1052,7 @@ async function localReview(o: Record<string, string>): Promise<void> {
       rmSync(patchPath, { force: true });
     }
 
-    const diff = git(tree, "diff", "--cached", "--no-ext-diff", "--no-color", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/");
+    const diff = git(tree, "diff", "--cached", "--no-ext-diff", "--no-color", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/");
     writeFileSync(path.join(work, DIFF), diff);
     let standards = "";
     try {

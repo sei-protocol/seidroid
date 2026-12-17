@@ -18,6 +18,7 @@ export interface LocalReviewOptions {
   staged?: boolean;
   deep?: boolean;
   ask?: string;
+  resume?: string;
   wait?: boolean;
   serviceUrl?: string;
   token?: string;
@@ -46,8 +47,8 @@ const SHA = /^[0-9a-f]{40}$/;
 /** DEFAULT_LOCAL_WAIT_TIMEOUT_MS exceeds the 45-minute default runner workflow timeout so slow/deep runs finish before the CLI times out. */
 export const DEFAULT_LOCAL_WAIT_TIMEOUT_MS = 50 * 60_000;
 
-/** DIFF_FLAGS keeps generated patches independent of developer git config (diff.noprefix, diff.external, color.diff, textconv). */
-const DIFF_FLAGS = ["--binary", "--full-index", "--no-ext-diff", "--no-color", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"] as const;
+/** DIFF_FLAGS keeps generated patches independent of developer git config (diff.noprefix, diff.relative, diff.external, color.diff, textconv). */
+const DIFF_FLAGS = ["--binary", "--full-index", "--no-ext-diff", "--no-color", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/"] as const;
 
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Buffer {
   return execFileSync("git", args, { cwd, env: env ?? process.env, maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] });
@@ -95,51 +96,52 @@ function isOnOrigin(cwd: string, sha: string): boolean {
  */
 export function buildLocalPatch(opts: { cwd?: string; repo?: string; base?: string; staged?: boolean; maxPatchBytes?: number } = {}): LocalPatch {
   const cwd = opts.cwd ?? process.cwd();
+  const root = gitText(cwd, ["rev-parse", "--show-toplevel"]);
   const maxBytes = opts.maxPatchBytes ?? MAX_LOCAL_PATCH;
-  const repo = opts.repo ?? originRepo(cwd);
+  const repo = opts.repo ?? originRepo(root);
   if (!repo) throw new Error("could not infer repository from git origin; pass --repo owner/repo");
 
-  const headSha = gitText(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  const headSha = gitText(root, ["rev-parse", "--verify", "HEAD^{commit}"]);
   let baseSha: string;
   let patch: Buffer;
 
   if (opts.staged) {
     if (opts.base) {
-      const refSha = gitText(cwd, ["rev-parse", "--verify", `${opts.base}^{commit}`]);
+      const refSha = gitText(root, ["rev-parse", "--verify", `${opts.base}^{commit}`]);
       if (refSha !== headSha) {
         throw new Error("--staged only reviews changes staged against HEAD; omit --base or --staged");
       }
     }
-    if (!isOnOrigin(cwd, headSha)) {
+    if (!isOnOrigin(root, headSha)) {
       throw new Error("--staged requires HEAD to exist on origin; push local commits or omit --staged to include them");
     }
     baseSha = headSha;
-    patch = git(cwd, ["diff", "--cached", ...DIFF_FLAGS]);
+    patch = git(root, ["diff", "--cached", ...DIFF_FLAGS]);
   } else {
-    const baseRef = opts.base ?? resolveOriginDefaultBranch(cwd);
+    const baseRef = opts.base ?? resolveOriginDefaultBranch(root);
     try {
-      gitText(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]);
+      gitText(root, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]);
     } catch {
       throw new Error(`base ref ${baseRef} does not exist locally; run 'git fetch origin'`);
     }
-    baseSha = gitText(cwd, ["merge-base", baseRef, "HEAD"]);
-    if (!SHA.test(baseSha) || !isOnOrigin(cwd, baseSha)) {
+    baseSha = gitText(root, ["merge-base", baseRef, "HEAD"]);
+    if (!SHA.test(baseSha) || !isOnOrigin(root, baseSha)) {
       throw new Error(`merge base ${baseSha} with ${baseRef} does not exist on origin; run 'git fetch origin'`);
     }
 
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "seidroid-patch-"));
     try {
       const tmpIndex = path.join(tmpDir, "index");
-      const gitDir = path.resolve(cwd, gitText(cwd, ["rev-parse", "--git-dir"]));
+      const gitDir = path.resolve(root, gitText(root, ["rev-parse", "--git-dir"]));
       const realIndex = path.join(gitDir, "index");
       const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
       if (existsSync(realIndex)) {
         copyFileSync(realIndex, tmpIndex);
       } else {
-        git(cwd, ["read-tree", headSha], env);
+        git(root, ["read-tree", headSha], env);
       }
-      git(cwd, ["add", "-A"], env);
-      patch = git(cwd, ["diff", "--cached", ...DIFF_FLAGS, baseSha], env);
+      git(root, ["add", "-A"], env);
+      patch = git(root, ["diff", "--cached", ...DIFF_FLAGS, baseSha], env);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -155,70 +157,122 @@ export function buildLocalPatch(opts: { cwd?: string; repo?: string; base?: stri
   return { repo, base: baseSha, patch };
 }
 
-/** runLocalReview submits the local patch to the seidroid service and polls for the verdict (default wait=true). */
+const isTransientStatus = (status: number): boolean => status === 408 || status === 429 || status >= 500;
+
+/** runLocalReview submits the local patch (or resumes an existing job id) and polls for the verdict (default wait=true). */
 export async function runLocalReview(opts: LocalReviewOptions = {}): Promise<LocalReviewResponse> {
   const fetchFn = opts.fetch ?? globalThis.fetch;
   const serviceUrl = validateServiceUrl(opts.serviceUrl ?? process.env.SEIDROID_SERVICE_URL ?? DEFAULT_SERVICE_URL);
   const token = opts.token ?? resolveGitHubToken();
   const wait = opts.wait !== false;
-  const { repo, base, patch } = buildLocalPatch({
-    cwd: opts.cwd,
-    repo: opts.repo,
-    base: opts.base,
-    staged: opts.staged,
-    maxPatchBytes: opts.maxPatchBytes,
-  });
 
-  opts.log?.(`Uploading patch (${(patch.length / 1024).toFixed(1)} KiB) for ${repo} @ ${base.slice(0, 12)}...`);
-  const submitRes = await fetchFn(`${serviceUrl}/local`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      repo,
-      base,
-      tier: opts.deep ? "deep" : "standard",
-      ...(opts.ask ? { ask: opts.ask } : {}),
-      patch: patch.toString("base64"),
-    }),
-  });
-  const submitBody = (await submitRes.json().catch(() => ({}))) as LocalReviewResponse & { error?: string };
-  if (!submitRes.ok) {
-    throw new Error(submitBody.error ?? `POST /local failed with HTTP ${submitRes.status}`);
-  }
-  if (submitBody.deepCapped) {
-    opts.log?.(`Note: ${repo} reached its daily deep review limit; downgraded to standard review.`);
-  }
-  opts.log?.(`Local review ${submitBody.id} queued (${submitBody.tier})${submitBody.runUrl ? `: ${submitBody.runUrl}` : ""}`);
+  let jobId: string;
+  let lastStatus: LocalReviewResponse["status"] | undefined;
+  let immediatePoll = false;
 
-  if (!wait) return submitBody;
+  if (opts.resume) {
+    jobId = opts.resume.trim();
+    if (!jobId) throw new Error("--resume requires a local review id");
+    immediatePoll = true;
+    opts.log?.(`Resuming local review ${jobId}...`);
+  } else {
+    const { repo, base, patch } = buildLocalPatch({
+      cwd: opts.cwd,
+      repo: opts.repo,
+      base: opts.base,
+      staged: opts.staged,
+      maxPatchBytes: opts.maxPatchBytes,
+    });
+
+    opts.log?.(`Uploading patch (${(patch.length / 1024).toFixed(1)} KiB) for ${repo} @ ${base.slice(0, 12)}...`);
+    const submitRes = await fetchFn(`${serviceUrl}/local`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        repo,
+        base,
+        tier: opts.deep ? "deep" : "standard",
+        ...(opts.ask ? { ask: opts.ask } : {}),
+        patch: patch.toString("base64"),
+      }),
+    });
+    const submitBody = (await submitRes.json().catch(() => ({}))) as LocalReviewResponse & { error?: string };
+    if (!submitRes.ok) {
+      throw new Error(submitBody.error ?? `POST /local failed with HTTP ${submitRes.status}`);
+    }
+    if (submitBody.deepCapped) {
+      opts.log?.(`Note: ${repo} reached its daily deep review limit; downgraded to standard review.`);
+    }
+    opts.log?.(`Local review ${submitBody.id} queued (${submitBody.tier})${submitBody.runUrl ? `: ${submitBody.runUrl}` : ""}`);
+
+    if (!wait) return submitBody;
+    jobId = submitBody.id;
+    lastStatus = submitBody.status;
+  }
 
   const pollMs = opts.pollIntervalMs ?? 5_000;
   const timeoutMs = opts.waitTimeoutMs ?? DEFAULT_LOCAL_WAIT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
-  let lastStatus = submitBody.status;
+  let consecutiveErrors = 0;
+  let lastTransientError: string | undefined;
 
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, pollMs));
-    const pollRes = await fetchFn(`${serviceUrl}/local?id=${encodeURIComponent(submitBody.id)}`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${token}` },
-    });
+  while (true) {
+    if (!immediatePoll) {
+      const delay = consecutiveErrors > 0
+        ? Math.min(30_000, pollMs * 2 ** Math.min(consecutiveErrors - 1, 4))
+        : pollMs;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise((r) => setTimeout(r, Math.min(delay, remaining)));
+    }
+    immediatePoll = false;
+
+    let pollRes: Response;
+    try {
+      pollRes = await fetchFn(`${serviceUrl}/local?id=${encodeURIComponent(jobId)}`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch (e) {
+      consecutiveErrors++;
+      lastTransientError = e instanceof Error ? e.message : String(e);
+      opts.log?.(`Transient error polling local review ${jobId} (${lastTransientError}); retrying...`);
+      if (Date.now() >= deadline) break;
+      continue;
+    }
+
     const pollBody = (await pollRes.json().catch(() => ({}))) as LocalReviewResponse & { error?: string };
     if (!pollRes.ok) {
-      throw new Error(pollBody.error ?? `GET /local failed with HTTP ${pollRes.status}`);
+      const msg = pollBody.error ?? `GET /local failed with HTTP ${pollRes.status}`;
+      if (isTransientStatus(pollRes.status)) {
+        consecutiveErrors++;
+        lastTransientError = msg;
+        opts.log?.(`Transient error polling local review ${jobId} (${msg}); retrying...`);
+        if (Date.now() >= deadline) break;
+        continue;
+      }
+      throw new Error(`${msg} (resume with: seidroid review --local --resume ${jobId})`);
     }
+
+    consecutiveErrors = 0;
+    lastTransientError = undefined;
     if (pollBody.status !== lastStatus) {
       lastStatus = pollBody.status;
       opts.log?.(`Local review ${pollBody.id}: ${pollBody.status}`);
     }
-    if (pollBody.status === "completed" || pollBody.status === "failed") {
+    if (!wait || pollBody.status === "completed" || pollBody.status === "failed") {
       return pollBody;
     }
+    if (Date.now() >= deadline) break;
   }
-  throw new Error(`timed out waiting for local review ${submitBody.id} after ${Math.round(timeoutMs / 1000)}s`);
+
+  const detail = lastTransientError ? ` (last error: ${lastTransientError})` : "";
+  throw new Error(
+    `timed out waiting for local review ${jobId} after ${Math.round(timeoutMs / 1000)}s${detail}; resume with: seidroid review --local --resume ${jobId}`,
+  );
 }
 
 /** formatLocalReview formats a local review response for human terminal output. */

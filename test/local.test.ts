@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -868,11 +868,16 @@ test("GET /local marks cancelled or stuck runner jobs as failed and default CLI 
 
   const patchB64 = Buffer.from("diff --git a/a.txt b/a.txt\n+x\n").toString("base64");
 
-  // 1) Cancelled runner run transitions job to failed on GET /local and deletes patch
+  // 1) Cancelled runner run transitions job to failed on GET /local (throttled per 60s) and deletes patch
   const sub1 = await call(serve, "POST", "/local", { token: "alice", body: { repo: "sei-protocol/seidroid", base: BASE_SHA, patch: patchB64 } });
   assert.equal(sub1.status, 200);
   assert.equal((await call(serve, "GET", `/local?id=${sub1.body.id}`, { token: "alice" })).body.status, "queued");
+  // Even past LOCAL_STUCK_JOB_MS, a live in_progress run is NOT prematurely marked failed
+  clock += LOCAL_STUCK_JOB_MS + 60_000;
+  assert.equal((await call(serve, "GET", `/local?id=${sub1.body.id}`, { token: "alice" })).body.status, "queued");
+  // Once Actions reports completed without verdict, next unthrottled poll marks it failed
   runStatus = { status: "completed", conclusion: "cancelled" };
+  clock += 60_000;
   const cancelledPoll = await call(serve, "GET", `/local?id=${sub1.body.id}`, { token: "alice" });
   assert.equal(cancelledPoll.status, 200);
   assert.equal(cancelledPoll.body.status, "failed");
@@ -895,4 +900,280 @@ test("GET /local marks cancelled or stuck runner jobs as failed and default CLI 
   assert.ok(timeoutMatch, "local-review.yml must declare default timeout-minutes");
   const workflowTimeoutMs = Number(timeoutMatch[1]) * 60_000;
   assert.ok(DEFAULT_LOCAL_WAIT_TIMEOUT_MS > workflowTimeoutMs, `expected ${DEFAULT_LOCAL_WAIT_TIMEOUT_MS} > ${workflowTimeoutMs}`);
+});
+
+test("buildLocalPatch ignores diff.relative when invoked from a subdirectory", () => {
+  const { dir, baseSha, cleanup } = makeTempRepo();
+  try {
+    const sub = path.join(dir, "pkg", "nested");
+    mkdirSync(sub, { recursive: true });
+    git(dir, ["config", "diff.relative", "true"]);
+    writeFileSync(path.join(dir, "root.txt"), "root change\n");
+    writeFileSync(path.join(sub, "inner.txt"), "inner change\n");
+
+    // Default (working tree) mode from subdirectory includes both root and nested files with full a/ b/ paths
+    const full = buildLocalPatch({ cwd: sub });
+    const fullText = full.patch.toString("utf8");
+    assert.match(fullText, /^diff --git a\/root\.txt b\/root\.txt$/m);
+    assert.match(fullText, /^diff --git a\/pkg\/nested\/inner\.txt b\/pkg\/nested\/inner\.txt$/m);
+
+    // Staged mode from subdirectory also emits full repo-relative paths
+    git(dir, ["add", "root.txt", "pkg/nested/inner.txt"]);
+    const staged = buildLocalPatch({ cwd: sub, staged: true });
+    const stagedText = staged.patch.toString("utf8");
+    assert.match(stagedText, /^diff --git a\/root\.txt b\/root\.txt$/m);
+    assert.match(stagedText, /^diff --git a\/pkg\/nested\/inner\.txt b\/pkg\/nested\/inner\.txt$/m);
+
+    // Verify patch applies cleanly at repo root with git apply -p1
+    const clean = mkdtempSync(path.join(os.tmpdir(), "seidroid-apply-rel-"));
+    try {
+      git(clean, ["clone", dir, "."]);
+      git(clean, ["checkout", "--detach", baseSha]);
+      const pFile = path.join(clean, "p.diff");
+      writeFileSync(pFile, full.patch);
+      git(clean, ["apply", "--binary", "--index", "-p1", pFile]);
+      assert.equal(readFileSync(path.join(clean, "root.txt"), "utf8"), "root change\n");
+      assert.equal(readFileSync(path.join(clean, "pkg/nested/inner.txt"), "utf8"), "inner change\n");
+    } finally {
+      rmSync(clean, { recursive: true, force: true });
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("s3LocalStore.updateJob uses conditional IfMatch ETag writes and retries on 412", async () => {
+  const objects = new Map<string, { body: string; etag: string }>();
+  let version = 0;
+  let injectedRace = false;
+  let injectedTerminalRace = false;
+  const fakeS3 = {
+    async send(cmd: any): Promise<any> {
+      const name = cmd.constructor.name;
+      if (name === "PutObjectCommand") {
+        const { Key, Body, IfMatch } = cmd.input;
+        const cur = objects.get(Key);
+        if (IfMatch && cur && cur.etag !== IfMatch) {
+          const err = new Error("PreconditionFailed");
+          err.name = "PreconditionFailed";
+          (err as any).$metadata = { httpStatusCode: 412 };
+          throw err;
+        }
+        version++;
+        objects.set(Key, { body: String(Body), etag: `"v${version}"` });
+        return { ETag: `"v${version}"` };
+      }
+      if (name === "GetObjectCommand") {
+        const cur = objects.get(cmd.input.Key);
+        if (!cur) {
+          const err = new Error("NoSuchKey");
+          err.name = "NoSuchKey";
+          throw err;
+        }
+        // Simulate another replica mutating state.json right after GetObject
+        if (injectedRace) {
+          injectedRace = false;
+          const raced = { ...JSON.parse(cur.body), status: "running", claimedRun: "777" };
+          version++;
+          objects.set(cmd.input.Key, { body: JSON.stringify(raced), etag: `"v${version}"` });
+        } else if (injectedTerminalRace) {
+          injectedTerminalRace = false;
+          const raced = { ...JSON.parse(cur.body), status: "completed" };
+          version++;
+          objects.set(cmd.input.Key, { body: JSON.stringify(raced), etag: `"v${version}"` });
+        }
+        return { Body: { transformToByteArray: async () => Buffer.from(cur.body, "utf8") }, ETag: cur.etag };
+      }
+      return {};
+    },
+  };
+  const store = s3LocalStore("bucket", "review/dev", fakeS3 as any);
+  const nowMs = Date.now();
+  await store.putJob({
+    id: "job-cas",
+    repo: "sei-protocol/seidroid",
+    base: BASE_SHA,
+    patchSha256: "a".repeat(64),
+    tier: "standard",
+    deepCapped: false,
+    requester: "alice",
+    status: "queued",
+    createdAt: nowMs,
+    updatedAt: nowMs,
+  });
+
+  // 1) Concurrent writer advances status->running + claimedRun; updateJob retries on 412 and preserves both
+  injectedRace = true;
+  const merged = await store.updateJob("job-cas", { dispatchedRunId: "777", runUrl: "https://example/777" });
+  assert.equal(merged?.status, "running");
+  assert.equal(merged?.claimedRun, "777");
+  assert.equal(merged?.dispatchedRunId, "777");
+
+  // 2) Concurrent writer completes job; guarded updateJob retries on 412 and refuses to overwrite completed
+  injectedTerminalRace = true;
+  const afterGuard = await store.updateJob(
+    "job-cas",
+    { status: "failed", error: "timed out" },
+    (j) => j.status === "queued" || j.status === "running",
+  );
+  assert.equal(afterGuard?.status, "completed");
+  assert.equal((await store.getJob("job-cas"))?.status, "completed");
+});
+
+test("GET /local caches team membership and throttles Actions run lookups", async () => {
+  const signer = hmacTicketSigner("local-secret-cache-at-least-32-bytes!");
+  let clock = 1_700_000_000_000;
+  const localStore = memoryLocalStore(() => clock);
+  let memberCalls = 0;
+  let runCalls = 0;
+  const gh: GitHub = {
+    async rest<T = unknown>(method: string, p: string): Promise<{ status: number; data: T }> {
+      if (method === "GET" && p.includes("/teams/eng/memberships/alice")) {
+        memberCalls++;
+        return { status: 200, data: { state: "active" } as T };
+      }
+      if (method === "GET" && p === "/repos/sei-protocol/seidroid") return { status: 200, data: { full_name: "sei-protocol/seidroid" } as T };
+      if (method === "GET" && p === `/repos/sei-protocol/seidroid/commits/${BASE_SHA}`) return { status: 200, data: { sha: BASE_SHA } as T };
+      if (method === "GET" && p === "/repos/sei-protocol/platform") return { status: 200, data: { default_branch: "main" } as T };
+      if (method === "POST" && p.includes("/dispatches")) return { status: 200, data: { workflow_run_id: 901 } as T };
+      if (method === "GET" && p === "/repos/sei-protocol/platform/actions/runs/901") {
+        runCalls++;
+        return { status: 200, data: { status: "in_progress", conclusion: null } as T };
+      }
+      return { status: 404, data: {} as T };
+    },
+    async graphql<T = unknown>(): Promise<T> { return {} as T; },
+  };
+  const cfg: Config = {
+    owners: ["sei-protocol"],
+    workflow: "sei-protocol/seidroid/.github/workflows/review.yml",
+    trunk: "main",
+    team: "sei-protocol/eng",
+    bots: [],
+    checkName: "AI review",
+    localRunnerRepo: "sei-protocol/platform",
+    localWorkflow: LOCAL_WORKFLOW,
+  };
+  const serve = handler(cfg, {
+    verify: async () => { throw new Error("unused"); },
+    github: async () => gh,
+    readOnlyToken: async () => "ghs_ro",
+    bot: async () => "seidroid[bot]",
+    userClient: () => ({
+      async rest<T = unknown>(_m: string, p: string): Promise<{ status: number; data: T }> {
+        if (p === "/user") return { status: 200, data: { login: "alice", type: "User" } as T };
+        return { status: 200, data: { full_name: "sei-protocol/seidroid" } as T };
+      },
+      async graphql<T = unknown>(): Promise<T> { return {} as T; },
+    }),
+    tickets: signer,
+    localStore,
+    now: () => clock,
+    publish: (async () => { throw new Error("never"); }) as any,
+  });
+
+  const patchB64 = Buffer.from("diff --git a/a.txt b/a.txt\n+x\n").toString("base64");
+  const sub = await call(serve, "POST", "/local", { token: "alice", body: { repo: "sei-protocol/seidroid", base: BASE_SHA, patch: patchB64 } });
+  assert.equal(sub.status, 200);
+  const memberAfterSubmit = memberCalls;
+
+  // Poll 5 times over 25 seconds -> only 1 membership check and 1 Actions run lookup
+  for (let i = 0; i < 5; i++) {
+    clock += 5_000;
+    const p = await call(serve, "GET", `/local?id=${sub.body.id}`, { token: "alice" });
+    assert.equal(p.status, 200);
+  }
+  assert.equal(memberCalls, memberAfterSubmit + 1);
+  assert.equal(runCalls, 1);
+
+  // Advance past 60s throttle -> Actions run lookup runs once more, membership still cached (< 5m)
+  clock += 60_000;
+  await call(serve, "GET", `/local?id=${sub.body.id}`, { token: "alice" });
+  assert.equal(memberCalls, memberAfterSubmit + 1);
+  assert.equal(runCalls, 2);
+
+  // Advance past 5m membership cache -> membership refreshes
+  clock += 5 * 60_000;
+  await call(serve, "GET", `/local?id=${sub.body.id}`, { token: "alice" });
+  assert.equal(memberCalls, memberAfterSubmit + 2);
+  assert.equal(runCalls, 3);
+});
+
+test("runLocalReview retries transient poll errors with backoff and supports --resume <id>", async () => {
+  const { dir, cleanup } = makeTempRepo();
+  try {
+    writeFileSync(path.join(dir, "x.txt"), "hello\n");
+    const jobId = "11111111-2222-4333-8444-555555555555";
+    let pollAttempt = 0;
+    const logs: string[] = [];
+    const res = await runLocalReview({
+      cwd: dir,
+      serviceUrl: "https://seidroid.example",
+      token: "ghp_test",
+      pollIntervalMs: 5,
+      waitTimeoutMs: 5_000,
+      log: (l) => logs.push(l),
+      fetch: (async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        if (init?.method === "POST" && u.endsWith("/local")) {
+          return new Response(JSON.stringify({ id: jobId, status: "queued", repo: "sei-protocol/seidroid", base: BASE_SHA, tier: "standard" }), { status: 200 });
+        }
+        pollAttempt++;
+        if (pollAttempt === 1) throw new Error("ECONNRESET");
+        if (pollAttempt === 2) return new Response(JSON.stringify({ error: "bad gateway" }), { status: 502 });
+        return new Response(JSON.stringify({
+          id: jobId,
+          status: "completed",
+          repo: "sei-protocol/seidroid",
+          base: BASE_SHA,
+          tier: "standard",
+          result: { decision: "approve", conclusion: "success", summary: "ok", findings: [], blockers: [], nonBlockers: [], preExisting: [], durationMs: 100, cost: 0.01, tier: "standard", deepCapped: false },
+        }), { status: 200 });
+      }) as typeof globalThis.fetch,
+    });
+    assert.equal(res.status, "completed");
+    assert.equal(pollAttempt, 3);
+    assert.ok(logs.some((l) => l.includes("ECONNRESET")));
+    assert.ok(logs.some((l) => l.includes("bad gateway")));
+
+    // Timeout error prints job id and --resume command
+    await assert.rejects(
+      () => runLocalReview({
+        resume: jobId,
+        serviceUrl: "https://seidroid.example",
+        token: "ghp_test",
+        pollIntervalMs: 5,
+        waitTimeoutMs: 25,
+        fetch: (async () => new Response(JSON.stringify({ error: "unavailable" }), { status: 503 })) as typeof globalThis.fetch,
+      }),
+      new RegExp(`seidroid review --local --resume ${jobId}`),
+    );
+
+    // CLI --resume skips POST /local and polls GET /local?id=<id> directly
+    let out = "";
+    let err = "";
+    let seenOpts: any;
+    const code = await runCli(
+      ["review", "--local", "--resume", jobId, "--json"],
+      { stdout: (t) => { out += t; }, stderr: (t) => { err += t; } },
+      {
+        runLocalReview: async (o) => {
+          seenOpts = o;
+          return {
+            id: jobId,
+            status: "completed",
+            repo: "sei-protocol/seidroid",
+            base: BASE_SHA,
+            tier: "standard",
+            result: { decision: "approve", conclusion: "success", summary: "resumed", findings: [], blockers: [], nonBlockers: [], preExisting: [], durationMs: 100, cost: 0.01, tier: "standard", deepCapped: false },
+          };
+        },
+      },
+    );
+    assert.equal(code, 0, err);
+    assert.equal(seenOpts.resume, jobId);
+    assert.equal(JSON.parse(out).result.summary, "resumed");
+  } finally {
+    cleanup();
+  }
 });

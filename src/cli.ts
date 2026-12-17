@@ -21,6 +21,7 @@ Local review options (--local):
   --local                Upload local patch for private CI review and print verdict locally
   --base <ref>           Base ref for merge-base (default: origin's default branch)
   --staged               Review only staged changes (requires HEAD to exist on origin)
+  --resume <id>          Resume polling an existing local review by id without re-uploading
   --wait / --no-wait     Wait for the verdict (default: on for --local, off for <pr>)
 
 Pull request options (<pr>):
@@ -60,6 +61,7 @@ export async function runCli(
         local: { type: "boolean", default: false },
         base: { type: "string" },
         staged: { type: "boolean", default: false },
+        resume: { type: "string" },
         deep: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         ask: { type: "string" },
@@ -90,12 +92,17 @@ export async function runCli(
       io.stderr("Error: --head cannot be combined with --local\n");
       return 1;
     }
+    if (typeof values.resume === "string" && (values.staged || typeof values.base === "string")) {
+      io.stderr("Error: --resume cannot be combined with --base or --staged\n");
+      return 1;
+    }
     try {
       const exec = deps.runLocalReview ?? runLocalReview;
       const res = await exec({
         repo: typeof values.repo === "string" ? values.repo : undefined,
         base: typeof values.base === "string" ? values.base : undefined,
         staged: Boolean(values.staged),
+        resume: typeof values.resume === "string" ? values.resume : undefined,
         deep: Boolean(values.deep),
         ask: typeof values.ask === "string" ? values.ask : undefined,
         wait: values.wait === undefined ? true : Boolean(values.wait),
@@ -114,8 +121,8 @@ export async function runCli(
     }
   }
 
-  if (values.staged || typeof values.base === "string") {
-    io.stderr("Error: --base and --staged require --local\n");
+  if (values.staged || typeof values.base === "string" || typeof values.resume === "string") {
+    io.stderr("Error: --base, --staged, and --resume require --local\n");
     return 1;
   }
 

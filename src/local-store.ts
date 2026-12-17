@@ -5,7 +5,10 @@ import type { Conclusion, Decision, Finding, PreExisting } from "./verdict.ts";
 /** MAX_LOCAL_PATCH caps raw patch size at 4 MiB before base64 encoding. */
 export const MAX_LOCAL_PATCH = 4 << 20;
 
-/** LOCAL_JOB_TTL_MS is how long a local review job stays readable before expiring (3 hours, matching ticket TTL). */
+/**
+ * LOCAL_JOB_TTL_MS is how long a local review job stays readable before expiring (3 hours, matching ticket TTL).
+ * Objects under <prefix>/local/<id>/ (patch, state.json, claim.json) rely on the bucket's required 1-day S3 lifecycle rule for cleanup when a job is abandoned or deletePatch fails.
+ */
 export const LOCAL_JOB_TTL_MS = 3 * 60 * 60_000;
 
 /** LOCAL_STUCK_JOB_MS is how long a queued or running job may go without an update before being marked failed (60 minutes, exceeding the 45-minute default runner timeout). */
@@ -88,11 +91,11 @@ export function s3LocalStore(
 ): LocalStore {
   const base = prefix.replace(/^\/+|\/+$/g, "");
   const key = (id: string, file: string) => (base ? `${base}/local/${id}/${file}` : `local/${id}/${file}`);
-  const read = async (k: string): Promise<Buffer | undefined> => {
+  const readWithEtag = async (k: string): Promise<{ body: Buffer; etag?: string } | undefined> => {
     try {
       const res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: k }));
       if (!res.Body) return undefined;
-      return Buffer.from(await res.Body.transformToByteArray());
+      return { body: Buffer.from(await res.Body.transformToByteArray()), etag: res.ETag };
     } catch (e) {
       if (isMissing(e)) return undefined;
       if (e instanceof Error && e.name === "AccessDenied") {
@@ -102,6 +105,7 @@ export function s3LocalStore(
       throw e;
     }
   };
+  const read = async (k: string): Promise<Buffer | undefined> => (await readWithEtag(k))?.body;
   return {
     async putPatch(id, patch) {
       await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key(id, "patch"), Body: patch, ContentType: "application/octet-stream" }));
@@ -120,12 +124,30 @@ export function s3LocalStore(
       await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key(job.id, "state.json"), Body: JSON.stringify(job), ContentType: "application/json" }));
     },
     async updateJob(id, patch, onlyIf) {
-      const current = await this.getJob(id);
-      if (!current) return undefined;
-      if (onlyIf && !onlyIf(current)) return current;
-      const updated: LocalJob = { ...current, ...patch };
-      await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key(id, "state.json"), Body: JSON.stringify(updated), ContentType: "application/json" }));
-      return updated;
+      const stateKey = key(id, "state.json");
+      const maxAttempts = 5;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const entry = await readWithEtag(stateKey);
+        if (!entry) return undefined;
+        const current = JSON.parse(entry.body.toString("utf8")) as LocalJob;
+        if (now() - current.createdAt > LOCAL_JOB_TTL_MS) return undefined;
+        if (onlyIf && !onlyIf(current)) return current;
+        const updated: LocalJob = { ...current, ...patch };
+        try {
+          await s3.send(new PutObjectCommand({
+            Bucket: bucket,
+            Key: stateKey,
+            Body: JSON.stringify(updated),
+            ContentType: "application/json",
+            ...(entry.etag ? { IfMatch: entry.etag } : {}),
+          }));
+          return updated;
+        } catch (e) {
+          if (isPreconditionFailed(e) && attempt < maxAttempts) continue;
+          throw e;
+        }
+      }
+      return undefined;
     },
     async getJob(id) {
       const raw = await read(key(id, "state.json"));

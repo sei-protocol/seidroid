@@ -192,6 +192,10 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
   const inFlight = new Map<string, { runId?: number; runUrl?: string; tier: Tier; at: number; ticketId?: string; exp?: number }>();
   const used = new Map<string, number>();
   const claimedTickets = new Map<string, { run: string; exp: number }>();
+  const memberCache = new Map<string, { ok: boolean; exp: number }>();
+  const runStatusCache = new Map<string, { checkedAt: number; status?: string; conclusion?: string | null }>();
+  const MEMBER_CACHE_TTL_MS = 5 * 60_000;
+  const LOCAL_RECONCILE_INTERVAL_MS = 60_000;
   const m = metrics();
   const cmp = cfg.compare && comparer(m, { ...cfg.compare, checkName: cfg.checkName }, deps);
   if (cmp) deps.schedule?.(() => cmp.tick());
@@ -863,45 +867,70 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       let job = await deps.localStore.getJob(id);
       if (!job) throw new HttpError(404, `local review ${id} not found`);
       if (job.requester !== login) throw new HttpError(403, "local review belongs to another requester", "requester");
-      const [owner, repo] = job.repo.split("/") as [string, string];
-      const gh = await deps.github(owner, repo);
-      if (!(await member(gh, login))) throw new HttpError(403, `${login} is not an active member of ${cfg.team}`, "team");
+      const t = now();
+      const memberKey = login.toLowerCase();
+      const cachedMember = memberCache.get(memberKey);
+      if (!cachedMember || !cachedMember.ok || cachedMember.exp <= t) {
+        const [owner, repo] = job.repo.split("/") as [string, string];
+        const gh = await deps.github(owner, repo);
+        const ok = await member(gh, login);
+        if (!ok) {
+          memberCache.delete(memberKey);
+          throw new HttpError(403, `${login} is not an active member of ${cfg.team}`, "team");
+        }
+        if (memberCache.size > 1000) memberCache.clear();
+        memberCache.set(memberKey, { ok: true, exp: t + MEMBER_CACHE_TTL_MS });
+      }
 
       // Reconcile stuck or externally terminated runner jobs so polling clients do not hang forever.
       if (job.status === "queued" || job.status === "running") {
         let terminalError: string | undefined;
+        let runActive = false;
         const trackRunId = job.claimedRun ?? job.dispatchedRunId;
         if (cfg.localRunnerRepo && trackRunId) {
-          const [rOwner, rRepo] = cfg.localRunnerRepo.split("/") as [string, string];
-          const runnerGh = await deps.github(rOwner, rRepo).catch(() => undefined);
-          const runRes = runnerGh
-            ? await runnerGh.rest<{ status?: string; conclusion?: string | null }>("GET", `/repos/${cfg.localRunnerRepo}/actions/runs/${trackRunId}`).catch(() => undefined)
-            : undefined;
-          if (runRes?.status === 200 && runRes.data?.status === "completed") {
+          let cached = runStatusCache.get(id);
+          if (!cached || t - cached.checkedAt >= LOCAL_RECONCILE_INTERVAL_MS) {
+            const [rOwner, rRepo] = cfg.localRunnerRepo.split("/") as [string, string];
+            const runnerGh = await deps.github(rOwner, rRepo).catch(() => undefined);
+            const runRes = runnerGh
+              ? await runnerGh.rest<{ status?: string; conclusion?: string | null }>("GET", `/repos/${cfg.localRunnerRepo}/actions/runs/${trackRunId}`).catch(() => undefined)
+              : undefined;
+            cached = runRes?.status === 200
+              ? { checkedAt: t, status: runRes.data?.status, conclusion: runRes.data?.conclusion }
+              : { checkedAt: t };
+            if (runStatusCache.size > 1000) runStatusCache.clear();
+            runStatusCache.set(id, cached);
+          }
+          if (cached.status === "completed") {
             const latest = await deps.localStore.getJob(id);
             if (latest && (latest.status === "completed" || latest.status === "failed")) {
               job = latest;
             } else {
-              terminalError = `local review workflow run ended without reporting a verdict (${runRes.data.conclusion ?? "unknown"})`;
+              terminalError = `local review workflow run ended without reporting a verdict (${cached.conclusion ?? "unknown"})`;
             }
+          } else if (cached.status) {
+            runActive = true;
           }
         }
-        if (!terminalError && (job.status === "queued" || job.status === "running") && now() - job.updatedAt > LOCAL_STUCK_JOB_MS) {
+        if (!terminalError && !runActive && (job.status === "queued" || job.status === "running") && t - job.updatedAt > LOCAL_STUCK_JOB_MS) {
           terminalError = "local review timed out without reporting a verdict";
         }
         if (terminalError) {
           const failedJob = await deps.localStore.updateJob(
             id,
-            { status: "failed", error: terminalError, updatedAt: now() },
+            { status: "failed", error: terminalError, updatedAt: t },
             (j) => j.status === "queued" || j.status === "running",
           );
           if (failedJob) job = failedJob;
           if (job.status === "failed") {
+            runStatusCache.delete(id);
             await deps.localStore.deletePatch(id).catch((e: unknown) => {
               console.error(JSON.stringify({ route: "GET /local", id, warn: "deletePatch failed", error: e instanceof Error ? e.message : String(e) }));
             });
           }
         }
+      } else {
+        runStatusCache.delete(id);
       }
 
       return {
