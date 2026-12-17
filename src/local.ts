@@ -170,7 +170,7 @@ export async function runLocalReview(opts: LocalReviewOptions = {}): Promise<Loc
   let lastStatus: LocalReviewResponse["status"] | undefined;
   let immediatePoll = false;
 
-  if (opts.resume) {
+  if (opts.resume !== undefined) {
     jobId = opts.resume.trim();
     if (!jobId) throw new Error("--resume requires a local review id");
     immediatePoll = true;
@@ -230,12 +230,23 @@ export async function runLocalReview(opts: LocalReviewOptions = {}): Promise<Loc
     }
     immediatePoll = false;
 
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+
     let pollRes: Response;
+    let pollBody: LocalReviewResponse & { error?: string };
     try {
       pollRes = await fetchFn(`${serviceUrl}/local?id=${encodeURIComponent(jobId)}`, {
         method: "GET",
         headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(remaining),
       });
+      const text = await pollRes.text();
+      try {
+        pollBody = text ? (JSON.parse(text) as LocalReviewResponse & { error?: string }) : ({} as LocalReviewResponse & { error?: string });
+      } catch {
+        pollBody = {} as LocalReviewResponse & { error?: string };
+      }
     } catch (e) {
       consecutiveErrors++;
       lastTransientError = e instanceof Error ? e.message : String(e);
@@ -243,8 +254,6 @@ export async function runLocalReview(opts: LocalReviewOptions = {}): Promise<Loc
       if (Date.now() >= deadline) break;
       continue;
     }
-
-    const pollBody = (await pollRes.json().catch(() => ({}))) as LocalReviewResponse & { error?: string };
     if (!pollRes.ok) {
       const msg = pollBody.error ?? `GET /local failed with HTTP ${pollRes.status}`;
       if (isTransientStatus(pollRes.status)) {

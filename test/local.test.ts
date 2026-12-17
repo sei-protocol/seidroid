@@ -1173,7 +1173,265 @@ test("runLocalReview retries transient poll errors with backoff and supports --r
     assert.equal(code, 0, err);
     assert.equal(seenOpts.resume, jobId);
     assert.equal(JSON.parse(out).result.summary, "resumed");
+
+    // Empty --resume "" fails fast without building or uploading a new patch
+    await assert.rejects(
+      () => runLocalReview({
+        resume: "",
+        cwd: dir,
+        serviceUrl: "https://seidroid.example",
+        token: "ghp_test",
+        fetch: (async () => {
+          throw new Error("should not fetch when --resume is empty");
+        }) as typeof globalThis.fetch,
+      }),
+      /--resume requires a local review id/,
+    );
+
+    // Stalled poll fetch is aborted by AbortSignal.timeout(remaining) within waitTimeoutMs
+    let seenSignal: AbortSignal | undefined;
+    const t0 = Date.now();
+    await assert.rejects(
+      () => runLocalReview({
+        resume: jobId,
+        serviceUrl: "https://seidroid.example",
+        token: "ghp_test",
+        pollIntervalMs: 5,
+        waitTimeoutMs: 60,
+        fetch: (async (_url: string | URL, init?: RequestInit) => {
+          seenSignal = init?.signal ?? undefined;
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal!.reason ?? new Error("aborted")));
+          });
+        }) as typeof globalThis.fetch,
+      }),
+      new RegExp(`seidroid review --local --resume ${jobId}`),
+    );
+    assert.ok(seenSignal?.aborted);
+    assert.ok(Date.now() - t0 < 1_000);
   } finally {
     cleanup();
   }
+});
+
+test("authenticateUser returns 503 for transient GitHub /user errors and 401 for 401/403", async () => {
+  const localStore = memoryLocalStore();
+  const tickets = hmacTicketSigner("test-local-auth-503-secret-32-bytes");
+  const baseCfg: Config = {
+    owners: ["sei-protocol"],
+    workflow: "sei-protocol/seidroid/.github/workflows/review.yml",
+    team: "sei-protocol/eng",
+    bots: [],
+    checkName: "AI Review",
+    trunk: "main",
+    localRunnerRepo: "sei-protocol/platform",
+    localWorkflow: LOCAL_WORKFLOW,
+  };
+  let userStatus = 502;
+  const serve = handler(baseCfg, {
+    verify: async () => { throw new Error("unused"); },
+    publish: async () => { throw new Error("unused"); },
+    bot: async () => "seidroid[bot]",
+    github: async () => ({
+      async rest<T = unknown>() { return { status: 200, data: {} as T }; },
+      async graphql<T = unknown>() { return {} as T; },
+    }),
+    userClient: () => ({
+      async rest<T = unknown>() { return { status: userStatus, data: {} as T }; },
+      async graphql<T = unknown>() { return {} as T; },
+    }),
+    tickets,
+    localStore,
+  });
+
+  for (const status of [0, 429, 500, 502, 503]) {
+    userStatus = status;
+    const res = await call(serve, "GET", "/local?id=11111111-2222-4333-8444-555555555555", { token: "alice" });
+    assert.equal(res.status, 503, `expected 503 for upstream status ${status}`);
+  }
+  for (const status of [401, 403]) {
+    userStatus = status;
+    const res = await call(serve, "GET", "/local?id=11111111-2222-4333-8444-555555555555", { token: "alice" });
+    assert.equal(res.status, 401, `expected 401 for upstream status ${status}`);
+  }
+});
+
+test("POST /local still returns job id when post-dispatch updateJob fails", async () => {
+  const inner = memoryLocalStore();
+  const localStore: LocalStore = {
+    ...inner,
+    updateJob: async () => {
+      throw new Error("simulated S3 412 exhaustion");
+    },
+  };
+  const tickets = hmacTicketSigner("test-local-post-dispatch-update-32b");
+  const baseCfg: Config = {
+    owners: ["sei-protocol"],
+    workflow: "sei-protocol/seidroid/.github/workflows/review.yml",
+    team: "sei-protocol/eng",
+    bots: [],
+    checkName: "AI Review",
+    trunk: "main",
+    localRunnerRepo: "sei-protocol/platform",
+    localWorkflow: LOCAL_WORKFLOW,
+  };
+  let dispatches = 0;
+  const gh: GitHub = {
+    async rest<T = unknown>(method: string, p: string): Promise<{ status: number; data: T }> {
+      if (p.includes("/teams/eng/memberships/alice")) return { status: 200, data: { state: "active" } as T };
+      if (p === "/repos/sei-protocol/seidroid") return { status: 200, data: { full_name: "sei-protocol/seidroid", default_branch: "main" } as T };
+      if (p === "/repos/sei-protocol/platform") return { status: 200, data: { full_name: "sei-protocol/platform", default_branch: "main" } as T };
+      if (p === `/repos/sei-protocol/seidroid/commits/${BASE_SHA}`) return { status: 200, data: { sha: BASE_SHA } as T };
+      if (method === "POST" && p.includes("/dispatches")) {
+        dispatches++;
+        return { status: 200, data: { workflow_run_id: 777, html_url: "https://github.com/sei-protocol/platform/actions/runs/777" } as T };
+      }
+      return { status: 404, data: {} as T };
+    },
+    async graphql<T = unknown>(): Promise<T> { return {} as T; },
+  };
+  const serve = handler(baseCfg, {
+    verify: async () => { throw new Error("unused"); },
+    publish: async () => { throw new Error("unused"); },
+    bot: async () => "seidroid[bot]",
+    github: async () => gh,
+    userClient: () => ({
+      async rest<T = unknown>(_m: string, p: string): Promise<{ status: number; data: T }> {
+        if (p === "/user") return { status: 200, data: { login: "alice", type: "User" } as T };
+        if (p === "/repos/sei-protocol/seidroid") return { status: 200, data: { full_name: "sei-protocol/seidroid" } as T };
+        return { status: 404, data: {} as T };
+      },
+      async graphql<T = unknown>(): Promise<T> { return {} as T; },
+    }),
+    tickets,
+    localStore,
+  });
+
+  const sub = await call(serve, "POST", "/local", {
+    token: "alice",
+    body: { repo: "sei-protocol/seidroid", base: BASE_SHA, tier: "standard", patch: Buffer.from("diff\n").toString("base64") },
+  });
+  assert.equal(sub.status, 200);
+  assert.equal(dispatches, 1);
+  assert.ok(sub.body.id);
+  assert.equal(sub.body.runUrl, "https://github.com/sei-protocol/platform/actions/runs/777");
+});
+
+test("POST /local/patch and POST /local/result do not overwrite a concurrently terminal job or record metrics", async () => {
+  const inner = memoryLocalStore();
+  let raceToFailedOnNextUpdate = false;
+  const localStore: LocalStore = {
+    ...inner,
+    updateJob: async (id, patch, onlyIf) => {
+      if (raceToFailedOnNextUpdate) {
+        raceToFailedOnNextUpdate = false;
+        await inner.updateJob(id, { status: "failed", error: "reconciled concurrently", updatedAt: Date.now() });
+      }
+      return inner.updateJob(id, patch, onlyIf);
+    },
+  };
+  const tickets = hmacTicketSigner("test-local-terminal-guard-secret-32b");
+  const baseCfg: Config = {
+    owners: ["sei-protocol"],
+    workflow: "sei-protocol/seidroid/.github/workflows/review.yml",
+    team: "sei-protocol/eng",
+    bots: [],
+    checkName: "AI Review",
+    trunk: "main",
+    localRunnerRepo: "sei-protocol/platform",
+    localWorkflow: LOCAL_WORKFLOW,
+  };
+  let jtiCounter = 0;
+  let dispatchedTicket = "";
+  const gh: GitHub = {
+    async rest<T = unknown>(method: string, p: string, body?: unknown): Promise<{ status: number; data: T }> {
+      if (p.includes("/teams/eng/memberships/alice")) return { status: 200, data: { state: "active" } as T };
+      if (p === "/repos/sei-protocol/seidroid") return { status: 200, data: { full_name: "sei-protocol/seidroid", default_branch: "main" } as T };
+      if (p === "/repos/sei-protocol/platform") return { status: 200, data: { full_name: "sei-protocol/platform", default_branch: "main" } as T };
+      if (p === `/repos/sei-protocol/seidroid/commits/${BASE_SHA}`) return { status: 200, data: { sha: BASE_SHA } as T };
+      if (p.includes(`/compare/${WORKFLOW_SHA}...main`)) return { status: 200, data: { status: "identical" } as T };
+      if (method === "POST" && p.includes("/dispatches")) {
+        dispatchedTicket = (body as { inputs: { ticket: string } }).inputs.ticket;
+        return { status: 200, data: { workflow_run_id: 901 } as T };
+      }
+      return { status: 404, data: {} as T };
+    },
+    async graphql<T = unknown>(): Promise<T> { return {} as T; },
+  };
+  const runnerClaims = (): Claims => ({
+    jti: `jti-${++jtiCounter}`,
+    exp: Math.floor(Date.now() / 1000) + 600,
+    repository: "sei-protocol/platform",
+    repository_owner: "sei-protocol",
+    ref: "refs/heads/main",
+    sha: WORKFLOW_SHA,
+    event_name: "workflow_dispatch",
+    actor: "alice",
+    run_id: "901",
+    run_attempt: "1",
+    workflow_ref: "sei-protocol/platform/.github/workflows/seidroid-local.yml@refs/heads/main",
+    job_workflow_ref: `${LOCAL_WORKFLOW}@refs/heads/main`,
+    job_workflow_sha: WORKFLOW_SHA,
+  });
+  const serve = handler(baseCfg, {
+    verify: async () => runnerClaims(),
+    publish: async () => { throw new Error("unused"); },
+    bot: async () => "seidroid[bot]",
+    github: async () => gh,
+    userClient: () => ({
+      async rest<T = unknown>(_m: string, p: string): Promise<{ status: number; data: T }> {
+        if (p === "/user") return { status: 200, data: { login: "alice", type: "User" } as T };
+        if (p === "/repos/sei-protocol/seidroid") return { status: 200, data: { full_name: "sei-protocol/seidroid" } as T };
+        return { status: 404, data: {} as T };
+      },
+      async graphql<T = unknown>(): Promise<T> { return {} as T; },
+    }),
+    readOnlyToken: async () => "ghs_ro",
+    tickets,
+    localStore,
+  });
+
+  // 1) Concurrent failure during POST /local/result does not flip failed -> completed or record metrics
+  const sub1 = await call(serve, "POST", "/local", {
+    token: "alice",
+    body: { repo: "sei-protocol/seidroid", base: BASE_SHA, tier: "standard", patch: Buffer.from("diff\n").toString("base64") },
+  });
+  assert.equal(sub1.status, 200);
+  const ticket1 = dispatchedTicket;
+  const patch1 = await call(serve, "POST", "/local/patch", { token: "oidc", body: { ticket: ticket1 } });
+  assert.equal(patch1.status, 200);
+
+  raceToFailedOnNextUpdate = true;
+  const res1 = await call(serve, "POST", "/local/result", {
+    token: "oidc",
+    body: {
+      ticket: ticket1,
+      durationMs: 1000,
+      runs: [{ role: "opus", model: "claude", turns: 1, input: 10, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0.01, submitted: true }],
+      outcome: {
+        submission: { decision: "approve", summary: "late verdict", findings: [], blockers: [], non_blockers: [], lines_reviewed: 1 },
+      },
+    },
+  });
+  assert.equal(res1.status, 409);
+  assert.equal(res1.body.code, "already_terminal");
+  const job1 = await inner.getJob(sub1.body.id);
+  assert.equal(job1?.status, "failed");
+  assert.equal(job1?.error, "reconciled concurrently");
+  const metricsRes = await call(serve, "GET", "/metrics");
+  assert.ok(!String(metricsRes.body).includes('mode="local"'));
+
+  // 2) Concurrent failure during POST /local/patch does not flip failed -> running
+  const sub2 = await call(serve, "POST", "/local", {
+    token: "alice",
+    body: { repo: "sei-protocol/seidroid", base: BASE_SHA, tier: "standard", patch: Buffer.from("diff2\n").toString("base64") },
+  });
+  assert.equal(sub2.status, 200);
+  const ticket2 = dispatchedTicket;
+  raceToFailedOnNextUpdate = true;
+  const patch2 = await call(serve, "POST", "/local/patch", { token: "oidc", body: { ticket: ticket2 } });
+  assert.equal(patch2.status, 409);
+  assert.equal(patch2.body.code, "already_terminal");
+  const job2 = await inner.getJob(sub2.body.id);
+  assert.equal(job2?.status, "failed");
 });

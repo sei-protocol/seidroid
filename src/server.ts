@@ -460,6 +460,9 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
     if (!token) throw new HttpError(401, "no token", "token");
     const callerGh = userClient(token);
     const who = await callerGh.rest<{ login?: string; type?: string }>("GET", "/user");
+    if (who.status === 0 || who.status === 429 || who.status >= 500) {
+      throw new HttpError(503, `GitHub temporarily unavailable when verifying user token (HTTP ${who.status})`, "github_unavailable");
+    }
     if (who.status !== 200) throw new HttpError(401, "invalid GitHub user token", "token");
     const login = who.data?.login;
     if (who.data?.type !== "User" || typeof login !== "string" || login === "" || login.endsWith("[bot]")) {
@@ -845,6 +848,8 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
           ...(runId !== undefined ? { dispatchedRunId: String(runId) } : {}),
           ...(runUrl ? { runUrl } : {}),
           updatedAt: now(),
+        }).catch((e: unknown) => {
+          console.error(JSON.stringify({ route: "POST /local", id, warn: "updateJob after dispatch failed", error: e instanceof Error ? e.message : String(e) }));
         });
       }
       return {
@@ -977,7 +982,19 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (!deps.readOnlyToken) throw new HttpError(501, "read-only checkout tokens are not configured");
       const checkoutToken = await deps.readOnlyToken(targetOwner, targetRepo);
       const runUrl = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}/attempts/${claims.run_attempt}`;
-      await deps.localStore!.updateJob(ticket.id, { claimedRun: runKey, status: "running", runUrl, updatedAt: now() });
+      let applied = false;
+      const updated = await deps.localStore!.updateJob(
+        ticket.id,
+        { claimedRun: runKey, status: "running", runUrl, updatedAt: now() },
+        (j) => {
+          applied = j.status === "queued" || j.status === "running";
+          return applied;
+        },
+      );
+      if (!updated) throw new HttpError(404, `local review ${ticket.id} not found`);
+      if (!applied) {
+        throw new HttpError(409, `local review ${ticket.id} is already ${updated.status}`, { code: "already_terminal" });
+      }
       return {
         id: ticket.id,
         repo: ticket.repo,
@@ -1013,8 +1030,21 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const cost = runs.reduce((sum, r) => sum + r.cost, 0);
       const outcome = await outcomeOf(targetGh, `/repos/${targetOwner}/${targetRepo}`, ticket.base, body.outcome, guidelinesPath(body.guidelines));
       let response: { id: string; status: "completed" | "failed" };
+      let applied = false;
+      const isActive = (j: LocalJob) => {
+        applied = j.status === "queued" || j.status === "running";
+        return applied;
+      };
       if ("failure" in outcome) {
-        await deps.localStore!.updateJob(ticket.id, { status: "failed", runUrl, error: outcome.failure, updatedAt: now() });
+        const updated = await deps.localStore!.updateJob(
+          ticket.id,
+          { status: "failed", runUrl, error: outcome.failure, updatedAt: now() },
+          isActive,
+        );
+        if (!updated) throw new HttpError(404, `local review ${ticket.id} not found`);
+        if (!applied) {
+          throw new HttpError(409, `local review ${ticket.id} is already ${updated.status}`, { code: "already_terminal" });
+        }
         observeLocal(m, ticket.repo, ticket.tier, outcome, durationSeconds, runs);
         response = { id: ticket.id, status: "failed" };
       } else {
@@ -1033,7 +1063,15 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
           tier: ticket.tier,
           deepCapped: ticket.deepCapped,
         };
-        await deps.localStore!.updateJob(ticket.id, { status: "completed", runUrl, result, updatedAt: now() });
+        const updated = await deps.localStore!.updateJob(
+          ticket.id,
+          { status: "completed", runUrl, result, updatedAt: now() },
+          isActive,
+        );
+        if (!updated) throw new HttpError(404, `local review ${ticket.id} not found`);
+        if (!applied) {
+          throw new HttpError(409, `local review ${ticket.id} is already ${updated.status}`, { code: "already_terminal" });
+        }
         observeLocal(m, ticket.repo, ticket.tier, outcome, durationSeconds, runs);
         response = { id: ticket.id, status: "completed" };
       }
