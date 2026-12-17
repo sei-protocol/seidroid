@@ -73,6 +73,14 @@ test("extractClaudeExtra skips @AGENTS.md pointer shims and duplicates, and keep
     extractClaudeExtra("@AGENTS.md\n\nSee AGENTS.md. Never call panic() in handlers.\n", true, agents),
     "See AGENTS.md. Never call panic() in handlers.",
   );
+  assert.equal(
+    extractClaudeExtra("# Never call panic() in handlers\n\n@AGENTS.md\n", true, agents),
+    "# Never call panic() in handlers",
+  );
+  assert.equal(
+    extractClaudeExtra("# Always run go test -race\n\n@AGENTS.md\n", true, agents),
+    "# Always run go test -race",
+  );
   assert.equal(extractClaudeExtra("Independent Claude guide.\n", true, agents), "Independent Claude guide.");
   assert.equal(extractClaudeExtra("Only Claude guide in dir.\n", false), "Only Claude guide in dir.");
   assert.equal(extractClaudeExtra("   \n  ", false), undefined);
@@ -95,8 +103,8 @@ test("selectGuides enforces total cap including truncation note, bounds omitted 
   assert.match(res.text, /- Omitted \(1\): AGENTS\.md/);
 
   // Tighter budget omits mid and root cleanly while still keeping total output <= maxBytes.
-  const tight = selectGuides([near, mid, root], 380);
-  assert.ok(byteLength(tight.text) <= 380, `expected <= 380 bytes, got ${byteLength(tight.text)}`);
+  const tight = selectGuides([near, mid, root], 420);
+  assert.ok(byteLength(tight.text) <= 420, `expected <= 420 bytes, got ${byteLength(tight.text)}`);
   assert.deepEqual(tight.included, ["x/evm/AGENTS.md"]);
   assert.equal(tight.truncated, undefined);
   assert.deepEqual(tight.omitted, ["x/AGENTS.md", "AGENTS.md"]);
@@ -118,6 +126,15 @@ test("selectGuides enforces total cap including truncation note, bounds omitted 
   // Tiny budget smaller than the note still never exceeds maxBytes.
   const tiny = selectGuides([near, mid], 40);
   assert.ok(byteLength(tiny.text) <= 40, `expected <= 40 bytes, got ${byteLength(tiny.text)}`);
+
+  // 8 tiny guides under long paths at ~576 bytes must include at least one guide in a single pass, not fall back to [].
+  const longPaths = Array.from({ length: 8 }, (_, i) => ({
+    path: `packages/service-module-${i}/subcomponent-alpha/AGENTS.md`,
+    content: `R${i}.`,
+  }));
+  const longRes = selectGuides(longPaths, 576);
+  assert.ok(byteLength(longRes.text) <= 576, `expected <= 576 bytes, got ${byteLength(longRes.text)}`);
+  assert.ok(longRes.included.length >= 1, "includes fitting guide instead of falling back to empty");
 
   // Identical guides are deduplicated while listing every applicable path in the heading.
   const dup = selectGuides([
@@ -288,6 +305,80 @@ test("loadStandards lists all paths for identical guides across packages, dedupl
   assert.ok(!out.includes("c/CLAUDE.md"), "same-dir identical CLAUDE.md deduplicated without cluttering heading");
   assert.ok(out.includes("# Repository guide: p1/AGENTS.md, p2/AGENTS.md, p3/AGENTS.md (base commit)"));
   assert.equal(out.split("Shared across packages.").length - 1, 1, "shared package guide text appears once");
+});
+
+test("loadStandards reserves a share of budget for root guides when nested guides exceed the cap", (t) => {
+  const dir = initRepo(t);
+  const base = writeAndCommit(
+    dir,
+    {
+      "AGENTS.md": "ROOT_REPO_RULE: always run fmtcheck.",
+      "pkg/AGENTS.md": "NESTED_RULE " + "x".repeat(1500),
+      "pkg/a.go": "package pkg\n",
+    },
+    "base",
+  );
+
+  const out = loadStandards(dir, base, ["pkg/a.go"], "REVIEW.md", 1000);
+  assert.ok(byteLength(out) <= 1000, `expected <= 1000 bytes, got ${byteLength(out)}`);
+  assert.ok(out.includes("ROOT_REPO_RULE: always run fmtcheck."), "root guide survives large nested guide");
+  assert.ok(out.includes("NESTED_RULE"), "nested guide is still included alongside root");
+
+  // Reverse: an oversized root guide is clipped to its reserved share so the nested guide still fits.
+  const dir2 = initRepo(t);
+  const base2 = writeAndCommit(
+    dir2,
+    {
+      "AGENTS.md": "BIG_ROOT " + "r".repeat(1500),
+      "pkg/AGENTS.md": "NESTED_MUST_SURVIVE",
+      "pkg/a.go": "package pkg\n",
+    },
+    "base",
+  );
+  const out2 = loadStandards(dir2, base2, ["pkg/a.go"], "REVIEW.md", 1000);
+  assert.ok(byteLength(out2) <= 1000, `expected <= 1000 bytes, got ${byteLength(out2)}`);
+  assert.ok(out2.includes("BIG_ROOT"), "root guide gets its reserved share");
+  assert.ok(out2.includes("NESTED_MUST_SURVIVE"), "nested guide is not starved by oversized root");
+});
+
+test("loadStandards caches raw CLAUDE.md blobs by OID and evaluates sibling AGENTS.md per directory", (t) => {
+  const dir = initRepo(t);
+  const sharedShim = "@AGENTS.md\n";
+  const sharedWithRule = "@AGENTS.md\n\nRule X.";
+  const base = writeAndCommit(
+    dir,
+    {
+      "s0/AGENTS.md": "S0 agents.",
+      "s0/CLAUDE.md": sharedShim,
+      "s0/f.go": "package s0\n",
+      "s1/AGENTS.md": "S1 agents.",
+      "s1/CLAUDE.md": sharedShim,
+      "s1/f.go": "package s1\n",
+      "s2/AGENTS.md": "S2 agents.",
+      "s2/CLAUDE.md": sharedShim,
+      "s2/f.go": "package s2\n",
+      "alone/CLAUDE.md": sharedWithRule,
+      "alone/f.go": "package alone\n",
+      "paired/AGENTS.md": "Paired agents.",
+      "paired/CLAUDE.md": sharedWithRule,
+      "paired/f.go": "package paired\n",
+    },
+    "base",
+  );
+
+  const shimOid = execFileSync("git", ["-C", dir, "rev-parse", `${base}:s0/CLAUDE.md`], { encoding: "utf8" }).trim();
+  const ruleOid = execFileSync("git", ["-C", dir, "rev-parse", `${base}:alone/CLAUDE.md`], { encoding: "utf8" }).trim();
+  const readCounts = new Map<string, number>();
+  const spyRead = (tree: string, oid: string) => {
+    readCounts.set(oid, (readCounts.get(oid) ?? 0) + 1);
+    return execFileSync("git", ["-C", tree, "cat-file", "blob", oid], { encoding: "utf8" });
+  };
+
+  const out = loadStandards(dir, base, ["s0/f.go", "s1/f.go", "s2/f.go", "alone/f.go", "paired/f.go"], "REVIEW.md", 48 * 1024, spyRead);
+  assert.equal(readCounts.get(shimOid), 1, "shared pointer-only CLAUDE.md blob is read once");
+  assert.equal(readCounts.get(ruleOid), 1, "shared CLAUDE.md blob across alone/paired is read once");
+  assert.ok(out.includes("# Repository guide: alone/CLAUDE.md (base commit)\n\n@AGENTS.md\n\nRule X."));
+  assert.ok(out.includes("# Repository guide: paired/CLAUDE.md (base commit)\n\nRule X."));
 });
 
 test("piArgs keeps --no-context-files so head context files are never auto-loaded", () => {

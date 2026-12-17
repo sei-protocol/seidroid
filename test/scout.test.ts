@@ -42,6 +42,7 @@ test("scoutPrompt points at the diff and the submit tool", () => {
 test("scoutPrompt includes standards.md when hasStandards is set", () => {
   const p = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30, hasStandards: true });
   assert.match(p, /Also read standards\.md, the repository's own review standards and agent guides/);
+  assert.match(p, /A root guide applies across the repository, while a nested guide governs only\s+files under its own directory/);
   const s = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30, hasStandards: true, since: { lines: 4, fileLines: 12, findings: [] } });
   assert.match(s, /Also read standards\.md/);
 });

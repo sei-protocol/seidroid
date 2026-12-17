@@ -16,11 +16,16 @@ const MAX_NOTE_OMITTED = 5;
 /** MAX_HEADING_PATHS bounds how many identical-content paths are listed in one guide heading. */
 const MAX_HEADING_PATHS = 20;
 
+/** ROOT_BUDGET_SHARE is the share of maxBytes reserved for root guides when nested guides also compete for budget. */
+const ROOT_BUDGET_SHARE = 0.25;
+
 const GUIDE_NAMES = ["AGENTS.md", "CLAUDE.md"] as const;
 const AGENTS_IMPORT = /^\s*@(?:\.\/)?AGENTS\.md\s*$/im;
 const AGENTS_IMPORT_GLOBAL = /^\s*@(?:\.\/)?AGENTS\.md\s*$/gim;
 const LS_TREE_CHUNK = 500;
 const SEP = "\n\n---\n\n";
+
+const RULE_WORD_IN_TITLE = /\b(?:never|always|must|should|shall|do\s+not|don't|avoid|require|requires|ensure|use|run|keep|check|only|forbid|forbidden|no)\b/i;
 
 const POINTER_PATTERNS = [
   /^(?:please\s+)?(?:see|read|refer\s+to|check|consult)\s+[`'"]?(?:\.\/)?AGENTS\.md[`'"]?(?:\s+for\s+(?:details|instructions|guidelines|rules|the\s+guide))?$/i,
@@ -46,6 +51,8 @@ export interface GuideFile {
   /** Additional repository paths with identical content, when already deduplicated. */
   paths?: readonly string[];
   content: string;
+  /** Optional per-entry byte cap (used to reserve a bounded share for root guides). */
+  maxEntryBytes?: number;
 }
 
 export interface SelectedGuides {
@@ -63,6 +70,7 @@ interface BlobEntry {
 interface DedupedGuide {
   paths: string[];
   content: string;
+  maxEntryBytes?: number;
 }
 
 interface PackResult {
@@ -107,8 +115,21 @@ export function ancestorDirs(changedPaths: readonly string[]): CandidateDir[] {
 
 const normalizeNewlines = (s: string): string => s.replace(/\r\n/g, "\n");
 
+function isShimTitleHeading(line: string): boolean {
+  const match = /^#\s+(.+)$/.exec(line.trim());
+  if (!match) return false;
+  const title = match[1]!.trim();
+  if (title === "" || title.length > 40) return false;
+  if (/[`;:!?]/.test(title)) return false;
+  const withoutMd = title.replace(/\b(?:AGENTS|CLAUDE)\.md\b/gi, "file");
+  if (withoutMd.includes(".")) return false;
+  const words = withoutMd.split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.length > 4) return false;
+  return !RULE_WORD_IN_TITLE.test(withoutMd);
+}
+
 function isAgentsPointerOnly(body: string): boolean {
-  const hasStructure = /^#{2,}\s/m.test(body) || /^\s*(?:[-*+]|\d+\.)\s/m.test(body) || /^\s*(?:```|~~~)/m.test(body);
+  const hasStructure = /^#{1,}\s/m.test(body) || /^\s*(?:[-*+]|\d+\.)\s/m.test(body) || /^\s*(?:```|~~~)/m.test(body);
   if (hasStructure || byteLength(body) > MAX_SHIM_BYTES) return false;
   const collapsed = body.replace(/\s+/g, " ").trim();
   // Protect the dot in "AGENTS.md" and "CLAUDE.md" before splitting into sentences/clauses.
@@ -134,11 +155,9 @@ export function extractClaudeExtra(claudeText: string, hasAgentsInDir: boolean, 
   if (!AGENTS_IMPORT.test(trimmed)) return trimmed;
   const stripped = trimmed.replace(AGENTS_IMPORT_GLOBAL, "").replace(/\n{3,}/g, "\n\n").trim();
   if (stripped === "") return undefined;
-  const body = stripped
-    .split("\n")
-    .filter((l) => !/^#\s+/.test(l) && l.trim() !== "")
-    .join("\n")
-    .trim();
+  const lines = stripped.split("\n").filter((l) => l.trim() !== "");
+  if (lines.length > 0 && isShimTitleHeading(lines[0]!)) lines.shift();
+  const body = lines.join("\n").trim();
   if (body === "") return undefined;
   if (isAgentsPointerOnly(body)) return undefined;
   return stripped;
@@ -167,6 +186,28 @@ function formatTruncationNote(maxBytes: number, truncated: string | undefined, o
   return lines.join("\n");
 }
 
+function noteUpperBoundBytes(budget: number, deduped: readonly DedupedGuide[], preOmitted: readonly string[]): number {
+  const allOmitted = [...deduped.flatMap((e) => e.paths), ...preOmitted];
+  const longestOmitted = [...allOmitted]
+    .sort((a, b) => byteLength(b) - byteLength(a))
+    .slice(0, MAX_NOTE_OMITTED);
+  // Pad to allOmitted.length so formatPathList includes the "+N more" suffix when applicable.
+  const worstOmitted =
+    allOmitted.length > MAX_NOTE_OMITTED
+      ? [...longestOmitted, ...new Array<string>(allOmitted.length - MAX_NOTE_OMITTED).fill("")]
+      : longestOmitted;
+  let worstTruncated: string | undefined;
+  for (const e of deduped) {
+    const label = formatPathList(e.paths, MAX_HEADING_PATHS);
+    if (worstTruncated === undefined || byteLength(label) > byteLength(worstTruncated)) {
+      worstTruncated = label;
+    }
+  }
+  const maxTruncatedCount = deduped.filter((e) => e.maxEntryBytes !== undefined).length + 1;
+  const worstTruncatedLine = worstTruncated !== undefined ? new Array<string>(maxTruncatedCount).fill(worstTruncated).join(", ") : undefined;
+  return byteLength(SEP) + byteLength(formatTruncationNote(budget, worstTruncatedLine, worstOmitted));
+}
+
 function dedupeGuides(entries: readonly GuideFile[]): DedupedGuide[] {
   const byContent = new Map<string, DedupedGuide>();
   const out: DedupedGuide[] = [];
@@ -181,7 +222,11 @@ function dedupeGuides(entries: readonly GuideFile[]): DedupedGuide[] {
       }
       continue;
     }
-    const item: DedupedGuide = { paths: [...new Set(entryPaths)], content };
+    const item: DedupedGuide = {
+      paths: [...new Set(entryPaths)],
+      content,
+      ...(entry.maxEntryBytes !== undefined ? { maxEntryBytes: entry.maxEntryBytes } : {}),
+    };
     byContent.set(content, item);
     out.push(item);
   }
@@ -191,8 +236,9 @@ function dedupeGuides(entries: readonly GuideFile[]): DedupedGuide[] {
 function packGuides(entries: readonly DedupedGuide[], bodyBudget: number, preOmitted: readonly string[]): PackResult {
   const sections: string[] = [];
   const included: string[] = [];
+  const truncatedLabels: string[] = [];
   const omitted: string[] = [];
-  let truncated: string | undefined;
+  let nestedTruncated = false;
   let remaining = Math.max(0, bodyBudget);
   const minExcerpt = Math.min(64, Math.max(16, Math.floor(bodyBudget / 4)));
 
@@ -200,7 +246,8 @@ function packGuides(entries: readonly DedupedGuide[], bodyBudget: number, preOmi
     const prefix = `${sections.length > 0 ? SEP : ""}${formatHeading(entry.paths)}`;
     const full = `${prefix}${entry.content}`;
     const fullBytes = byteLength(full);
-    if (fullBytes <= remaining) {
+    const entryLimit = entry.maxEntryBytes !== undefined ? Math.min(remaining, entry.maxEntryBytes) : remaining;
+    if (fullBytes <= entryLimit) {
       sections.push(full);
       included.push(...entry.paths);
       remaining -= fullBytes;
@@ -208,18 +255,23 @@ function packGuides(entries: readonly DedupedGuide[], bodyBudget: number, preOmi
     }
     const prefixBytes = byteLength(prefix);
     // Reserve 3 bytes for the UTF-8 ellipsis ("…") appended by clip().
-    const avail = remaining - prefixBytes - 3;
-    if (truncated === undefined && avail >= minExcerpt) {
-      sections.push(`${prefix}${clip(entry.content, avail)}`);
+    const avail = entryLimit - prefixBytes - 3;
+    const canTruncate = entry.maxEntryBytes !== undefined || !nestedTruncated;
+    if (canTruncate && avail >= minExcerpt) {
+      const clipped = `${prefix}${clip(entry.content, avail)}`;
+      sections.push(clipped);
       included.push(...entry.paths);
-      truncated = formatPathList(entry.paths, MAX_HEADING_PATHS);
+      truncatedLabels.push(formatPathList(entry.paths, MAX_HEADING_PATHS));
+      if (entry.maxEntryBytes === undefined) nestedTruncated = true;
+      remaining = entry.maxEntryBytes !== undefined ? Math.max(0, remaining - byteLength(clipped)) : 0;
     } else {
       omitted.push(...entry.paths);
+      if (entry.maxEntryBytes === undefined) remaining = 0;
     }
-    remaining = 0;
   }
 
   for (const p of preOmitted) omitted.push(p);
+  const truncated = truncatedLabels.length > 0 ? truncatedLabels.join(", ") : undefined;
   return { sections, included, ...(truncated !== undefined ? { truncated } : {}), omitted };
 }
 
@@ -232,23 +284,24 @@ export function selectGuides(entries: readonly GuideFile[], maxBytes = MAX_AGENT
   const budget = Math.max(0, maxBytes);
   const deduped = dedupeGuides(entries);
 
-  let noteReserve = 0;
-  for (let pass = 0; pass < 5; pass++) {
-    const bodyBudget = Math.max(0, budget - noteReserve);
-    const packed = packGuides(deduped, bodyBudget, preOmitted);
-    if (packed.truncated === undefined && packed.omitted.length === 0) {
-      return { text: packed.sections.join(""), included: packed.included, omitted: [] };
+  // Fast path: if all entries fit without any truncation or omission, use the full budget with no note.
+  if (preOmitted.length === 0) {
+    const full = packGuides(deduped, budget, []);
+    if (full.truncated === undefined && full.omitted.length === 0) {
+      return { text: full.sections.join(""), included: full.included, omitted: [] };
     }
+  }
+
+  // Reserve the truncation note's exact upper bound up front so packing finishes in one pass.
+  const noteReserve = noteUpperBoundBytes(budget, deduped, preOmitted);
+  if (noteReserve < budget) {
+    const packed = packGuides(deduped, budget - noteReserve, preOmitted);
     const note = formatTruncationNote(budget, packed.truncated, packed.omitted);
     const body = packed.sections.join("");
     const text = body ? `${body}${SEP}${note}` : note;
     if (byteLength(text) <= budget) {
       return { text, included: packed.included, ...(packed.truncated !== undefined ? { truncated: packed.truncated } : {}), omitted: packed.omitted };
     }
-    const needed = byteLength(note) + (body ? byteLength(SEP) : 0);
-    if (needed >= budget) break;
-    if (needed <= noteReserve) break;
-    noteReserve = needed;
   }
 
   const allOmitted = [...deduped.flatMap((e) => e.paths), ...preOmitted];
@@ -348,93 +401,122 @@ export function loadStandards(
 
   const blobs = new Map<string, BlobEntry>([...nestedBlobs, ...rootBlobs]);
 
+  const rawByOid = new Map<string, string | undefined>();
+  const readCached = (oid: string): string | undefined => {
+    if (rawByOid.has(oid)) return rawByOid.get(oid);
+    const raw = read(tree, oid);
+    rawByOid.set(oid, raw);
+    return raw;
+  };
+
   let guidelinesText = "";
   const guidelinesBlob = guidelinesBlobs.get(normalizedGuidelines);
   if (guidelinesBlob && guidelinesBlob.size <= MAX_BLOB_BYTES) {
-    guidelinesText = normalizeNewlines(read(tree, guidelinesBlob.oid) ?? "").trim();
+    guidelinesText = normalizeNewlines(readCached(guidelinesBlob.oid) ?? "").trim();
   }
 
   const budget = Math.max(0, maxBytes);
-  const entries: DedupedGuide[] = [];
-  const entryByOid = new Map<string, DedupedGuide>();
+  const rootShare = Math.floor(budget * ROOT_BUDGET_SHARE);
+  const rootEntries: DedupedGuide[] = [];
+  const nestedEntries: DedupedGuide[] = [];
+  const agentsEntryByOid = new Map<string, DedupedGuide>();
   const entryByContent = new Map<string, DedupedGuide>();
   const preOmitted: string[] = [];
-  let loadedBytes = 0;
+  let rootBytes = 0;
+  let nestedBytes = 0;
 
-  const recordGuide = (filePath: string, oid: string, content: string): void => {
+  const entrySize = (item: DedupedGuide, isFirst: boolean): number =>
+    byteLength(formatHeading(item.paths)) + byteLength(item.content) + (isFirst ? 0 : byteLength(SEP));
+
+  const recordGuide = (filePath: string, content: string, isRoot: boolean, agentsOid?: string): void => {
     if (guidelinesText !== "" && content === guidelinesText) return;
     const existing = entryByContent.get(content);
     if (existing) {
       if (!existing.paths.includes(filePath)) existing.paths.push(filePath);
-      entryByOid.set(oid, existing);
+      if (agentsOid) agentsEntryByOid.set(agentsOid, existing);
       return;
     }
     const item: DedupedGuide = { paths: [filePath], content };
-    entries.push(item);
-    entryByOid.set(oid, item);
+    const target = isRoot ? rootEntries : nestedEntries;
+    target.push(item);
     entryByContent.set(content, item);
-    loadedBytes += byteLength(formatHeading(item.paths)) + byteLength(content) + (entries.length > 1 ? byteLength(SEP) : 0);
+    if (agentsOid) agentsEntryByOid.set(agentsOid, item);
+    const size = entrySize(item, target.length === 1);
+    if (isRoot) rootBytes += size;
+    else nestedBytes += size;
   };
 
-  for (const { dir } of dirs) {
+  const loadDir = (dir: string, isRoot: boolean, stopAt: number): void => {
     const agentsPath = dir ? `${dir}/AGENTS.md` : "AGENTS.md";
     const claudePath = dir ? `${dir}/CLAUDE.md` : "CLAUDE.md";
     const agentsBlob = blobs.get(agentsPath);
     const claudeBlob = blobs.get(claudePath);
+    const currentBytes = () => (isRoot ? rootBytes : nestedBytes);
 
     let agentsText: string | undefined;
     const hasAgentsInDir = agentsBlob !== undefined;
     if (agentsBlob) {
-      if (agentsPath === normalizedGuidelines) {
+      if (agentsPath === normalizedGuidelines || (guidelinesBlob && agentsBlob.oid === guidelinesBlob.oid)) {
         agentsText = guidelinesText;
-      } else if (guidelinesBlob && agentsBlob.oid === guidelinesBlob.oid) {
-        agentsText = guidelinesText;
-      } else if (entryByOid.has(agentsBlob.oid)) {
-        const existing = entryByOid.get(agentsBlob.oid)!;
+      } else if (agentsEntryByOid.has(agentsBlob.oid)) {
+        const existing = agentsEntryByOid.get(agentsBlob.oid)!;
         if (!existing.paths.includes(agentsPath)) existing.paths.push(agentsPath);
         agentsText = existing.content;
       } else if (agentsBlob.size === 0) {
         // Empty file; nothing to include or report as omitted.
-      } else if (agentsBlob.size > MAX_BLOB_BYTES || loadedBytes >= budget) {
+      } else if (agentsBlob.size > MAX_BLOB_BYTES || (currentBytes() >= stopAt && !rawByOid.has(agentsBlob.oid))) {
         preOmitted.push(agentsPath);
       } else {
-        const raw = read(tree, agentsBlob.oid);
+        const raw = readCached(agentsBlob.oid);
         const trimmed = raw !== undefined ? normalizeNewlines(raw).trim() : undefined;
         if (trimmed) {
           agentsText = trimmed;
-          recordGuide(agentsPath, agentsBlob.oid, trimmed);
+          recordGuide(agentsPath, trimmed, isRoot, agentsBlob.oid);
         }
       }
     }
 
     if (claudeBlob && claudePath !== normalizedGuidelines) {
-      if (guidelinesBlob && claudeBlob.oid === guidelinesBlob.oid) {
-        continue;
-      }
-      if (agentsBlob && claudeBlob.oid === agentsBlob.oid) {
-        // Identical to AGENTS.md in the same directory; skip without adding CLAUDE.md to heading.
-        continue;
-      }
-      if (entryByOid.has(claudeBlob.oid)) {
-        const existing = entryByOid.get(claudeBlob.oid)!;
-        if (!existing.paths.includes(claudePath)) existing.paths.push(claudePath);
-      } else if (claudeBlob.size === 0) {
-        // Empty file.
-      } else if (claudeBlob.size > MAX_BLOB_BYTES || loadedBytes >= budget) {
+      if (guidelinesBlob && claudeBlob.oid === guidelinesBlob.oid) return;
+      if (agentsBlob && claudeBlob.oid === agentsBlob.oid) return;
+      if (claudeBlob.size === 0) return;
+      if (claudeBlob.size > MAX_BLOB_BYTES || (currentBytes() >= stopAt && !rawByOid.has(claudeBlob.oid))) {
         preOmitted.push(claudePath);
       } else {
-        const raw = read(tree, claudeBlob.oid);
+        const raw = readCached(claudeBlob.oid);
         const extra = raw !== undefined ? extractClaudeExtra(raw, hasAgentsInDir, agentsText) : undefined;
-        if (extra) recordGuide(claudePath, claudeBlob.oid, extra);
+        if (extra) recordGuide(claudePath, extra, isRoot);
       }
     }
+  };
+
+  // Load root guides first so a large nested guide cannot exhaust the budget before repo-wide rules are read.
+  loadDir("", true, budget);
+  const rootReserve = Math.min(rootBytes, rootShare);
+  const nestedStopAt = Math.max(0, budget - rootReserve);
+  for (const { dir } of dirs) {
+    if (dir === "") continue;
+    loadDir(dir, false, nestedStopAt);
   }
 
-  const guides = selectGuides(
-    entries.map((e) => ({ path: e.paths[0]!, paths: e.paths, content: e.content })),
-    budget,
-    preOmitted,
-  );
+  // Keep nearest-to-change order when everything fits; when over budget with both root and nested guides,
+  // place root first capped to its reserved share so repo-wide rules survive without starving nested guides.
+  const combinedTotal =
+    nestedBytes + rootBytes + (nestedEntries.length > 0 && rootEntries.length > 0 ? byteLength(SEP) : 0);
+  let ordered: GuideFile[];
+  if (rootEntries.length > 0 && nestedEntries.length > 0 && (combinedTotal > budget || preOmitted.length > 0)) {
+    let remainingRootShare = rootShare;
+    const cappedRoot: GuideFile[] = rootEntries.map((e, i) => {
+      const cap = Math.max(0, remainingRootShare);
+      remainingRootShare = Math.max(0, remainingRootShare - entrySize(e, i === 0));
+      return { path: e.paths[0]!, paths: e.paths, content: e.content, maxEntryBytes: cap };
+    });
+    ordered = [...cappedRoot, ...nestedEntries.map((e) => ({ path: e.paths[0]!, paths: e.paths, content: e.content }))];
+  } else {
+    ordered = [...nestedEntries, ...rootEntries].map((e) => ({ path: e.paths[0]!, paths: e.paths, content: e.content }));
+  }
+
+  const guides = selectGuides(ordered, budget, preOmitted);
   if (guidelinesText && guides.text) return `${guidelinesText}${SEP}${guides.text}`;
   return guidelinesText || guides.text;
 }
