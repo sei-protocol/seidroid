@@ -1,5 +1,5 @@
 import { Type, type Static } from "typebox";
-import { DIFF, SINCE, type ScoutFinding, type ScoutReading } from "./prompt.ts";
+import { DIFF, SINCE, STANDARDS, type ScoutFinding, type ScoutReading } from "./prompt.ts";
 import { prose } from "./prose.ts";
 import { MAX_DETAIL, MAX_FIELD } from "./history.ts";
 import { clip, oneLine } from "./text.ts";
@@ -32,6 +32,8 @@ export interface ScoutRequest {
   diffLines: number;
   /** fileLines is how many lines DIFF has, for the scout to read it in parts. */
   fileLines: number;
+  /** hasStandards is set when standards.md holds the base commit's review standards or agent guides. */
+  hasStandards?: boolean;
   /** since is set when the scout read an earlier head: SINCE's changed lines and lines, and what it found then. */
   since?: { lines: number; fileLines: number; findings: readonly ScoutFinding[] };
 }
@@ -57,7 +59,8 @@ export function scoutPrompt(req: ScoutRequest): string {
   const step = req.since
     ? prose("scout-since", { earlier: earlier(req.since.findings), since: SINCE, sinceLines: req.since.fileLines, diff: DIFF, lines: req.fileLines })
     : prose("scout-diff", { diff: DIFF, lines: req.fileLines });
-  return prose("scout", { repo: req.repo, pr: req.pr, step });
+  const standards = req.hasStandards ? `\n\n${prose("scout-standards", { standards: STANDARDS })}` : "";
+  return prose("scout", { repo: req.repo, pr: req.pr, step, standards });
 }
 
 /** crossCheck is the public label of the scout at position i of n in scout-models; nothing posted names its model. */

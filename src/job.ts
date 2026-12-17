@@ -9,6 +9,7 @@ import { Value } from "typebox/value";
 import { cacheConfig, cacheTar, resolveCachePaths } from "./cache.ts";
 import { all, client, type GitHub } from "./github.ts";
 import { goConfig, goEnv } from "./go.ts";
+import { changedPathsBetween, changedPathsStaged, loadStandards } from "./guides.ts";
 import type { PriorThread } from "./history.ts";
 import { verifyActionPins, type ActionPinReport } from "./pins.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
@@ -309,17 +310,15 @@ export async function send(url: string, route: "/publish" | "/reply", body: unkn
 
 const git = (dir: string, ...args: string[]): string => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
 
-/** lay writes what the prompts name into work: the diff, the guidelines file at the base as the standards, and the pull request's intent. */
+/** lay writes what the prompts name into work: the diff, the base-commit standards and agent guides, and the pull request's intent. */
 function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: string; diffLines: number; fileLines: number; hasStandards: boolean; base: string } {
   const tree = path.join(work, TREE);
   const base = git(tree, "merge-base", pull.base.sha, pull.head.sha).trim();
   const diff = git(tree, "diff", "--no-ext-diff", `${base}..${pull.head.sha}`);
   writeFileSync(path.join(work, DIFF), diff);
-  let standards = "";
-  try {
-    standards = git(tree, "show", `${pull.base.sha}:${guidelines}`);
-  } catch {}
+  const standards = loadStandards(tree, pull.base.sha, changedPathsBetween(tree, base, pull.head.sha), guidelines);
   if (standards) writeFileSync(path.join(work, STANDARDS), standards);
+  else rmSync(path.join(work, STANDARDS), { force: true });
   writeFileSync(path.join(work, INTENT), `# ${pull.title}\n\n${pull.body ?? ""}\n`);
   return { diff, diffLines: changedLines(diff), fileLines: lineCount(diff), hasStandards: standards !== "", base };
 }
@@ -772,7 +771,7 @@ async function review(o: Record<string, string>): Promise<void> {
       console.log(`::warning::could not check GitHub Actions pins: ${e instanceof Error ? e.message : String(e)}`);
       return { pins: [], omitted: 0 };
     });
-    const readings = await scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript });
+    const readings = await scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines, hasStandards }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript });
     const actionPins = await pinsCheck;
     await shell.ready;
     const threads = await earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
@@ -1124,11 +1123,9 @@ async function localReview(o: Record<string, string>): Promise<void> {
 
     const diff = git(tree, "diff", "--cached", "-U3", "--submodule=short", "--no-ext-diff", "--no-color", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/");
     writeFileSync(path.join(work, DIFF), diff);
-    let standards = "";
-    try {
-      standards = git(tree, "show", `${meta.base}:${guidelines}`);
-    } catch {}
+    const standards = loadStandards(tree, meta.base, changedPathsStaged(tree), guidelines);
     if (standards) writeFileSync(path.join(work, STANDARDS), standards);
+    else rmSync(path.join(work, STANDARDS), { force: true });
     writeFileSync(path.join(work, INTENT), `# Local review\n\nUnpushed local changes on ${meta.repo} against ${meta.base}.\n`);
 
     const diffLines = changedLines(diff);
@@ -1147,7 +1144,7 @@ async function localReview(o: Record<string, string>): Promise<void> {
     const pinsCheck = verifyActionPins(diff).catch((): ActionPinReport => ({ pins: [], omitted: 0 }));
     const readings = await scout({
       models: scouts,
-      request: { repo: meta.repo, pr: 0, diffLines, fileLines },
+      request: { repo: meta.repo, pr: 0, diffLines, fileLines, hasStandards },
       work,
       out,
       base: meta.base,
