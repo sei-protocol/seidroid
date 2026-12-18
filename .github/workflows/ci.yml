@@ -20,6 +20,12 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Install bubblewrap
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq bubblewrap
+          fi
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test

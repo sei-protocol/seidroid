@@ -240,6 +240,103 @@ test("guard routes deep review requests through allow, downgrades when over cap,
   assert.equal(skippedCalls.length, 0);
 });
 
+test("guard ignores comments and reviews carrying seidroid's own markers while keeping allowed bots working", async () => {
+  const botOpts: GuardOptions = { ...opts, allowedBots: ["seidroid[bot]", "renovate[bot]"] };
+  const calls: unknown[] = [];
+  const allow = async () => (calls.push(1), { actor: true, author: true });
+  const reviewEvent = (body: string): Event => ({
+    name: "pull_request_review",
+    actor: "seidroid[bot]",
+    payload: { action: "submitted", repository, pull_request: { number: 7 }, review: { id: 12, body, user: { type: "Bot" } } },
+  });
+  const inlineEvent = (body: string): Event => ({
+    name: "pull_request_review_comment",
+    actor: "seidroid[bot]",
+    payload: { action: "created", repository, pull_request: { number: 7 }, comment: { id: 13, body, user: { type: "Bot" } } },
+  });
+  for (const [name, marker] of Object.entries(MARKER)) {
+    for (const ev of [
+      ask(`${marker}\n@seidroid review`, "seidroid[bot]", "Bot"),
+      ask(`${marker}\n@seidroid review deep`, "seidroid[bot]", "Bot"),
+      reviewEvent(`${marker}\n@seidroid review`),
+      inlineEvent(`${marker}\n@seidroid review`),
+    ]) {
+      const gate = await guard(ev, botOpts, gh(), allow, unread);
+      assert.equal(gate.run, false, `${name} ${ev.name}`);
+      assert.equal(gate.reply, false, `${name} ${ev.name}`);
+      assert.match(gate.reason, /ignores its own comments/, `${name} ${ev.name}`);
+    }
+  }
+  assert.equal(calls.length, 0);
+
+  const pasted = await guard(ask(`${MARKER.verdict}\n@seidroid review`, "alice", "User"), botOpts, gh(), allow, unread);
+  assert.doesNotMatch(pasted.reason, /ignores its own comments/);
+
+  const otherBot = await guard(ask("@seidroid review", "renovate[bot]", "Bot"), botOpts, gh(), allow, unread);
+  assert.equal(otherBot.run, true);
+});
+
+test("guard workflow_dispatch denies on service 4xx rejections and rethrows 5xx, 429, and network errors", async () => {
+  const ev: Event = {
+    name: "workflow_dispatch",
+    actor: "seidroid[bot]",
+    payload: { repository, inputs: { pr: "7", ticket: "hdr.pay.sig" } },
+  };
+  for (const status of [400, 401, 403, 409]) {
+    const gate = await guard(ev, opts, gh(), async () => {
+      throw new ServiceError("/allow", status, "rejected");
+    }, unread);
+    assert.equal(gate.run, false, `status ${status}`);
+    assert.match(gate.reason, /ticket rejected/);
+  }
+  for (const err of [
+    new ServiceError("/allow", 429, "rate limited"),
+    new ServiceError("/allow", 500, "internal"),
+    new ServiceError("/allow", 502, "bad gateway"),
+    new ServiceError("/allow", 503, "unavailable"),
+    new Error("the GitHub OIDC token request failed with 503"),
+    new TypeError("fetch failed"),
+  ]) {
+    await assert.rejects(
+      guard(ev, opts, gh(), async () => {
+        throw err;
+      }, unread),
+      (e) => e === err,
+    );
+  }
+});
+
+test("guard omits reaction comment id in shadow mode and skips allow before admission checks pass", async () => {
+  const seen: (number | undefined)[] = [];
+  const allow = async (_pr: number, comment?: number, tier?: "standard" | "deep") => {
+    seen.push(comment);
+    return { actor: true, author: true, tier: tier ?? "standard" };
+  };
+  const shadow = { ...opts, shadow: true };
+  assert.equal((await guard(ask("@seidroid review"), shadow, gh(), allow, unread)).run, true);
+  assert.equal((await guard(ask("@seidroid review deep"), shadow, gh(), allow, unread)).run, true);
+  assert.deepEqual(seen, [undefined, undefined]);
+
+  seen.length = 0;
+  for (const [name, ev, pull] of [
+    ["standard closed", ask("@seidroid review"), { state: "closed" }],
+    ["standard fork", ask("@seidroid review"), { head: { sha: "h", repo: { id: 2 } } }],
+    ["standard skip label", ask("@seidroid review"), { labels: [{ name: "ai: skip-review" }] }],
+    ["question closed", ask("@seidroid explain"), { state: "closed" }],
+    ["question fork", ask("@seidroid explain"), { head: { sha: "h", repo: { id: 2 } } }],
+  ] as const) {
+    const gate = await guard(ev, opts, gh(pull), allow, unread);
+    assert.equal(gate.run, false, name);
+    assert.equal(gate.reply, false, name);
+  }
+  assert.deepEqual(seen, []);
+
+  assert.equal((await guard(ask("@seidroid review"), opts, gh(), allow, unread)).run, true);
+  assert.equal((await guard(ask("@seidroid review deep"), opts, gh(), allow, unread)).run, true);
+  assert.equal((await guard(ask("@seidroid explain"), opts, gh(), allow, unread)).reply, true);
+  assert.deepEqual(seen, [5, 5, 5]);
+});
+
 test("decideReply derives ask from the triggering comment, re-reads labels, and enforces team/cap/secrets", async () => {
   const baseOpts = {
     pr: 7,

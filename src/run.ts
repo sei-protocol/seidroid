@@ -31,6 +31,9 @@ const AWS_ROLE = /^arn:aws:iam::\d{12}:role\/[\w+=,.@\/-]+$/;
 const BEDROCK_REGION = "us-east-1";
 const OIDC_REFRESH_MS = 4 * 60_000;
 const OIDC_REQUEST_MS = 30_000;
+const OIDC_ATTEMPTS = 4;
+const OIDC_RETRY_BASE_MS = 1_000;
+const OIDC_RETRY_AFTER_CAP_MS = 30_000;
 /** Credentials the model's process never needs; the runner keeps them to itself. */
 const WITHHELD_ENV = ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_RUNTIME_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
 /** The job's AWS federation, which only an amazon-bedrock run is handed, as bedrockEnv. */
@@ -170,14 +173,42 @@ export function piArgs(role: Role, model: string, thinking: string, sessionDir?:
 export const hasSession = (sessionDir: string): boolean =>
   existsSync(sessionDir) && readdirSync(sessionDir, { recursive: true }).some((f) => String(f).endsWith(".jsonl"));
 
-/** githubIdToken asks GitHub's OIDC endpoint for a token addressed to audience. */
-async function githubIdToken(audience: string): Promise<string> {
-  const res = await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent(audience)}`, {
-    headers: { Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
-    signal: AbortSignal.timeout(OIDC_REQUEST_MS),
-  });
-  if (!res.ok) throw new Error(`the GitHub OIDC token request failed with ${res.status}`);
-  return ((await res.json()) as { value: string }).value;
+/** retryAfterMs is how long a 429 response asks the caller to wait, capped; 0 when it does not say. */
+export function retryAfterMs(res: Response | undefined, now = Date.now()): number {
+  const header = res?.status === 429 ? res.headers.get("retry-after")?.trim() : undefined;
+  if (!header) return 0;
+  const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
+  return Number.isFinite(ms) ? Math.min(Math.max(ms, 0), OIDC_RETRY_AFTER_CAP_MS) : 0;
+}
+
+/** githubIdToken asks GitHub's OIDC endpoint for a token addressed to audience, retrying transient 5xx, 429, and network failures. */
+export async function githubIdToken(audience: string, opts?: { attempts?: number; baseDelayMs?: number }): Promise<string> {
+  const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const bearer = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!url || !bearer) throw new Error("the job needs id-token: write");
+  const attempts = Math.max(1, opts?.attempts ?? OIDC_ATTEMPTS);
+  const baseDelayMs = opts?.baseDelayMs ?? OIDC_RETRY_BASE_MS;
+  const target = `${url}&audience=${encodeURIComponent(audience)}`;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let res: Response | undefined;
+    try {
+      res = await fetch(target, { headers: { Authorization: `Bearer ${bearer}` }, signal: AbortSignal.timeout(OIDC_REQUEST_MS) });
+      if (res.ok) {
+        const data = (await res.json()) as { value?: unknown };
+        if (typeof data?.value === "string" && data.value !== "") return data.value;
+        lastError = new Error("the GitHub OIDC token response had no value");
+      } else {
+        await res.body?.cancel().catch(() => {});
+        lastError = new Error(`the GitHub OIDC token request failed with ${res.status}`);
+      }
+    } catch (e) {
+      lastError = e;
+    }
+    if (res && !res.ok && res.status !== 429 && res.status < 500) throw lastError;
+    if (attempt < attempts) await new Promise((r) => setTimeout(r, Math.max(baseDelayMs * 2 ** (attempt - 1), retryAfterMs(res))));
+  }
+  throw lastError;
 }
 
 const canRequestIdToken = (): boolean => Boolean(process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
@@ -410,8 +441,13 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
 
   const started = Date.now();
   const stats = emptyStats();
-  const record = (exitCode: number | null, submitted: boolean) =>
-    writeFileSync(path.join(o.outDir, "run.json"), JSON.stringify({ role: o.role, model: o.model, thinking: o.thinking, submitted, exitCode, durationMs: Date.now() - started, promptSha256: sha256(prompt), ...stats }));
+  const record = (exitCode: number | null, submitted: boolean) => {
+    const meta = { role: o.role, model: o.model, thinking: o.thinking, submitted, exitCode, durationMs: Date.now() - started, promptSha256: sha256(prompt) };
+    const { error, commands, ...counts } = stats;
+    const summary = { ...meta, ...counts, error: error ? "its error carried a credential, so it was withheld" : "", commands: commands.map((c) => (c.failed ? { failed: true } : {})) };
+    const note = scanSecrets(JSON.stringify(summary), held) ? {} : summary;
+    writeFileSync(path.join(o.outDir, "run.json"), keep(JSON.stringify({ ...meta, ...stats }), held, note));
+  };
 
   let stopRefresh: () => void;
   let openAI: OpenAIToken | undefined;

@@ -14,7 +14,7 @@ import type { PriorThread } from "./history.ts";
 import { verifyActionPins, type ActionPinReport } from "./pins.ts";
 import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
 import { MARKER } from "./render.ts";
-import { hasSession, run, sha256, unavailable } from "./run.ts";
+import { githubIdToken, hasSession, run, sha256, unavailable } from "./run.ts";
 import { bwrapArgs, canSandbox, type Jail } from "./sandbox.ts";
 import { parseReplySubmission, QUESTION } from "./reply.ts";
 import { carriesOn, crossCheck, DEEP_REVIEW, readingOf, ScoutSubmission, scoutsFor, type ScoutModel, type ScoutRequest, type Tier } from "./scout.ts";
@@ -96,6 +96,10 @@ const reserved = (body: string, phrase: string): boolean => {
   return commands(body).some((line) => line === close || line.startsWith(`${close} `));
 };
 
+const OWN_MARKERS = Object.values(MARKER);
+/** ownComment reports whether a comment or review body carries one of seidroid's own markers. */
+const ownComment = (body: string): boolean => OWN_MARKERS.some((m) => body.includes(m));
+
 /** commentOf is the pull request a comment event is on, with the comment and its author, or undefined for any other event. */
 function commentOf(ev: Event): { pr: number; body: string; id: number; bot: boolean } | undefined {
   const p = ev.payload;
@@ -133,7 +137,10 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
     try {
       res = await allow(dispatchPr, undefined, undefined, rawTicket);
     } catch (e) {
-      return deny(dispatchPr, `workflow_dispatch ticket rejected: ${e instanceof Error ? e.message : String(e)}`);
+      if (e instanceof ServiceError && e.status >= 400 && e.status < 500 && e.status !== 429) {
+        return deny(dispatchPr, `workflow_dispatch ticket rejected: ${e.message}`);
+      }
+      throw e;
     }
     if (!res.actor) return deny(dispatchPr, "workflow_dispatch requester may not ask seidroid");
     const base = `/repos/${ev.payload.repository.full_name}`;
@@ -155,20 +162,20 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
   const asked = commentOf(ev);
   const tier = asked ? requestedTier(asked.body, o.phrase) : undefined;
   const question = asked !== undefined && tier === undefined;
-  const react = ev.name === "issue_comment" && asked ? asked.id : undefined;
+  const react = !o.shadow && ev.name === "issue_comment" && asked ? asked.id : undefined;
   let pr: number;
   if (ev.name === "pull_request") {
     pr = ev.payload.pull_request.number;
     if (!PUSH_ACTIONS.includes(ev.payload.action)) return deny(pr, `${ev.payload.action} does not start a review`);
   } else if (asked) {
     pr = asked.pr;
+    if (asked.bot && ownComment(asked.body)) return deny(pr, "seidroid ignores its own comments");
     if (question) {
       if (!asked.body.toLowerCase().includes(o.phrase.toLowerCase()) || reserved(asked.body, o.phrase)) return deny(pr, "the comment does not ask seidroid anything");
       if (o.shadow) return deny(pr, "in shadow, seidroid leaves comments to v1");
       if (asked.bot) return deny(pr, "seidroid does not answer bots");
     }
     if (asked.bot && !o.allowedBots.includes(ev.actor)) return deny(pr, `${ev.actor} may not ask seidroid`);
-    if (tier !== "deep" && !asked.bot && !(await allow(pr, react)).actor) return deny(pr, `${ev.actor} may not ask seidroid`);
   } else {
     return deny(0, `${ev.name} does not start a review`);
   }
@@ -178,7 +185,10 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
   const p = pull.data;
   if (p.state !== "open") return deny(pr, "the pull request is closed");
   if (p.head.repo?.id !== p.base.repo.id) return deny(pr, "the pull request comes from a fork");
-  if (question) return { run: false, reply: true, reason: `${ev.actor} asked seidroid`, pr, head: p.head.sha, comment: asked.id, ask: "", tier: "standard", deepCapped: false };
+  if (question) {
+    if (!(await allow(pr, react)).actor) return deny(pr, `${ev.actor} may not ask seidroid`);
+    return { run: false, reply: true, reason: `${ev.actor} asked seidroid`, pr, head: p.head.sha, comment: asked.id, ask: "", tier: "standard", deepCapped: false };
+  }
   if (o.skipLabel && p.labels.some((l: { name: string }) => l.name === o.skipLabel)) return deny(pr, `the pull request has ${o.skipLabel}`);
   if (asked) {
     let effectiveTier: Tier = tier!;
@@ -190,6 +200,8 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
         effectiveTier = "standard";
         deepCapped = true;
       }
+    } else if (!asked.bot) {
+      if (!(await allow(pr, react)).actor) return deny(pr, `${ev.actor} may not ask seidroid`);
     }
     const why = deepCapped
       ? `${ev.actor} asked for a deep review, but the daily limit was reached; running a standard review instead`
@@ -263,16 +275,6 @@ export async function earlierFindings(gh: GitHub, url: string, owner: string, re
   }
 }
 
-/** oidc mints a GitHub Actions OIDC token for audience. */
-async function oidc(audience: string): Promise<string> {
-  const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
-  const bearer = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-  if (!url || !bearer) throw new Error("the job needs id-token: write");
-  const res = await fetch(`${url}&audience=${encodeURIComponent(audience)}`, { headers: { Authorization: `Bearer ${bearer}` }, signal: AbortSignal.timeout(30_000) });
-  if (!res.ok) throw new Error(`the GitHub OIDC token request failed with ${res.status}`);
-  return ((await res.json()) as { value: string }).value;
-}
-
 /** ServiceError is a non-OK response from the seidroid service, carrying its HTTP status and any machine-readable code. */
 export class ServiceError extends Error {
   readonly status: number;
@@ -288,7 +290,7 @@ export class ServiceError extends Error {
 export async function service(url: string, route: string, body: unknown): Promise<any> {
   const res = await fetch(new URL(route, url), {
     method: "POST",
-    headers: { Authorization: `Bearer ${await oidc(new URL(url).origin)}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${await githubIdToken(new URL(url).origin)}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(120_000),
   });
@@ -725,7 +727,7 @@ class Refused extends Error {}
 async function sessionCall(url: string, method: "GET" | "PUT", of: SessionOf, body?: Buffer): Promise<Response> {
   const at = new URL("/session", url);
   at.search = new URLSearchParams({ pr: String(of.pr), comment: String(of.comment), shadow: String(of.shadow) }).toString();
-  const headers: Record<string, string> = { Authorization: `Bearer ${await oidc(new URL(url).origin)}` };
+  const headers: Record<string, string> = { Authorization: `Bearer ${await githubIdToken(new URL(url).origin)}` };
   if (of.ticket) headers["X-Seidroid-Ticket"] = of.ticket;
   const res = await fetch(at, { method, headers, body: body && new Uint8Array(body), signal: AbortSignal.timeout(60_000) });
   if (res.status === 401 || res.status === 403) throw new Refused(`seidroid /session answered ${res.status}: ${((await res.json().catch(() => ({}))) as any).error ?? ""}`);

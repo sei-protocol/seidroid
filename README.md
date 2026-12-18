@@ -64,6 +64,7 @@ on:
   push:
     branches: [main]
     paths: [go.mod, go.sum, go.work]
+permissions: { contents: read }
 jobs:
   seed-seidroid-go-cache:
     runs-on: ubuntu-latest
