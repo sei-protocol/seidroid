@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -8,6 +8,7 @@ import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { cacheConfig, cacheTar, resolveCachePaths } from "./cache.ts";
 import { all, client, type GitHub } from "./github.ts";
+import { goConfig, goEnv, hasCachedModules } from "./go.ts";
 import { changedPathsBetween, changedPathsStaged, loadStandards } from "./guides.ts";
 import type { PriorThread } from "./history.ts";
 import { verifyActionPins, type ActionPinReport } from "./pins.ts";
@@ -592,17 +593,41 @@ const told = (name: string, s: Step): string => `${name} ${s.outcome}${s.detail 
 /** Shell is the sandboxed shell of a review or reply: its home, once ready, and a way to stop readying it. */
 export interface Shell {
   home?: string;
+  goModCache?: string;
+  goReady?: boolean;
   ready: Promise<void>;
   stop: () => void;
 }
 
+const GO_SUM_RO_ERROR = /go:\s+updating go\.sum:.*(?:permission denied|read-only file system)/i;
+
+function isReadOnlyGoSumError(file: string, offset: number): boolean {
+  try {
+    const fd = openSync(file, "r");
+    try {
+      const size = fstatSync(fd).size;
+      if (size <= offset) return false;
+      const start = Math.max(offset, size - 64 * 1024);
+      const len = size - start;
+      const buf = Buffer.alloc(len);
+      const n = readSync(fd, buf, 0, len, start);
+      return GO_SUM_RO_ERROR.test(buf.subarray(0, n).toString("utf8"));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /**
  * readyShell starts readying the sandboxed shell of a review or reply in the background: the
- * caller's prepare command in the tree with the network, then its warm command offline in the
- * sandbox the shell runs in, so warm only builds what prepare fetched. Their output is held in
- * out until both end, then shown with workflow commands stopped, so it cannot interleave with
- * seidroid's own. Warm ends by ms.by at the latest. Neither failing fails the run. The home is
- * undefined when no shell is asked for or the runner cannot sandbox one.
+ * caller's prepare command in the tree with the network, optional Go module download on a
+ * read-only tree (after prepare so `go env -w` settings like GOPRIVATE apply), then its warm
+ * command offline in the sandbox the shell runs in, so warm only builds what prepare fetched. Their
+ * output is held in out until all end, then shown with workflow commands stopped, so it cannot
+ * interleave with seidroid's own. Warm ends by ms.by at the latest. Neither failing fails the run.
+ * The home is undefined when no shell is asked for or the runner cannot sandbox one.
  */
 export function readyShell(o: Record<string, string>, work: string, ms: { prepare: number; warm: number; by?: number } = { prepare: PREPARE_MS, warm: WARM_MS }): Shell {
   const none: Shell = { ready: Promise.resolve(), stop: () => {} };
@@ -611,28 +636,76 @@ export function readyShell(o: Record<string, string>, work: string, ms: { prepar
     console.log("::warning::bubblewrap cannot sandbox a shell here, so the model only reads");
     return none;
   }
+  const goModCache = o["go-modcache"] || undefined;
+  const goDownload = Boolean(goModCache) && o["go-mod-download"] !== "false";
   mkdirSync(o.home, { recursive: true });
-  if (!o.prepare && !o.warm) return { ...none, home: o.home };
+  if (goModCache) mkdirSync(goModCache, { recursive: true });
+  if (!o.prepare && !o.warm && !goDownload) return { ...none, home: o.home, ...(goModCache ? { goModCache, goReady: true } : {}) };
   const stopping = new AbortController();
+  const shell: Shell = {
+    home: o.home,
+    ...(goModCache ? { goModCache, goReady: !goDownload } : {}),
+    ready: Promise.resolve(),
+    stop: () => stopping.abort(),
+  };
   const jail = { work: path.join(work, TREE), home: o.home, path: process.env.PATH ?? "/usr/bin:/bin" };
-  const ready = (async () => {
+  shell.ready = (async () => {
     mkdirSync(o.out, { recursive: true });
     const file = path.join(o.out, "shell.log");
     const log = openSync(file, "w");
-    let prepare: Step | undefined, warm: Step | undefined;
+    let goModDownload: Step | undefined, prepare: Step | undefined, warm: Step | undefined;
+    let goSumReadOnly = false;
     try {
-      if (o.prepare) prepare = await inSandbox(o.prepare, { ...jail, net: true }, ms.prepare, log, stopping.signal);
+      if (o.prepare) {
+        const prepareGo = goModCache ? { rwBinds: [goModCache], env: goEnv(o.home, goModCache, "download") } : {};
+        prepare = await inSandbox(o.prepare, { ...jail, ...prepareGo, net: true }, ms.prepare, log, stopping.signal);
+      }
+      if (goModCache && goDownload) {
+        if (prepare && prepare.outcome !== "ok") {
+          goModDownload = { outcome: "skipped", durationMs: 0 };
+        } else {
+          const dlLogStart = fstatSync(log).size;
+          goModDownload = await inSandbox(
+            "go mod download",
+            { ...jail, readOnlyWork: true, net: true, rwBinds: [goModCache], env: goEnv(o.home, goModCache, "download") },
+            ms.prepare,
+            log,
+            stopping.signal,
+          );
+          if (goModDownload.outcome === "ok") {
+            shell.goReady = true;
+          } else {
+            goSumReadOnly = goModDownload.outcome === "failed" && isReadOnlyGoSumError(file, dlLogStart);
+            if (goSumReadOnly && hasCachedModules(goModCache)) {
+              shell.goReady = true;
+            }
+          }
+        }
+      }
+      const roGo = goModCache ? { roBinds: [goModCache], env: goEnv(o.home, goModCache, "offline") } : {};
       const left = Math.min(ms.warm, (ms.by ?? Infinity) - Date.now());
-      if (o.warm) warm = prepare?.outcome === "failed" || prepare?.outcome === "timed out" || left <= 0 ? { outcome: "skipped", durationMs: 0 } : await inSandbox(o.warm, { ...jail, readOnly: work }, left, log, stopping.signal);
+      if (o.warm) {
+        const goFailed = goModDownload?.outcome === "failed" || goModDownload?.outcome === "timed out";
+        const blocked =
+          prepare?.outcome === "failed" ||
+          prepare?.outcome === "timed out" ||
+          (goFailed && !shell.goReady && prepare?.outcome !== "ok") ||
+          left <= 0;
+        warm = blocked ? { outcome: "skipped", durationMs: 0 } : await inSandbox(o.warm, { ...jail, readOnly: work, ...roGo }, left, log, stopping.signal);
+      }
     } finally {
       closeSync(log);
       show(file);
     }
+    if (goModDownload && goModDownload.outcome !== "ok" && goModDownload.outcome !== "stopped" && goModDownload.outcome !== "skipped") {
+      if (goSumReadOnly && shell.goReady) console.log("::notice::go mod download could not update go.sum on the read-only tree; using cached Go modules");
+      else console.log(`::warning::${told("go mod download", goModDownload)}, so the shell may lack Go modules`);
+    }
     if (prepare && prepare.outcome !== "ok" && prepare.outcome !== "stopped") console.log(`::warning::${told("prepare", prepare)}, so the shell may lack what the tree needs`);
     if (warm && warm.outcome !== "ok" && warm.outcome !== "stopped") console.log(`::notice::${told("warm", warm)}, so the shell starts its builds cold`);
-    writeFileSync(path.join(o.out, "shell.json"), JSON.stringify({ prepare, warm }));
+    writeFileSync(path.join(o.out, "shell.json"), JSON.stringify({ ...(goModDownload ? { goModDownload } : {}), prepare, warm }));
   })().catch((e) => console.log(`::warning::could not ready the shell: ${e instanceof Error ? e.message : String(e)}`));
-  return { home: o.home, ready, stop: () => stopping.abort() };
+  return shell;
 }
 
 /** SessionState is how a run got the pull request's session: restored, none kept yet, off when the service keeps none, or unavailable. */
@@ -740,9 +813,9 @@ async function review(o: Record<string, string>): Promise<void> {
     const actionPins = await pinsCheck;
     await shell.ready;
     const threads = await earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
-    const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, actionPins, scouts: readings, threads };
+    const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, goVersion: shell.goReady && o["go-version"] ? o["go-version"] : undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, actionPins, scouts: readings, threads };
     const dir = path.join(o.out, "review");
-    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs, sessionDir, home: shell.home, transcript });
+    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs, sessionDir, home: shell.home, goModCache: shell.goModCache, transcript });
     const s = submitted(dir);
     outcome = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
     if (scanSecrets(JSON.stringify(outcome), held())) outcome = { failure: "the review's answer carried a credential, so it was withheld" };
@@ -876,10 +949,10 @@ async function reply(o: Record<string, string>): Promise<void> {
   const home = shell.home;
   process.chdir(work);
   const dir = path.join(o.out, "reply");
-  const request = { repo: `${owner}/${repo}`, pr, diffLines, hasShell: home !== undefined, extraInstructions: o["extra-instructions"] || undefined };
+  const request = { repo: `${owner}/${repo}`, pr, diffLines, hasShell: home !== undefined, goVersion: shell.goReady && o["go-version"] ? o["go-version"] : undefined, extraInstructions: o["extra-instructions"] || undefined };
   const sessionDir = o["session-dir"] || undefined;
   if (sessionDir) await loadSession(o.service, { pr, comment, shadow: o.shadow !== "false" }, sessionDir);
-  await run({ role: "reply", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs: Number(o["timeout-seconds"]) * 1000, sessionDir, home, transcript: keepsTranscripts(o) });
+  await run({ role: "reply", request, outDir: dir, model: o["review-model"], thinking: o.thinking, timeoutMs: Number(o["timeout-seconds"]) * 1000, sessionDir, home, goModCache: shell.goModCache, transcript: keepsTranscripts(o) });
   const commentBody = process.env.GITHUB_EVENT_PATH
     ? commentOf({ name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR ?? "", payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")) })?.body ?? ""
     : "";
@@ -955,6 +1028,41 @@ function cache(o: Record<string, string>): void {
   appendFileSync(
     process.env.GITHUB_OUTPUT!,
     `path<<${eof}\n${resolved.path}\n${eof}\nkey<<${eof}\n${resolved.key}\n${eof}\nrestore-keys<<${eof}\n${resolved.restoreKeys}\n${eof}\nbin-dir=${binDir}\n`,
+  );
+}
+
+/** goConfigCmd detects a root go.mod and emits Go toolchain and module-cache outputs to GITHUB_OUTPUT. */
+function goConfigCmd(o: Record<string, string>): void {
+  const tree = path.join(o.work, TREE);
+  if (process.env.SEIDROID_CACHE_MARKER) rmSync(process.env.SEIDROID_CACHE_MARKER, { force: true });
+  const eof = randomUUID();
+  const empty = () => {
+    appendFileSync(
+      process.env.GITHUB_OUTPUT!,
+      `enabled=false\nversion=\npath<<${eof}\n\n${eof}\nkey<<${eof}\n\n${eof}\nrestore-keys<<${eof}\n\n${eof}\nbin-dir=\n`,
+    );
+  };
+  if (!canSandbox()) {
+    console.log("::warning::bubblewrap cannot sandbox here, so Go toolchain provisioning is skipped");
+    return empty();
+  }
+  const resolved = goConfig({
+    mode: process.env.GO_TOOLCHAIN ?? "auto",
+    prepare: process.env.PREPARE ?? "",
+    isPrivate: process.env.PRIVATE === "true",
+    tree,
+    home: o.home,
+    os: process.env.CACHE_OS ?? "",
+    arch: process.env.CACHE_ARCH ?? "",
+  });
+  if (!resolved.enabled) return empty();
+  const binDir = path.join(path.dirname(path.resolve(o.home)), "seidroid-go-cache-bin");
+  mkdirSync(binDir, { recursive: true });
+  const shim = path.join(binDir, "tar");
+  writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(import.meta.url))} cache-tar "$@"\n`, { mode: 0o755 });
+  appendFileSync(
+    process.env.GITHUB_OUTPUT!,
+    `enabled=true\nversion=${resolved.version}\npath<<${eof}\n${resolved.path}\n${eof}\nkey<<${eof}\n${resolved.key}\n${eof}\nrestore-keys<<${eof}\n${resolved.restoreKeys}\n${eof}\nbin-dir=${binDir}\n`,
   );
 }
 
@@ -1119,7 +1227,7 @@ async function localReview(o: Record<string, string>): Promise<void> {
 
 const OPTIONS = [
   "service", "trigger-phrase", "skip-review-label", "re-review-on-push", "allowed-bots",
-  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier", "deep-capped", "ticket", "meta", "patch",
+  "pr", "head", "work", "out", "session-dir", "review-model", "scout-models", "thinking", "timeout-seconds", "scout-timeout-minutes", "nitpick-label", "extra-instructions", "shadow", "comment", "ai-review-check", "state", "home", "prepare", "warm", "go-modcache", "go-version", "go-mod-download", "approve-on-success", "require-verified-commits", "guidelines-file", "ask", "private", "check", "tier", "deep-capped", "ticket", "meta", "patch",
 ];
 
 async function main(): Promise<void> {
@@ -1132,6 +1240,7 @@ async function main(): Promise<void> {
   if (positionals[0] === "reply") return reply(o);
   if (positionals[0] === "react") return react(o);
   if (positionals[0] === "cache") return cache(o);
+  if (positionals[0] === "go-config") return goConfigCmd(o);
   if (positionals[0] === "local-fetch") return localFetch(o);
   if (positionals[0] === "local-review") return localReview(o);
   if (positionals[0] === "local-fail") {
@@ -1140,7 +1249,7 @@ async function main(): Promise<void> {
     await service(o.service, "/local/result", { ticket, outcome: { failure: o.state || "runner failed before review" }, runs: [], durationMs: 0 });
     return;
   }
-  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache|local-fetch|local-review [--option value ...]");
+  if (positionals[0] !== "guard") throw new Error("usage: job.ts guard|review|reply|react|cache|go-config|local-fetch|local-review [--option value ...]");
   const ev: Event = { name: process.env.GITHUB_EVENT_NAME!, actor: process.env.GITHUB_ACTOR!, payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")) };
   const opts = { phrase: o["trigger-phrase"], skipLabel: o["skip-review-label"], reReviewOnPush: o["re-review-on-push"] === "true", allowedBots: lines(o["allowed-bots"]), shadow: o.shadow !== "false" };
   const gate = await guard(ev, opts, client(process.env.GITHUB_TOKEN!), (pr, comment, tier, ticket) => service(o.service, "/allow", { pr, comment, ...(tier === "deep" ? { tier } : {}), ...(ticket ? { ticket } : {}) }), async (pr) => reviewedOf(await service(o.service, "/history", { pr })));

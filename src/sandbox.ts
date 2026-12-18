@@ -8,8 +8,16 @@ const HIDDEN = ["/tmp", "/home", "/root", "/run", "/mnt"];
 export interface Jail {
   /** work is the directory the command may change, besides home. */
   work: string;
+  /** readOnlyWork mounts work read-only instead of writable (e.g. for dependency downloads that must not mutate the tree). */
+  readOnlyWork?: boolean;
   /** readOnly is a directory around work the command may read but not change. */
   readOnly?: string;
+  /** roBinds are additional host paths mounted read-only inside the sandbox. */
+  roBinds?: readonly string[];
+  /** rwBinds are additional host paths mounted writable inside the sandbox. */
+  rwBinds?: readonly string[];
+  /** env sets additional environment variables inside the sandbox after --clearenv. */
+  env?: Readonly<Record<string, string>>;
   home: string;
   path: string;
   /** net shares the runner's network, for fetching dependencies before the review. */
@@ -18,7 +26,7 @@ export interface Jail {
 
 /**
  * bwrapArgs confines a command with bubblewrap: the machine read-only, its runtime and homes
- * hidden except readOnly, only work, home and a fresh /tmp writable but work's .git read-only,
+ * hidden except readOnly, only work, home, rwBinds and a fresh /tmp writable but work's .git read-only,
  * no other process visible, an empty environment, and no network unless net is set.
  */
 export function bwrapArgs(j: Jail, cwd = j.work): string[] {
@@ -28,9 +36,12 @@ export function bwrapArgs(j: Jail, cwd = j.work): string[] {
     ...HIDDEN.filter((d) => existsSync(d)).flatMap((d) => ["--tmpfs", d]),
     ...(j.net ? ["--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"] : []),
     ...(j.readOnly ? ["--ro-bind", j.readOnly, j.readOnly] : []),
-    "--bind", j.home, j.home, "--bind", j.work, j.work,
+    "--bind", j.home, j.home, j.readOnlyWork ? "--ro-bind" : "--bind", j.work, j.work,
+    ...(j.rwBinds ?? []).flatMap((d) => ["--bind", d, d]),
+    ...(j.roBinds ?? []).flatMap((d) => ["--ro-bind", d, d]),
     "--ro-bind-try", path.join(j.work, ".git"), path.join(j.work, ".git"), "--chdir", cwd,
     "--clearenv", "--setenv", "PATH", j.path, "--setenv", "HOME", j.home, "--setenv", "TMPDIR", "/tmp", "--setenv", "LANG", "C.UTF-8",
+    ...Object.entries(j.env ?? {}).flatMap(([k, v]) => ["--setenv", k, v]),
   ];
 }
 

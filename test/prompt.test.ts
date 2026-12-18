@@ -29,6 +29,8 @@ test("reviewPrompt adapts to what the job could lay out", () => {
   assert.match(p, /asks for nits/);
   assert.doesNotMatch(p, /bash/);
   assert.match(reviewPrompt(req({ hasShell: true })), /You also have bash, in a sandbox with no network/);
+  assert.doesNotMatch(reviewPrompt(req({ hasShell: true })), /GOPROXY=off/);
+  assert.match(reviewPrompt(req({ hasShell: true, goVersion: "1.27.5" })), /Go 1\.27\.5 is on `PATH`[\s\S]*GOPROXY=off/);
   assert.doesNotMatch(reviewPrompt(req({ hasShell: true, hasTree: false })), /bash/);
 });
 
@@ -99,6 +101,8 @@ test("replyPrompt offers the shell only when the reply has one and explains revi
   const p = replyPrompt(r);
   assert.doesNotMatch(p, /You also have bash/);
   assert.match(replyPrompt({ ...r, hasShell: true }), /You also have bash[\s\S]*thrown away after this reply/);
+  assert.doesNotMatch(replyPrompt({ ...r, hasShell: true }), /GOPROXY=off/);
+  assert.match(replyPrompt({ ...r, hasShell: true, goVersion: "1.27.5" }), /Go 1\.27\.5 is on `PATH`[\s\S]*GOPROXY=off/);
   for (const want of ["`review`", "`deep_review`", "`answer`", "decide quickly", "instead of explaining a command"]) {
     assert.ok(p.includes(want), want);
   }

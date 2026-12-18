@@ -4,7 +4,36 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { canSandbox, sandboxed } from "../src/sandbox.ts";
+import { bwrapArgs, canSandbox, sandboxed } from "../src/sandbox.ts";
+
+test("bwrapArgs mounts roBinds read-only, rwBinds writable, keeps .git read-only last, and appends env after clearenv", () => {
+  const args = bwrapArgs({
+    work: "/w/tree",
+    readOnly: "/w",
+    roBinds: ["/cache/mod"],
+    rwBinds: ["/cache/out"],
+    env: { GOPROXY: "off", GOTOOLCHAIN: "local" },
+    home: "/h",
+    path: "/usr/bin:/bin",
+  });
+  const roIdx = args.indexOf("/cache/mod");
+  const rwIdx = args.indexOf("/cache/out");
+  const gitIdx = args.indexOf("/w/tree/.git");
+  const clearIdx = args.indexOf("--clearenv");
+  const proxyIdx = args.indexOf("GOPROXY");
+  const homeIdx = args.indexOf("/h");
+  const workIdx = args.indexOf("/w/tree");
+  assert.equal(args[roIdx - 1], "--ro-bind");
+  assert.equal(args[rwIdx - 1], "--bind");
+  assert.ok(roIdx > homeIdx && roIdx > workIdx && roIdx > rwIdx, "roBinds must come after writable binds");
+  assert.ok(gitIdx > roIdx, ".git read-only bind must come last");
+  assert.ok(proxyIdx > clearIdx, "extra env must come after --clearenv");
+  assert.equal(args[proxyIdx + 1], "off");
+  assert.equal(args[args.indexOf("GOTOOLCHAIN") + 1], "local");
+
+  const roWork = bwrapArgs({ work: "/w/tree", readOnlyWork: true, home: "/h", path: "/usr/bin:/bin" });
+  assert.equal(roWork[roWork.indexOf("/w/tree") - 1], "--ro-bind");
+});
 
 test("a sandboxed command sees no credential, network, process or file outside its jail, and cannot change the checkout's git metadata", { skip: !canSandbox() && "bubblewrap cannot sandbox here" }, () => {
   const root = mkdtempSync(path.join(tmpdir(), "jail-"));

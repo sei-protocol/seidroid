@@ -36,6 +36,8 @@ export interface ReplyRequest {
   diffLines: number;
   /** hasShell is set when the reply has a sandboxed bash to build and test the tree with. */
   hasShell?: boolean;
+  /** goVersion is the Go toolchain provisioned in the sandboxed shell, when any. */
+  goVersion?: string;
   extraInstructions?: string;
 }
 
@@ -43,6 +45,7 @@ export interface ReplyRequest {
 export function replyPrompt(req: ReplyRequest): string {
   const text = (req.extraInstructions ?? "").trim();
   const extra = text ? prose("reply-extra", { text: text.slice(0, MAX_EXTRA_INSTRUCTIONS) }) : "";
-  const shell = req.hasShell ? prose("reply-shell", { tree: TREE, seconds: COMMAND_SECONDS }) : "";
+  const go = req.hasShell && req.goVersion ? `\n\n${prose("shell-go", { goVersion: req.goVersion })}` : "";
+  const shell = req.hasShell ? `${prose("reply-shell", { tree: TREE, seconds: COMMAND_SECONDS })}${go}` : "";
   return prose("reply", { repo: req.repo, pr: req.pr, question: QUESTION, diff: DIFF, lines: req.diffLines, tree: TREE, intent: INTENT, shell, extra });
 }
