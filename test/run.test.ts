@@ -367,6 +367,17 @@ for (const l of lines) process.stdout.write(JSON.stringify(l) + "\\n");
   assert.equal(cmdJson.turns, 1);
   assert.deepEqual(cmdJson.commands, [{}]);
 
+  const outBoth = path.join(dir, "out-both");
+  await withEnv({ FAKE_EVENTS: JSON.stringify([
+    { type: "tool_execution_start", toolCallId: "1", toolName: "bash", args: { command: `echo ${token}` } },
+    { type: "tool_execution_end", toolCallId: "1", toolName: "bash", isError: true, durationMs: 5 },
+    { type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "model overloaded" } },
+  ]) }, () => run({ role: "scout", request, outDir: outBoth, model: "m", thinking: "high", timeoutMs: 5000, cli: fakeCli }));
+  const bothJson = JSON.parse(readFileSync(path.join(outBoth, "run.json"), "utf8"));
+  assert.equal(bothJson.withheld, "github token");
+  assert.equal(bothJson.error, "model overloaded");
+  assert.deepEqual(bothJson.commands, [{ failed: true }]);
+
   const outErr = path.join(dir, "out-err");
   await withEnv({
     OPENAI_API_KEY: "held-openai-key-value",
