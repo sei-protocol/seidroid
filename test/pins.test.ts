@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -381,4 +381,26 @@ test("runLsRemote ignores repo-local git config when called from inside a checko
     rmSync(target, { recursive: true, force: true });
     rmSync(checkout, { recursive: true, force: true });
   }
+});
+
+test("every workflow uses: reference is pinned to a 40-char commit SHA with an exact semver comment", () => {
+  const dir = ".github/workflows";
+  const files = readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).sort();
+  assert.ok(files.length > 0);
+  const pinned = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]+(?:\/[^\s@'"#]+)?@[0-9a-f]{40} # v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+  let checked = 0;
+  for (const file of files) {
+    const lines = readFileSync(path.join(dir, file), "utf8").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (/^\s*#/.test(line)) continue;
+      const m = /^\s*(?:-\s+)?uses:[ \t]+(.*)$/.exec(line);
+      if (!m) continue;
+      const ref = m[1]!.trim();
+      if (ref.startsWith("./") || ref.startsWith("docker://")) continue;
+      checked++;
+      assert.match(ref, pinned, `${dir}/${file}:${i + 1}: unpinned or inconsistent uses: ${ref}`);
+    }
+  }
+  assert.ok(checked > 0);
 });
