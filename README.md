@@ -40,18 +40,56 @@ level and, when it was cut off, that it timed out.
 The review and replies get a shell where each command the model runs is sandboxed in the
 reviewed tree without the network. For public Go repositories with a root `go.mod` and no custom
 `prepare`, `go-toolchain` (`auto` by default; `on` to opt in for private repos or with `prepare`,
-`off` to disable) installs the Go version pinned by `go.mod`, restores any default-branch
-`seidroid-go-mod-*` cache, pre-downloads missing modules inside a read-only-tree sandbox while the
-scouts read (replies are restore-only so comments never block on a cold download, and `pull_request`
-runs do not save per-PR module caches so open PRs cannot exhaust the Actions cache quota), and
-mounts the cache read-only during offline steps with `GOPROXY=off`, `GOSUMDB=off`, and
-`GOTOOLCHAIN=local`. A caller's `prepare` runs first in that tree
-with the network, to fetch what building it needs, such as `cargo fetch --locked`. A review also runs
-`warm`, if set, after `prepare` and offline in the review's sandbox, to build the tree while the
-scouts read: `cargo test --workspace --no-run --offline` for a Rust workspace, or
-`go test -run '^$' ./...` for Go. Warm stops when the scouts' time is up. The review waits for
-both before it starts, and neither failing changes its verdict; `shell.json` in the run records
-says how each went.
+`off` to disable) installs the Go version pinned by `go.mod` (or `go.work`, taking the higher
+`toolchain`/`go` version), restores any default-branch `seidroid-go-mod-*` cache, pre-downloads
+missing modules inside a read-only-tree sandbox while the scouts read (replies are restore-only so
+comments never block on a cold download, and `pull_request` runs do not save per-PR module caches so
+open PRs cannot exhaust the Actions cache quota), and mounts the cache read-only during offline
+steps with `GOPROXY=off`, `GOSUMDB=off`, and `GOTOOLCHAIN=local`. A caller's `prepare` runs first in
+that tree with the network, to fetch what building it needs, such as `cargo fetch --locked`, or to
+configure `go env -w GOPRIVATE=...` in the shared sandbox home before `go mod download` runs under
+`go-toolchain: on`. A review also runs `warm`, if set, after `prepare` and module download, offline
+in the review's sandbox, to build the tree while the scouts read: `cargo test --workspace --no-run
+--offline` for a Rust workspace, or `go test -run '^$' ./...` for Go. Warm stops when the scouts'
+time is up. The review waits for both before it starts, and neither failing changes its verdict;
+`shell.json` in the run records says how each went.
+
+To warm reviews and enable Go modules in `reply` without per-PR cache growth, a caller can seed the
+default-branch cache on pushes to `main` using the exact path (`${{ runner.temp }}/seidroid-go/mod`)
+and key (`seidroid-go-mod-${{ runner.os }}-${{ runner.arch }}-<version>-${{ hashFiles('go.mod', 'go.sum') }}`,
+where `<version>` is the `toolchain goX.Y[.Z]` or `go X.Y[.Z]` version from `go.mod` / `go.work`):
+
+```yaml
+on:
+  push:
+    branches: [main]
+    paths: [go.mod, go.sum, go.work]
+jobs:
+  seed-seidroid-go-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: ver
+        run: |
+          ver() { awk '/^[[:space:]]*toolchain[[:space:]]+go[0-9]+\.[0-9]+/{sub(/^go/,"",$2); t=$2} /^[[:space:]]*go[[:space:]]+[0-9]+\.[0-9]+/{if(!g) g=$2} END{print (t?t:g)}' "$1"; }
+          v=$(ver go.mod)
+          if [ -f go.work ]; then w=$(ver go.work); [ -n "$w" ] && v=$(printf '%s\n%s\n' "$v" "$w" | sort -V | tail -n1); fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: "${{ steps.ver.outputs.version }}", cache: false }
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/seidroid-go/mod
+          key: seidroid-go-mod-${{ runner.os }}-${{ runner.arch }}-${{ steps.ver.outputs.version }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GOMODCACHE: ${{ runner.temp }}/seidroid-go/mod
+          GOFLAGS: -modcacherw
+          GOTOOLCHAIN: local
+        run: go mod download
+```
 
 ## Approval
 

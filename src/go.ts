@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { cacheConfig } from "./cache.ts";
 
@@ -17,13 +17,7 @@ export function parseGoMode(raw: string): GoToolchainMode {
   throw new Error(`invalid go-toolchain mode: ${raw} (expected auto, on, or off)`);
 }
 
-/**
- * parseGoVersion reads the Go version pinned by a repository's root go.mod,
- * preferring an explicit `toolchain goX.Y[.Z]` directive over `go X.Y[.Z]`.
- * Returns undefined when go.mod is absent, is a symlink, exceeds 1 MiB, or names no version.
- */
-export function parseGoVersion(tree: string): string | undefined {
-  const file = path.join(tree, "go.mod");
+function readGoFileVersion(file: string): string | undefined {
   let st;
   try {
     st = lstatSync(file);
@@ -44,6 +38,30 @@ export function parseGoVersion(tree: string): string | undefined {
     if (g && !goVer) goVer = g[1];
   }
   return toolchainVer ?? goVer;
+}
+
+function compareGoVersions(a: string, b: string): number {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return pa.length - pb.length;
+}
+
+/**
+ * parseGoVersion reads the Go version pinned by a repository's root go.mod (and root go.work,
+ * taking the higher version when both exist), preferring an explicit `toolchain goX.Y[.Z]`
+ * directive over `go X.Y[.Z]`. Returns undefined when go.mod is absent, is a symlink, exceeds
+ * 1 MiB, or names no version.
+ */
+export function parseGoVersion(tree: string): string | undefined {
+  const modVer = readGoFileVersion(path.join(tree, "go.mod"));
+  if (!modVer) return undefined;
+  const workVer = readGoFileVersion(path.join(tree, "go.work"));
+  if (workVer && compareGoVersions(workVer, modVer) > 0) return workVer;
+  return modVer;
 }
 
 export interface GoConfig {
@@ -85,6 +103,40 @@ export function goConfig(o: {
     head: "",
   });
   return { enabled: true, version, ...resolved };
+}
+
+/**
+ * hasCachedModules reports whether modCache contains at least one downloaded module
+ * (an unpacked module directory outside `cache/` or a `.zip` under `cache/download/`),
+ * ignoring empty metadata such as `cache/lock` or `cache/download/sumdb`.
+ */
+export function hasCachedModules(modCache: string): boolean {
+  let top;
+  try {
+    top = readdirSync(modCache, { withFileTypes: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw e;
+  }
+  if (top.some((d) => d.name !== "cache")) return true;
+  const download = path.join(modCache, "cache", "download");
+  const stack: string[] = [download];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const d of entries) {
+      if (d.isFile() && d.name.endsWith(".zip")) return true;
+      if (d.isDirectory() && !(dir === download && d.name === "sumdb")) {
+        stack.push(path.join(dir, d.name));
+      }
+    }
+  }
+  return false;
 }
 
 /** goEnv builds the Go environment variables for the sandboxed shell (offline) or module download (online). */

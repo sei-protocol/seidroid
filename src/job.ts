@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -8,7 +8,7 @@ import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { cacheConfig, cacheTar, resolveCachePaths } from "./cache.ts";
 import { all, client, type GitHub } from "./github.ts";
-import { goConfig, goEnv } from "./go.ts";
+import { goConfig, goEnv, hasCachedModules } from "./go.ts";
 import { changedPathsBetween, changedPathsStaged, loadStandards } from "./guides.ts";
 import type { PriorThread } from "./history.ts";
 import { verifyActionPins, type ActionPinReport } from "./pins.ts";
@@ -599,9 +599,31 @@ export interface Shell {
   stop: () => void;
 }
 
+const GO_SUM_RO_ERROR = /go:\s+updating go\.sum:.*(?:permission denied|read-only file system)/i;
+
+function isReadOnlyGoSumError(file: string, offset: number): boolean {
+  try {
+    const fd = openSync(file, "r");
+    try {
+      const size = fstatSync(fd).size;
+      if (size <= offset) return false;
+      const start = Math.max(offset, size - 64 * 1024);
+      const len = size - start;
+      const buf = Buffer.alloc(len);
+      const n = readSync(fd, buf, 0, len, start);
+      return GO_SUM_RO_ERROR.test(buf.subarray(0, n).toString("utf8"));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /**
- * readyShell starts readying the sandboxed shell of a review or reply in the background: optional
- * Go module download, the caller's prepare command in the tree with the network, then its warm
+ * readyShell starts readying the sandboxed shell of a review or reply in the background: the
+ * caller's prepare command in the tree with the network, optional Go module download on a
+ * read-only tree (after prepare so `go env -w` settings like GOPRIVATE apply), then its warm
  * command offline in the sandbox the shell runs in, so warm only builds what prepare fetched. Their
  * output is held in out until all end, then shown with workflow commands stopped, so it cannot
  * interleave with seidroid's own. Warm ends by ms.by at the latest. Neither failing fails the run.
@@ -632,29 +654,42 @@ export function readyShell(o: Record<string, string>, work: string, ms: { prepar
     const file = path.join(o.out, "shell.log");
     const log = openSync(file, "w");
     let goModDownload: Step | undefined, prepare: Step | undefined, warm: Step | undefined;
+    let goSumReadOnly = false;
     try {
-      if (goModCache && goDownload) {
-        goModDownload = await inSandbox(
-          "go mod download",
-          { ...jail, readOnlyWork: true, net: true, rwBinds: [goModCache], env: goEnv(o.home, goModCache, "download") },
-          ms.prepare,
-          log,
-          stopping.signal,
-        );
-        if (goModDownload.outcome === "ok") shell.goReady = true;
-      }
-      const roGo = goModCache ? { roBinds: [goModCache], env: goEnv(o.home, goModCache, "offline") } : {};
       if (o.prepare) {
         const prepareGo = goModCache ? { rwBinds: [goModCache], env: goEnv(o.home, goModCache, "download") } : {};
         prepare = await inSandbox(o.prepare, { ...jail, ...prepareGo, net: true }, ms.prepare, log, stopping.signal);
       }
+      if (goModCache && goDownload) {
+        if (prepare && prepare.outcome !== "ok") {
+          goModDownload = { outcome: "skipped", durationMs: 0 };
+        } else {
+          const dlLogStart = fstatSync(log).size;
+          goModDownload = await inSandbox(
+            "go mod download",
+            { ...jail, readOnlyWork: true, net: true, rwBinds: [goModCache], env: goEnv(o.home, goModCache, "download") },
+            ms.prepare,
+            log,
+            stopping.signal,
+          );
+          if (goModDownload.outcome === "ok") {
+            shell.goReady = true;
+          } else {
+            goSumReadOnly = goModDownload.outcome === "failed" && isReadOnlyGoSumError(file, dlLogStart);
+            if ((goSumReadOnly || prepare?.outcome === "ok") && hasCachedModules(goModCache)) {
+              shell.goReady = true;
+            }
+          }
+        }
+      }
+      const roGo = goModCache ? { roBinds: [goModCache], env: goEnv(o.home, goModCache, "offline") } : {};
       const left = Math.min(ms.warm, (ms.by ?? Infinity) - Date.now());
       if (o.warm) {
+        const goFailed = goModDownload?.outcome === "failed" || goModDownload?.outcome === "timed out";
         const blocked =
-          goModDownload?.outcome === "failed" ||
-          goModDownload?.outcome === "timed out" ||
           prepare?.outcome === "failed" ||
           prepare?.outcome === "timed out" ||
+          (goFailed && !shell.goReady && prepare?.outcome !== "ok") ||
           left <= 0;
         warm = blocked ? { outcome: "skipped", durationMs: 0 } : await inSandbox(o.warm, { ...jail, readOnly: work, ...roGo }, left, log, stopping.signal);
       }
@@ -662,7 +697,10 @@ export function readyShell(o: Record<string, string>, work: string, ms: { prepar
       closeSync(log);
       show(file);
     }
-    if (goModDownload && goModDownload.outcome !== "ok" && goModDownload.outcome !== "stopped") console.log(`::warning::${told("go mod download", goModDownload)}, so the shell may lack Go modules`);
+    if (goModDownload && goModDownload.outcome !== "ok" && goModDownload.outcome !== "stopped" && goModDownload.outcome !== "skipped") {
+      if (goSumReadOnly && shell.goReady) console.log("::notice::go mod download could not update go.sum on the read-only tree; using cached Go modules");
+      else console.log(`::warning::${told("go mod download", goModDownload)}, so the shell may lack Go modules`);
+    }
     if (prepare && prepare.outcome !== "ok" && prepare.outcome !== "stopped") console.log(`::warning::${told("prepare", prepare)}, so the shell may lack what the tree needs`);
     if (warm && warm.outcome !== "ok" && warm.outcome !== "stopped") console.log(`::notice::${told("warm", warm)}, so the shell starts its builds cold`);
     writeFileSync(path.join(o.out, "shell.json"), JSON.stringify({ ...(goModDownload ? { goModDownload } : {}), prepare, warm }));

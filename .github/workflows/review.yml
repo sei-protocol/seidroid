@@ -347,7 +347,7 @@ jobs:
         id: setup-go
         if: steps.go-config.outcome == 'success' && steps.go-config.outputs.enabled == 'true'
         continue-on-error: true
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ steps.go-config.outputs.version }}
           cache: false
@@ -361,7 +361,7 @@ jobs:
           SEIDROID_CACHE_TREE: review/tree
           SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-go
           SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-go-cache-ok
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go-config.outputs.path }}
           key: ${{ steps.go-config.outputs.key }}
@@ -562,7 +562,7 @@ jobs:
         id: setup-go
         if: steps.go-config.outcome == 'success' && steps.go-config.outputs.enabled == 'true'
         continue-on-error: true
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ steps.go-config.outputs.version }}
           cache: false
@@ -576,7 +576,7 @@ jobs:
           SEIDROID_CACHE_TREE: review/tree
           SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-go
           SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-go-cache-ok
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go-config.outputs.path }}
           key: ${{ steps.go-config.outputs.key }}

@@ -21,9 +21,12 @@ test("bwrapArgs mounts roBinds read-only, rwBinds writable, keeps .git read-only
   const gitIdx = args.indexOf("/w/tree/.git");
   const clearIdx = args.indexOf("--clearenv");
   const proxyIdx = args.indexOf("GOPROXY");
+  const homeIdx = args.indexOf("/h");
+  const workIdx = args.indexOf("/w/tree");
   assert.equal(args[roIdx - 1], "--ro-bind");
   assert.equal(args[rwIdx - 1], "--bind");
-  assert.ok(gitIdx > rwIdx, ".git read-only bind must come after writable binds");
+  assert.ok(roIdx > homeIdx && roIdx > workIdx && roIdx > rwIdx, "roBinds must come after writable binds");
+  assert.ok(gitIdx > roIdx, ".git read-only bind must come last");
   assert.ok(proxyIdx > clearIdx, "extra env must come after --clearenv");
   assert.equal(args[proxyIdx + 1], "off");
   assert.equal(args[args.indexOf("GOTOOLCHAIN") + 1], "local");
