@@ -213,13 +213,13 @@ jobs:
             const c = JSON.parse(Buffer.from(process.argv[1].split(".")[1], "base64url"));
             console.log(`repo=${c.job_workflow_ref.split("/").slice(0, 2).join("/")}\nsha=${c.job_workflow_sha}`);
           ' "$token" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.self.outputs.repo }}
           ref: ${{ steps.self.outputs.sha }}
           path: .seidroid
           persist-credentials: false
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -272,13 +272,13 @@ jobs:
             sudo docker image prune -af || true
           fi
           df -h
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ needs.guard.outputs.repo }}
           ref: ${{ needs.guard.outputs.sha }}
           path: .seidroid
           persist-credentials: false
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -293,7 +293,7 @@ jobs:
           PR: ${{ needs.guard.outputs.pr }}
           COMMENT: ${{ needs.guard.outputs.comment }}
         run: node .seidroid/src/job.ts react --service "$SERVICE" --pr "$PR" --comment "$COMMENT" --state working
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.guard.outputs.head }}
           path: review/tree
@@ -323,7 +323,7 @@ jobs:
           SEIDROID_CACHE_TREE: review/tree
           SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-home
           SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.cache-config.outputs.path }}
           key: ${{ steps.cache-config.outputs.key }}
@@ -437,7 +437,7 @@ jobs:
       - name: Save cache
         if: steps.cache-save-check.outcome == 'success' && steps.cache-save-check.outputs.ok == 'true'
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.cache-config.outputs.path }}
           key: ${{ steps.cache-config.outputs.key }}
@@ -451,7 +451,7 @@ jobs:
         run: node .seidroid/src/job.ts react --service "$SERVICE" --pr "$PR" --comment "$COMMENT" --state "$STATE"
       - name: Keep the run records
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: seidroid-runs-${{ github.run_attempt }}
           path: |
@@ -487,13 +487,13 @@ jobs:
             sudo docker image prune -af || true
           fi
           df -h
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ needs.guard.outputs.repo }}
           ref: ${{ needs.guard.outputs.sha }}
           path: .seidroid
           persist-credentials: false
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -508,7 +508,7 @@ jobs:
           PR: ${{ needs.guard.outputs.pr }}
           COMMENT: ${{ needs.guard.outputs.comment }}
         run: node .seidroid/src/job.ts react --service "$SERVICE" --pr "$PR" --comment "$COMMENT" --state working
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.guard.outputs.head }}
           path: review/tree
@@ -538,7 +538,7 @@ jobs:
           SEIDROID_CACHE_TREE: review/tree
           SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-home
           SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.cache-config.outputs.path }}
           key: ${{ steps.cache-config.outputs.key }}
@@ -630,7 +630,7 @@ jobs:
         run: node .seidroid/src/job.ts react --service "$SERVICE" --pr "$PR" --comment "$COMMENT" --state none
       - name: Keep the run record
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: seidroid-reply-${{ github.run_attempt }}
           path: |
