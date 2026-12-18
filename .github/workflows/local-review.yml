@@ -69,7 +69,7 @@ jobs:
             const c = JSON.parse(Buffer.from(process.argv[1].split(".")[1], "base64url"));
             console.log(`repo=${c.job_workflow_ref.split("/").slice(0, 2).join("/")}\nsha=${c.job_workflow_sha}`);
           ' "$token" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.self.outputs.repo }}
           ref: ${{ steps.self.outputs.sha }}
@@ -96,7 +96,7 @@ jobs:
           SERVICE: ${{ inputs.service-url }}
         run: node .seidroid/src/job.ts local-fetch --service "$SERVICE" --out "$RUNNER_TEMP/seidroid-local"
       - name: Check out target repository at base commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.fetch.outputs.repo }}
           ref: ${{ steps.fetch.outputs.base }}
