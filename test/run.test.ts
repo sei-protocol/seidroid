@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { bedrockEnv, bedrockFederation, emptyStats, identityTokens, modelEnv, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine, unavailable, vertexFederation, writeVertexCredentials } from "../src/run.ts";
+import { bedrockEnv, bedrockFederation, emptyStats, githubIdToken, identityTokens, modelEnv, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine, unavailable, vertexFederation, writeVertexCredentials } from "../src/run.ts";
 import { scoutPrompt } from "../src/scout.ts";
 
 test("tally sums usage over finished assistant messages", () => {
@@ -295,4 +295,88 @@ test("run records an amazon-bedrock model without its AWS federation as a creden
   const dir = mkdtempSync(path.join(tmpdir(), "run-"));
   await withEnv({}, () => run({ role: "scout", request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4 }, outDir: dir, model: "amazon-bedrock/global.amazon.ergo-1.0", thinking: "high", timeoutMs: 1000 }));
   assert.equal(JSON.parse(readFileSync(path.join(dir, "run.json"), "utf8")).error, "no model credential: AWS web identity federation for Bedrock is not configured");
+});
+
+test("githubIdToken retries transient 5xx, 429, and connection errors, but never 4xx", async () => {
+  let mode: "recover" | "drop" | "forbidden" | "down" = "recover";
+  let hits = 0;
+  const server = createServer((req, res) => {
+    hits++;
+    if (mode === "recover") {
+      if (hits === 1) return res.writeHead(503).end("unavailable");
+      if (hits === 2) return res.writeHead(429).end("rate limited");
+      return res.writeHead(200).end(JSON.stringify({ value: "oidc-ok" }));
+    }
+    if (mode === "drop") {
+      if (hits === 1) return req.socket.destroy();
+      return res.writeHead(200).end(JSON.stringify({ value: "oidc-after-drop" }));
+    }
+    if (mode === "forbidden") return res.writeHead(403).end("forbidden");
+    return res.writeHead(503).end("still down");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    await withEnv({ ACTIONS_ID_TOKEN_REQUEST_URL: `${base}/oidc?x=1`, ACTIONS_ID_TOKEN_REQUEST_TOKEN: "bearer" }, async () => {
+      hits = 0;
+      mode = "recover";
+      assert.equal(await githubIdToken("aud", { attempts: 4, baseDelayMs: 5 }), "oidc-ok");
+      assert.equal(hits, 3);
+
+      hits = 0;
+      mode = "drop";
+      assert.equal(await githubIdToken("aud", { attempts: 3, baseDelayMs: 5 }), "oidc-after-drop");
+      assert.equal(hits, 2);
+
+      hits = 0;
+      mode = "forbidden";
+      await assert.rejects(githubIdToken("aud", { attempts: 4, baseDelayMs: 5 }), /failed with 403/);
+      assert.equal(hits, 1);
+
+      hits = 0;
+      mode = "down";
+      await assert.rejects(githubIdToken("aud", { attempts: 3, baseDelayMs: 5 }), /failed with 503/);
+      assert.equal(hits, 3);
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test("run redacts credentials from run.json just like the other run records", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "run-redact-"));
+  const fakeCli = path.join(dir, "fake-pi.mjs");
+  writeFileSync(
+    fakeCli,
+    `const lines = JSON.parse(process.env.FAKE_EVENTS);
+for (const l of lines) process.stdout.write(JSON.stringify(l) + "\\n");
+`,
+  );
+  const request = { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4 };
+  const token = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+  const outCmd = path.join(dir, "out-cmd");
+  await withEnv({ FAKE_EVENTS: JSON.stringify([
+    { type: "tool_execution_start", toolCallId: "1", toolName: "bash", args: { command: `echo ${token}` } },
+    { type: "tool_execution_end", toolCallId: "1", toolName: "bash", isError: false, durationMs: 5 },
+    { type: "message_end", message: { role: "assistant", usage: { input: 5, output: 2 }, stopReason: "endTurn" } },
+  ]) }, () => run({ role: "scout", request, outDir: outCmd, model: "m", thinking: "high", timeoutMs: 5000, cli: fakeCli }));
+  const cmdRaw = readFileSync(path.join(outCmd, "run.json"), "utf8");
+  assert.ok(!cmdRaw.includes(token));
+  const cmdJson = JSON.parse(cmdRaw);
+  assert.equal(cmdJson.withheld, "github token");
+  assert.equal(cmdJson.turns, 1);
+  assert.equal(cmdJson.commands, undefined);
+
+  const outErr = path.join(dir, "out-err");
+  await withEnv({
+    OPENAI_API_KEY: "held-openai-key-value",
+    FAKE_EVENTS: JSON.stringify([
+      { type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "bad key held-openai-key-value" } },
+    ]),
+  }, () => run({ role: "scout", request, outDir: outErr, model: "m", thinking: "high", timeoutMs: 5000, cli: fakeCli }));
+  const errRaw = readFileSync(path.join(outErr, "run.json"), "utf8");
+  assert.ok(!errRaw.includes("held-openai-key-value"));
+  const errJson = JSON.parse(errRaw);
+  assert.equal(errJson.withheld, "a credential this process holds");
+  assert.equal(errJson.error, "withheld");
 });
