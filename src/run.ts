@@ -444,7 +444,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   const record = (exitCode: number | null, submitted: boolean) => {
     const meta = { role: o.role, model: o.model, thinking: o.thinking, submitted, exitCode, durationMs: Date.now() - started, promptSha256: sha256(prompt) };
     const { error, commands, ...counts } = stats;
-    const summary = { ...meta, ...counts, error: error ? "its error carried a credential, so it was withheld" : "", commands: commands.map((c) => (c.failed ? { failed: true } : {})) };
+    const summary = { ...meta, ...counts, error: error && scanSecrets(error, held) ? "its error carried a credential, so it was withheld" : error, commands: commands.map((c) => (c.failed ? { failed: true } : {})) };
     const note = scanSecrets(JSON.stringify(summary), held) ? {} : summary;
     writeFileSync(path.join(o.outDir, "run.json"), keep(JSON.stringify({ ...meta, ...stats }), held, note));
   };
