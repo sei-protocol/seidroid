@@ -169,7 +169,7 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
     if (!PUSH_ACTIONS.includes(ev.payload.action)) return deny(pr, `${ev.payload.action} does not start a review`);
   } else if (asked) {
     pr = asked.pr;
-    if (ownComment(asked.body)) return deny(pr, "seidroid ignores its own comments");
+    if (asked.bot && ownComment(asked.body)) return deny(pr, "seidroid ignores its own comments");
     if (question) {
       if (!asked.body.toLowerCase().includes(o.phrase.toLowerCase()) || reserved(asked.body, o.phrase)) return deny(pr, "the comment does not ask seidroid anything");
       if (o.shadow) return deny(pr, "in shadow, seidroid leaves comments to v1");

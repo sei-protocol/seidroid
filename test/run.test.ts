@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { bedrockEnv, bedrockFederation, emptyStats, githubIdToken, identityTokens, modelEnv, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine, unavailable, vertexFederation, writeVertexCredentials } from "../src/run.ts";
+import { bedrockEnv, bedrockFederation, emptyStats, githubIdToken, identityTokens, retryAfterMs, modelEnv, openAIAccessToken, piArgs, run, sha256, tally, transcriber, transcriptLine, unavailable, vertexFederation, writeVertexCredentials } from "../src/run.ts";
 import { scoutPrompt } from "../src/scout.ts";
 
 test("tally sums usage over finished assistant messages", () => {
@@ -365,7 +365,7 @@ for (const l of lines) process.stdout.write(JSON.stringify(l) + "\\n");
   const cmdJson = JSON.parse(cmdRaw);
   assert.equal(cmdJson.withheld, "github token");
   assert.equal(cmdJson.turns, 1);
-  assert.equal(cmdJson.commands, undefined);
+  assert.deepEqual(cmdJson.commands, [{}]);
 
   const outErr = path.join(dir, "out-err");
   await withEnv({
@@ -378,5 +378,18 @@ for (const l of lines) process.stdout.write(JSON.stringify(l) + "\\n");
   assert.ok(!errRaw.includes("held-openai-key-value"));
   const errJson = JSON.parse(errRaw);
   assert.equal(errJson.withheld, "a credential this process holds");
-  assert.equal(errJson.error, "withheld");
+  assert.equal(errJson.error, "its error carried a credential, so it was withheld");
+});
+
+test("retryAfterMs honours a 429's Retry-After in seconds or as a date, up to a cap", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const r = (status: number, after?: string) => new Response(null, { status, headers: after ? { "retry-after": after } : {} });
+  assert.equal(retryAfterMs(r(429, "3"), now), 3000);
+  assert.equal(retryAfterMs(r(429, "Thu, 01 Jan 2026 00:00:05 GMT"), now), 5000);
+  assert.equal(retryAfterMs(r(429, "3600"), now), 30_000);
+  assert.equal(retryAfterMs(r(429, "Wed, 31 Dec 2025 23:59:00 GMT"), now), 0);
+  assert.equal(retryAfterMs(r(429, "soon"), now), 0);
+  assert.equal(retryAfterMs(r(429), now), 0);
+  assert.equal(retryAfterMs(r(503, "3"), now), 0);
+  assert.equal(retryAfterMs(undefined, now), 0);
 });

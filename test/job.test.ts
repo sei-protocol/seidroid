@@ -258,7 +258,6 @@ test("guard ignores comments and reviews carrying seidroid's own markers while k
     for (const ev of [
       ask(`${marker}\n@seidroid review`, "seidroid[bot]", "Bot"),
       ask(`${marker}\n@seidroid review deep`, "seidroid[bot]", "Bot"),
-      ask(`${marker}\n@seidroid explain`, "alice", "User"),
       reviewEvent(`${marker}\n@seidroid review`),
       inlineEvent(`${marker}\n@seidroid review`),
     ]) {
@@ -269,6 +268,9 @@ test("guard ignores comments and reviews carrying seidroid's own markers while k
     }
   }
   assert.equal(calls.length, 0);
+
+  const pasted = await guard(ask(`${MARKER.verdict}\n@seidroid review`, "alice", "User"), botOpts, gh(), allow, unread);
+  assert.doesNotMatch(pasted.reason, /ignores its own comments/);
 
   const otherBot = await guard(ask("@seidroid review", "renovate[bot]", "Bot"), botOpts, gh(), allow, unread);
   assert.equal(otherBot.run, true);
