@@ -212,21 +212,8 @@ test("readyShell orders prepare before download, handles failed/successful prepa
   assert.equal(failJson.goModDownload.outcome, "skipped");
   assert.equal(failJson.warm.outcome, "skipped");
 
-  // When prepare succeeds and populates GOMODCACHE, a failing download does not block warm and goReady is true;
-  // when prepare succeeds without populating GOMODCACHE, warm still runs but goReady stays false.
-  const modEmpty = path.join(root, "mod-empty");
-  const outEmpty = path.join(root, "out-empty");
-  const prepEmpty = readyShell(
-    { home, out: outEmpty, "go-modcache": modEmpty, prepare: "true", warm: "true" },
-    work,
-    { prepare: 30_000, warm: 30_000 },
-  );
-  await prepEmpty.ready;
-  assert.equal(prepEmpty.goReady, false);
-  const emptyJson = JSON.parse(readFileSync(path.join(outEmpty, "shell.json"), "utf8"));
-  assert.equal(emptyJson.prepare.outcome, "ok");
-  assert.equal(emptyJson.warm.outcome, "ok");
-
+  // When prepare succeeds, a non-go.sum download failure does not block warm, but goReady stays false
+  // even if GOMODCACHE already has partial entries (so an incomplete cache is not advertised as ready).
   const modPop = path.join(root, "mod-pop");
   const outPop = path.join(root, "out-pop");
   const prepPop = readyShell(
@@ -235,7 +222,7 @@ test("readyShell orders prepare before download, handles failed/successful prepa
     { prepare: 30_000, warm: 30_000 },
   );
   await prepPop.ready;
-  assert.equal(prepPop.goReady, true);
+  assert.equal(prepPop.goReady, false);
   assert.equal(existsSync(path.join(tree, "go.sum")), false);
   const popJson = JSON.parse(readFileSync(path.join(outPop, "shell.json"), "utf8"));
   assert.equal(popJson.prepare.outcome, "ok");

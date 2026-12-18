@@ -676,7 +676,7 @@ export function readyShell(o: Record<string, string>, work: string, ms: { prepar
             shell.goReady = true;
           } else {
             goSumReadOnly = goModDownload.outcome === "failed" && isReadOnlyGoSumError(file, dlLogStart);
-            if ((goSumReadOnly || prepare?.outcome === "ok") && hasCachedModules(goModCache)) {
+            if (goSumReadOnly && hasCachedModules(goModCache)) {
               shell.goReady = true;
             }
           }
