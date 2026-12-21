@@ -54,6 +54,11 @@ in the review's sandbox, to build the tree while the scouts read: `cargo test --
 time is up. The review waits for both before it starts, and neither failing changes its verdict;
 `shell.json` in the run records says how each went.
 
+Callers whose builds or caches exhaust the ~14 GB free on GitHub-hosted Ubuntu runners (such as
+Rust workspaces) can set `free-disk-space: true` to remove unused preinstalled toolchains and prune
+Docker images before checkout in `review` and `reply`. It defaults to `false` because the cleanup
+takes 2–3 minutes per run.
+
 To warm reviews and enable Go modules in `reply` without per-PR cache growth, a caller can seed the
 default-branch cache on pushes to `main` using the exact path (`${{ runner.temp }}/seidroid-go/mod`)
 and key (`seidroid-go-mod-${{ runner.os }}-${{ runner.arch }}-<version>-${{ hashFiles('go.mod', 'go.sum') }}`,
