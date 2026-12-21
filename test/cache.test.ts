@@ -293,3 +293,18 @@ test("job.ts cache writes resolved outputs, shim, and validates paths with --che
   );
   assert.equal(readFileSync(badOut, "utf8"), "");
 });
+
+test("review.yml gates Free disk space on opt-in free-disk-space input", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/review.yml", import.meta.url), "utf8");
+  const inputMatch = /      free-disk-space:\n(?:        .*\n)+?        type: boolean\n        default: false\n/.exec(workflow);
+  assert.ok(inputMatch, "review.yml must declare boolean input free-disk-space defaulting to false");
+
+  const steps = [...workflow.matchAll(/      - name: Free disk space\n        if: (.+)\n/g)];
+  assert.equal(steps.length, 2, "expected Free disk space step in both review and reply jobs");
+  for (const match of steps) {
+    assert.equal(
+      match[1],
+      "inputs.free-disk-space == true && runner.environment == 'github-hosted' && runner.os == 'Linux'",
+    );
+  }
+});
