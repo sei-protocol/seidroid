@@ -95,6 +95,15 @@ function readScoutText(filePath: string): string {
   }
 }
 
+function readShellGoReady(filePath: string): boolean {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { goReady?: unknown };
+    return parsed.goReady === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The seidroid extension gives the model one way to answer, the submit tool named by
  * SEIDROID_SUBMIT, which writes its validated arguments to SEIDROID_OUT and ends the run.
@@ -127,6 +136,7 @@ export default function seidroid(pi: ExtensionAPI): void {
   }
 
   const shellReadyFile = process.env.SEIDROID_SHELL_READY_FILE;
+  let shellGoReady = !shellReadyFile;
   const scoutFile = kind === "review" ? process.env.SEIDROID_SCOUT_FILE : undefined;
   let scoutDelivered = !scoutFile;
   let scoutInjected = !scoutFile;
@@ -162,7 +172,10 @@ export default function seidroid(pi: ExtensionAPI): void {
 
   pi.on("tool_call", async (event) => {
     if (event.toolName === "bash" && home) {
-      if (shellReadyFile && !existsSync(shellReadyFile)) await waitForFile(shellReadyFile);
+      if (shellReadyFile) {
+        if (!existsSync(shellReadyFile)) await waitForFile(shellReadyFile);
+        shellGoReady = readShellGoReady(shellReadyFile);
+      }
       const input = event.input as { timeout?: number };
       input.timeout = commandTimeout(input.timeout);
       return undefined;
@@ -178,17 +191,21 @@ export default function seidroid(pi: ExtensionAPI): void {
 
   if (home) {
     const goModCache = process.env.SEIDROID_GO_MODCACHE;
-    const jail: Jail = {
+    const baseJail: Jail = {
       work: path.join(root, TREE),
       readOnly: root,
       home,
       path: process.env.PATH ?? "/usr/bin:/bin",
-      ...(goModCache ? { roBinds: [goModCache], env: goEnv(home, goModCache, "offline") } : {}),
     };
+    const goJail: Jail = goModCache ? { ...baseJail, roBinds: [goModCache], env: goEnv(home, goModCache, "offline") } : baseJail;
     pi.registerTool(
       createBashToolDefinition(root, {
         exposeSessionEnvironment: false,
-        spawnHook: ({ command, cwd }) => ({ command: sandboxed(command, jail, cwd), cwd, env: { PATH: jail.path } }),
+        spawnHook: ({ command, cwd }) => {
+          const goUnavailable = Boolean(goModCache) && !shellGoReady;
+          const cmd = goUnavailable && /\bgo\b/.test(command) ? `printf 'seidroid: Go module cache setup did not succeed; offline go builds are unavailable\\n' >&2\n${command}` : command;
+          return { command: sandboxed(cmd, goUnavailable ? baseJail : goJail, cwd), cwd, env: { PATH: baseJail.path } };
+        },
       }),
     );
   }

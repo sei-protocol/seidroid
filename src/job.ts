@@ -868,6 +868,7 @@ async function review(o: Record<string, string>): Promise<void> {
       hasTree: true,
       hasStandards,
       hasShell: shell.home !== undefined,
+      deep: tier === "deep",
       goVersion: shell.goModCache && o["go-version"] ? o["go-version"] : undefined,
       includeNits,
       extraInstructions: o["extra-instructions"] || undefined,
