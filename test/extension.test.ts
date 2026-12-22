@@ -182,3 +182,39 @@ test("sequential same-turn submit_review is rejected until a new turn reconciles
   assert.equal(r3.terminate, true);
   assert.equal(JSON.parse(readFileSync(out, "utf8")).summary, "reconciled");
 });
+
+test("bash tool_call stops waiting when shell readiness marker never arrives past deadline", async () => {
+  type Handler = (e: { toolName: string; input: Record<string, unknown> }) => Promise<unknown>;
+  let gate: Handler | undefined;
+  const dir = mkdtempSync(path.join(tmpdir(), "shell-wait-"));
+  const home = mkdtempSync(path.join(tmpdir(), "shell-home-"));
+  const missingMarker = path.join(dir, "shell-ready.json");
+  const cwd = process.cwd();
+  Object.assign(process.env, {
+    SEIDROID_OUT: path.join(dir, "submission.json"),
+    SEIDROID_SUBMIT: "review",
+    SEIDROID_HOME: home,
+    SEIDROID_SHELL_READY_FILE: missingMarker,
+    SEIDROID_SHELL_READY_DEADLINE_MS: String(Date.now() + 80),
+  });
+  process.chdir(dir);
+  try {
+    seidroid({
+      on: (name: string, h: Handler) => {
+        if (name === "tool_call") gate = h;
+      },
+      registerTool: () => {},
+    } as never);
+  } finally {
+    process.chdir(cwd);
+    delete process.env.SEIDROID_HOME;
+    delete process.env.SEIDROID_SHELL_READY_FILE;
+    delete process.env.SEIDROID_SHELL_READY_DEADLINE_MS;
+  }
+  const started = Date.now();
+  const input: Record<string, unknown> = { command: "echo hi" };
+  assert.equal(await gate!({ toolName: "bash", input }), undefined);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1_500, `expected bash wait to stop at deadline, took ${elapsed}ms`);
+  assert.equal(input.timeout, 300);
+});

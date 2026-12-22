@@ -851,7 +851,7 @@ async function review(o: Record<string, string>): Promise<void> {
       } catch (e) {
         console.log(`::warning::could not write shell readiness marker: ${e instanceof Error ? e.message : String(e)}`);
         try {
-          if (!existsSync(shellReadyFile)) writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: false }));
+          if (!existsSync(shellReadyFile)) writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady }));
         } catch {}
       }
     };
@@ -933,7 +933,8 @@ async function review(o: Record<string, string>): Promise<void> {
     phases.reviewStartMs = t - started;
     const reviewTimeoutMs = timeoutMs + (scouts.length > 0 ? scoutMs + SCOUT_GRACE_MS : 0);
     const readyBudget = shell.home !== undefined ? { ready: shell.ready, timeoutMs } : undefined;
-    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs: reviewTimeoutMs, readyBudget, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, scoutDeadlineMs, shellReadyFile, transcript });
+    const shellReadyDeadlineMs = shellReadyFile ? started + 2 * PREPARE_MS + WARM_MS + 60_000 : undefined;
+    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs: reviewTimeoutMs, readyBudget, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, scoutDeadlineMs, shellReadyFile, shellReadyDeadlineMs, transcript });
     phases.reviewMs = Date.now() - t;
     const s = submitted(dir);
     outcome = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };

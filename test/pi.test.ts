@@ -582,8 +582,15 @@ setTimeout(() => {
 test("run sends SIGKILL after grace when a timed-out child ignores SIGTERM", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "sigkill-grace-"));
   const outDir = path.join(dir, "out");
+  const sigtermFile = path.join(dir, "got-sigterm");
   const cli = path.join(dir, "stubborn.mjs");
-  writeFileSync(cli, `process.on("SIGTERM", () => {});\nsetTimeout(() => {}, 60_000);\n`);
+  writeFileSync(
+    cli,
+    `import { writeFileSync } from "node:fs";
+process.on("SIGTERM", () => { writeFileSync(${JSON.stringify(sigtermFile)}, "ignored"); });
+setTimeout(() => {}, 60_000);
+`,
+  );
   const started = Date.now();
   await run({
     role: "scout",
@@ -591,13 +598,14 @@ test("run sends SIGKILL after grace when a timed-out child ignores SIGTERM", asy
     outDir,
     model: "fake/m",
     thinking: "high",
-    timeoutMs: 120,
-    killGraceMs: 100,
+    timeoutMs: 500,
+    killGraceMs: 150,
     cli,
   });
   const elapsed = Date.now() - started;
   const got = JSON.parse(readFileSync(path.join(outDir, "run.json"), "utf8"));
+  assert.equal(existsSync(sigtermFile), true, "expected child to have installed and received SIGTERM before SIGKILL");
   assert.equal(got.submitted, false);
   assert.match(got.error, /timed out/);
-  assert.ok(elapsed < 2_000, `expected SIGKILL to end process promptly, took ${elapsed}ms`);
+  assert.ok(elapsed < 2_500, `expected SIGKILL to end process promptly, took ${elapsed}ms`);
 });

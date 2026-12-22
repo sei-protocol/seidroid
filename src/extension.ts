@@ -138,6 +138,8 @@ export default function seidroid(pi: ExtensionAPI): void {
   }
 
   const shellReadyFile = process.env.SEIDROID_SHELL_READY_FILE;
+  const rawShellDeadline = shellReadyFile ? Number(process.env.SEIDROID_SHELL_READY_DEADLINE_MS) : Number.NaN;
+  const shellReadyDeadlineMs = Number.isFinite(rawShellDeadline) ? rawShellDeadline : undefined;
   let shellGoReady = !shellReadyFile;
   const scoutFile = kind === "review" ? process.env.SEIDROID_SCOUT_FILE : undefined;
   const rawScoutDeadline = kind === "review" ? Number(process.env.SEIDROID_SCOUT_DEADLINE_MS) : Number.NaN;
@@ -182,8 +184,12 @@ export default function seidroid(pi: ExtensionAPI): void {
   pi.on("tool_call", async (event) => {
     if (event.toolName === "bash" && home) {
       if (shellReadyFile) {
-        if (!existsSync(shellReadyFile)) await waitForFile(shellReadyFile);
-        shellGoReady = readShellGoReady(shellReadyFile);
+        if (!existsSync(shellReadyFile)) {
+          const waited = await waitForFile(shellReadyFile, undefined, shellReadyDeadlineMs);
+          shellGoReady = waited === "ready" ? readShellGoReady(shellReadyFile) : false;
+        } else {
+          shellGoReady = readShellGoReady(shellReadyFile);
+        }
       }
       const input = event.input as { timeout?: number };
       input.timeout = commandTimeout(input.timeout);
