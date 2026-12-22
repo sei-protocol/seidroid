@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { runGoCheck, touchedGoModules } from "../src/gocheck.ts";
 import { lay, readyShell, recordInputs, scout, scoutTimeout } from "../src/job.ts";
 import { verifyActionPins, type ActionPinReport } from "../src/pins.ts";
 import { formatReconcile, MAX_INLINE_STANDARDS, type Request, type ScoutReading } from "../src/prompt.ts";
@@ -74,7 +73,7 @@ try {
 const pull = { number: pr, state: "open", title, body, labels: [], base: { sha: baseSha }, head: { sha: headSha } };
 
 let t = Date.now();
-const { diff, diffLines, fileLines, hasStandards, standards, base, changedPaths } = lay(work, pull, "REVIEW.md");
+const { diff, diffLines, fileLines, hasStandards, standards, base } = lay(work, pull, "REVIEW.md");
 phases.layMs = Date.now() - t;
 recordInputs(out, work, pull);
 
@@ -105,15 +104,19 @@ if (shellReadyFile) {
 process.chdir(work);
 
 let scoutsPromise: Promise<ScoutReading[]> = Promise.resolve([]);
-let checkPromise: Promise<void> = Promise.resolve();
-const checkStop = new AbortController();
 try {
   const pinsCheck = verifyActionPins(diff).catch((): ActionPinReport => ({ pins: [], omitted: 0 }));
   const scoutFile = scouts.length > 0 ? path.join(out, "scouts-ready.json") : undefined;
   if (scoutFile) rmSync(scoutFile, { force: true });
+  const SCOUT_GRACE_MS = 15_000;
   const scoutStart = Date.now();
-  const scoutDeadlineMs = scouts.length > 0 ? scoutStart + scoutMs : undefined;
+  const scoutCutoff = scoutStart + scoutMs;
+  const scoutDeadlineMs = scouts.length > 0 ? scoutCutoff + SCOUT_GRACE_MS : undefined;
   phases.scoutStartMs = scoutStart - started;
+  const publishScouts = (readings: ScoutReading[]) => {
+    phases.scoutMs = Date.now() - scoutStart;
+    if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true) }));
+  };
   scoutsPromise =
     scouts.length > 0
       ? scout({
@@ -124,49 +127,16 @@ try {
           base,
           head: headSha,
           timeoutMs: scoutMs,
+          deadlineMs: scoutCutoff,
+          onReady: publishScouts,
           transcript: false,
+        }).catch((e) => {
+          phases.scoutMs = Date.now() - scoutStart;
+          console.log(`::warning::scouts failed: ${e instanceof Error ? e.message : String(e)}`);
+          if (scoutFile && !existsSync(scoutFile)) writeAtomic(scoutFile, JSON.stringify({ text: "" }));
+          return [] as ScoutReading[];
         })
-          .then((readings) => {
-            phases.scoutMs = Date.now() - scoutStart;
-            if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true) }));
-            return readings;
-          })
-          .catch((e) => {
-            phases.scoutMs = Date.now() - scoutStart;
-            console.log(`::warning::scouts failed: ${e instanceof Error ? e.message : String(e)}`);
-            if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: "" }));
-            return [] as ScoutReading[];
-          })
       : Promise.resolve([] as ScoutReading[]);
-
-  const hasGoTargets = Boolean(shell.home && shell.goModCache) && touchedGoModules(path.join(work, "tree"), changedPaths).length > 0;
-  const checkFile = hasGoTargets ? path.join(out, "checks-ready.json") : undefined;
-  const checkTimeoutMs = Math.min(120_000, scoutMs);
-  const checkDeadlineMs = hasGoTargets ? Date.now() + Math.min(180_000, scoutMs) : undefined;
-  if (checkFile) {
-    rmSync(checkFile, { force: true });
-    checkPromise = shell.ready
-      .then(async () => {
-        if (!shell.goReady || !shell.home || !shell.goModCache) {
-          writeAtomic(checkFile, JSON.stringify({ text: "" }));
-          return;
-        }
-        const res = await runGoCheck({
-          tree: path.join(work, "tree"),
-          home: shell.home,
-          goModCache: shell.goModCache,
-          changedPaths,
-          timeoutMs: checkTimeoutMs,
-          signal: checkStop.signal,
-        });
-        phases.goCheckMs = res.durationMs;
-        phases.goCheckFailed = res.outcome === "failed" ? 1 : 0;
-        writeAtomic(checkFile, JSON.stringify({ text: res.message }));
-      })
-      .catch(() => {
-        writeAtomic(checkFile, JSON.stringify({ text: "" }));
-      });
-  }
 
   t = Date.now();
   const actionPins = await pinsCheck;
@@ -176,6 +146,7 @@ try {
     repo,
     pr,
     diffLines,
+    fileLines,
     hasTree: true,
     hasStandards,
     hasShell: shell.home !== undefined,
@@ -195,20 +166,17 @@ try {
     outDir: dir,
     model: reviewModel,
     thinking: values.thinking,
-    timeoutMs: timeoutMs + (scouts.length > 0 ? scoutMs : hasGoTargets ? checkTimeoutMs : 0),
+    timeoutMs: timeoutMs + (scouts.length > 0 ? scoutMs + SCOUT_GRACE_MS : 0),
     home: shell.home,
     goModCache: shell.goModCache,
     scoutFile,
     scoutDeadlineMs,
-    checkFile,
-    checkDeadlineMs,
     shellReadyFile,
     transcript: false,
   });
   phases.reviewMs = Date.now() - t;
 } finally {
-  checkStop.abort();
-  await Promise.all([scoutsPromise.catch(() => {}), checkPromise.catch(() => {})]);
+  await scoutsPromise.catch(() => {});
   shell.stop();
   await shell.ready;
   writePhases();

@@ -19,9 +19,6 @@ jobs:
       matrix:
         case:
           - { pr: 5048, rep: 1, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
-          - { pr: 5048, rep: 2, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
-          - { pr: 5048, rep: 3, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
-          - { pr: 5048, rep: 4, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
           - { pr: 5092, rep: 1, base: "9e25bb4b63c2304831ff08406ecf564b045dc716", head: "a9d46f130c5578f1ecda5077c5872a2017913582", merge: false }
           - { pr: 5069, rep: 1, base: "5e502ce638f74e87b23085945ac048517d7a2f31", head: "83c1279ec30a7063c18b17203bcd10e67964f0a4", merge: false }
           - { pr: 5066, rep: 1, base: "126bffe2cb2862a9f0ad114fe052cd159c3f7e46", head: "c9b7357c4a47defc9bb7fe081ee098aa749795a0", merge: false }
@@ -37,11 +34,11 @@ jobs:
           path: .seidroid
           fetch-depth: 0
           persist-credentials: false
-      - name: Select bg-go-check commit
+      - name: Select PR 116 commit
         working-directory: .seidroid
         run: |
           BENCH_REF=$(git rev-parse HEAD)
-          git checkout -q 2edbd56
+          git checkout -q 02bc1bf
           git checkout -q "$BENCH_REF" -- eval/bench.ts
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
