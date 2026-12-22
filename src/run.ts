@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -505,11 +505,20 @@ function promptFor(role: Role, request: unknown, sessionDir?: string): string {
   return sessionDir && hasSession(sessionDir) ? followUpPrompt(request as Request) : reviewPrompt(request as Request);
 }
 
+/** writeAtomic writes data to filePath via a temp file in the same directory so readers never see partial content. */
+export function writeAtomic(filePath: string, data: string): void {
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, data);
+  renameSync(tmp, filePath);
+}
+
 /** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus the diff a scout's reading is counted on and an amazon-bedrock model's AWS federation. */
-export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string; goModCache?: string; diff?: string }): NodeJS.ProcessEnv {
+export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string; goModCache?: string; diff?: string; scoutFile?: string; shellReadyFile?: string }): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, SEIDROID_THINKING: o.thinking, ...(o.diff ? { SEIDROID_DIFF: o.diff } : {}), ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
-  for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV, "SEIDROID_OPENAI_TOKEN_FILE", "SEIDROID_OPENAI_REFRESH_SOCKET", "SEIDROID_GO_MODCACHE"]) delete env[k];
+  for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV, "SEIDROID_OPENAI_TOKEN_FILE", "SEIDROID_OPENAI_REFRESH_SOCKET", "SEIDROID_GO_MODCACHE", "SEIDROID_SCOUT_FILE", "SEIDROID_SHELL_READY_FILE"]) delete env[k];
   if (o.goModCache) env.SEIDROID_GO_MODCACHE = o.goModCache;
+  if (o.scoutFile) env.SEIDROID_SCOUT_FILE = o.scoutFile;
+  if (o.shellReadyFile) env.SEIDROID_SHELL_READY_FILE = o.shellReadyFile;
   if (!o.model.startsWith(BEDROCK)) return env;
   const bedrock = bedrockFederation();
   if (!bedrock) throw new Error(NO_BEDROCK_FEDERATION);
@@ -518,7 +527,7 @@ export function modelEnv(o: { role: Role; model: string; thinking: string; submi
 }
 
 /** run drives one pi conversation, through cli in place of pi when set, and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
-export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; goModCache?: string; transcript?: boolean; cli?: string; openAITokenUrl?: string; refreshMs?: number }): Promise<void> {
+export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; goModCache?: string; scoutFile?: string; shellReadyFile?: string; transcript?: boolean; cli?: string; openAITokenUrl?: string; refreshMs?: number }): Promise<void> {
   mkdirSync(o.outDir, { recursive: true });
   const submission = path.join(o.outDir, "submission.json");
   rmSync(submission, { force: true });
@@ -549,7 +558,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   let openAI: OpenAIToken | undefined;
   try {
     const diff = o.role === "scout" ? ((o.request as ScoutRequest).since ? SINCE : DIFF) : undefined;
-    env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home, goModCache: o.goModCache, diff });
+    env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home, goModCache: o.goModCache, diff, scoutFile: o.scoutFile, shellReadyFile: o.shellReadyFile });
     if (o.model.startsWith(OPENAI)) {
       openAI = await startOpenAIToken(held, o.openAITokenUrl);
       if (openAI) {

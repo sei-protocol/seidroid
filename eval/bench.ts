@@ -1,10 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { lay, readyShell, recordInputs, scout, scoutTimeout } from "../src/job.ts";
 import { verifyActionPins, type ActionPinReport } from "../src/pins.ts";
-import type { Request } from "../src/prompt.ts";
-import { run } from "../src/run.ts";
+import { formatReconcile, type Request, type ScoutReading } from "../src/prompt.ts";
+import { run, writeAtomic } from "../src/run.ts";
 import { scoutsFor } from "../src/scout.ts";
 
 const { values } = parseArgs({
@@ -28,12 +28,17 @@ const { values } = parseArgs({
   },
 });
 
+if (!values.pr || !values.base || !values.head || !values.out) {
+  console.error("Usage: bench.ts --pr <n> --base <sha> --head <sha> --out <dir> [options]");
+  process.exit(1);
+}
+
 const repo = values.repo;
 const pr = Number(values.pr);
-const baseSha = values.base!;
-const headSha = values.head!;
+const baseSha = values.base;
+const headSha = values.head;
 const work = path.resolve(values.work);
-const out = path.resolve(values.out!);
+const out = path.resolve(values.out);
 const home = values.home ? path.resolve(values.home) : "";
 const timeoutMs = Number(values["timeout-seconds"]) * 1000;
 const scoutMs = scoutTimeout(values["scout-timeout-minutes"], timeoutMs);
@@ -82,31 +87,56 @@ const shellOpts: Record<string, string> = {
   "go-mod-download": "true",
 };
 const shell = readyShell(shellOpts, work, { prepare: 5 * 60_000, warm: 10 * 60_000, by: Date.now() + scoutMs });
+const shellReadyFile = shell.home !== undefined ? path.join(out, "shell-ready.json") : undefined;
+if (shellReadyFile) {
+  rmSync(shellReadyFile, { force: true });
+  shell.ready.then(
+    () => {
+      phases.shellReadyMs = Date.now() - started;
+      writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: shell.goReady }));
+    },
+    () => {
+      phases.shellReadyMs = Date.now() - started;
+      writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: false }));
+    },
+  );
+}
 process.chdir(work);
 
 try {
   const pinsCheck = verifyActionPins(diff).catch((): ActionPinReport => ({ pins: [], omitted: 0 }));
-  t = Date.now();
-  phases.scoutStartMs = t - started;
-  const readings = await scout({
-    models: scouts,
-    request: { repo, pr, diffLines, fileLines, hasStandards },
-    work,
-    out,
-    base,
-    head: headSha,
-    timeoutMs: scoutMs,
-    transcript: false,
-  });
-  phases.scoutMs = Date.now() - t;
+  const scoutFile = scouts.length > 0 ? path.join(out, "scouts-ready.json") : undefined;
+  if (scoutFile) rmSync(scoutFile, { force: true });
+  const scoutStart = Date.now();
+  phases.scoutStartMs = scoutStart - started;
+  const scoutsPromise =
+    scouts.length > 0
+      ? scout({
+          models: scouts,
+          request: { repo, pr, diffLines, fileLines, hasStandards },
+          work,
+          out,
+          base,
+          head: headSha,
+          timeoutMs: scoutMs,
+          transcript: false,
+        })
+          .then((readings) => {
+            phases.scoutMs = Date.now() - scoutStart;
+            if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true) }));
+            return readings;
+          })
+          .catch((e) => {
+            phases.scoutMs = Date.now() - scoutStart;
+            console.log(`::warning::scouts failed: ${e instanceof Error ? e.message : String(e)}`);
+            if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: "" }));
+            return [] as ScoutReading[];
+          })
+      : Promise.resolve([] as ScoutReading[]);
 
   t = Date.now();
   const actionPins = await pinsCheck;
   phases.pinsWaitMs = Date.now() - t;
-
-  t = Date.now();
-  await shell.ready;
-  phases.shellReadyWaitMs = Date.now() - t;
 
   const request: Request = {
     repo,
@@ -115,10 +145,10 @@ try {
     hasTree: true,
     hasStandards,
     hasShell: shell.home !== undefined,
-    goVersion: shell.goReady && values["go-version"] ? values["go-version"] : undefined,
+    goVersion: shell.goModCache && values["go-version"] ? values["go-version"] : undefined,
     includeNits: false,
     actionPins,
-    scouts: readings,
+    scouts: [],
     threads: [],
   };
   const dir = path.join(out, "review");
@@ -133,9 +163,12 @@ try {
     timeoutMs,
     home: shell.home,
     goModCache: shell.goModCache,
+    scoutFile,
+    shellReadyFile,
     transcript: false,
   });
   phases.reviewMs = Date.now() - t;
+  await scoutsPromise;
 } finally {
   shell.stop();
   await shell.ready;

@@ -251,3 +251,106 @@ test("federated OpenAI runs refresh once and retry after a 401 token_expired", a
   assert.deepEqual(stuck.auths, [`Bearer ${stuck.tokens[0]}`, `Bearer ${stuck.tokens[1]}`]);
   assert.equal(stuck.tokens.length, 2);
 });
+
+const submitReview = (summary: string) => (res: ServerResponse) =>
+  sse(
+    res,
+    chunk(
+      {
+        tool_calls: [
+          {
+            index: 0,
+            id: `sub_${summary}`,
+            type: "function",
+            function: { name: "submit_review", arguments: JSON.stringify({ read: true, decision: "approve", summary, inline_comments: [] }) },
+          },
+        ],
+      },
+      null,
+    ),
+    chunk({}, "tool_calls"),
+  );
+
+test("concurrent scout readings gate submit_review when scout finishes late", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-gate-"));
+  const scoutFile = path.join(dir, "scouts-ready.json");
+  const model = await serve((_, n, res) => {
+    if (n === 0) {
+      setTimeout(() => writeFileSync(scoutFile, JSON.stringify({ text: "SCOUT_LATE_FINDING: check line 42" })), 250);
+      submitReview("early")(res);
+    } else {
+      submitReview("reconciled")(res);
+    }
+  });
+  const agent = path.join(dir, "agent");
+  mkdirSync(agent);
+  writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { fake: { baseUrl: model.base, api: "openai-completions", apiKey: "fake", models: [{ id: "m" }] } } }));
+  writeFileSync(path.join(dir, "pr.diff"), "@@ -1 +1,2 @@\n-a\n+b\n+c\n");
+  const saved = { ...process.env };
+  const cwd = process.cwd();
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.chdir(dir);
+  try {
+    await run({
+      role: "review",
+      request: { repo: "o/r", pr: 1, diffLines: 1, hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] },
+      outDir: path.join(dir, "out"),
+      model: "fake/m",
+      thinking: "high",
+      timeoutMs: 60_000,
+      scoutFile,
+    });
+  } finally {
+    process.env = saved;
+    process.chdir(cwd);
+    model.close();
+  }
+  const got = JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8"));
+  const sub = JSON.parse(readFileSync(path.join(dir, "out", "submission.json"), "utf8"));
+  assert.equal(got.submitted, true);
+  assert.equal(model.bodies.length, 2);
+  assert.match(JSON.stringify(model.bodies[1]!.messages), /SCOUT_LATE_FINDING: check line 42/);
+  assert.equal(sub.summary, "reconciled");
+});
+
+test("concurrent scout readings steer an in-flight review before submit_review", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-steer-"));
+  const scoutFile = path.join(dir, "scouts-ready.json");
+  const model = await serve((_, n, res) => {
+    if (n === 0) {
+      writeFileSync(scoutFile, JSON.stringify({ text: "SCOUT_STEER_FINDING: check line 99" }));
+      setTimeout(() => reads(1, 2)(res), 500);
+    } else {
+      submitReview("steered")(res);
+    }
+  });
+  const agent = path.join(dir, "agent");
+  mkdirSync(agent);
+  writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { fake: { baseUrl: model.base, api: "openai-completions", apiKey: "fake", models: [{ id: "m" }] } } }));
+  writeFileSync(path.join(dir, "pr.diff"), "@@ -1 +1,2 @@\n-a\n+b\n+c\n");
+  const saved = { ...process.env };
+  const cwd = process.cwd();
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.chdir(dir);
+  try {
+    await run({
+      role: "review",
+      request: { repo: "o/r", pr: 1, diffLines: 1, hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] },
+      outDir: path.join(dir, "out"),
+      model: "fake/m",
+      thinking: "high",
+      timeoutMs: 60_000,
+      scoutFile,
+    });
+  } finally {
+    process.env = saved;
+    process.chdir(cwd);
+    model.close();
+  }
+  const got = JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8"));
+  const sub = JSON.parse(readFileSync(path.join(dir, "out", "submission.json"), "utf8"));
+  assert.equal(got.submitted, true);
+  assert.equal(model.bodies.length, 2);
+  assert.match(JSON.stringify(model.bodies[1]!.messages), /SCOUT_STEER_FINDING: check line 99/);
+  assert.equal(sub.summary, "steered");
+});

@@ -106,9 +106,10 @@ function pinsStep(req: Request): string[] {
   return block("pins", { results: lines.join("\n") });
 }
 
-function reconcileStep(req: Request): string[] {
-  if (req.scouts.length === 0) return [];
-  const readings = req.scouts.flatMap((s) => {
+/** formatReconcile renders scout readings into the reconcile prompt block, or "" when there are no scouts. */
+export function formatReconcile(scouts: readonly ScoutReading[], hasTree: boolean): string {
+  if (scouts.length === 0) return "";
+  const readings = scouts.flatMap((s) => {
     const name = oneLine(s.name);
     if (s.note !== "") return [`  ${name} — no reading: ${clip(oneLine(s.note), MAX_DETAIL)}`];
     if (s.findings.length === 0) return [`  ${name} — read the diff and found nothing`];
@@ -121,8 +122,13 @@ function reconcileStep(req: Request): string[] {
       ),
     ];
   });
-  const callees = req.hasTree ? `\n\n${prose("reconcile-tree", { tree: TREE })}` : "";
-  return block("reconcile", { readings: readings.join("\n"), callees });
+  const callees = hasTree ? `\n\n${prose("reconcile-tree", { tree: TREE })}` : "";
+  return block("reconcile", { readings: readings.join("\n"), callees }).join("\n");
+}
+
+function reconcileStep(req: Request): string[] {
+  const text = formatReconcile(req.scouts, req.hasTree);
+  return text === "" ? [] : [text];
 }
 
 function contractRules(req: Request): string[] {
