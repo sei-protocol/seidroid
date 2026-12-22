@@ -313,7 +313,7 @@ export async function send(url: string, route: "/publish" | "/reply", body: unkn
 const git = (dir: string, ...args: string[]): string => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
 
 /** lay writes what the prompts name into work: the diff, the base-commit standards and agent guides, and the pull request's intent. */
-function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: string; diffLines: number; fileLines: number; hasStandards: boolean; base: string } {
+export function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: string; diffLines: number; fileLines: number; hasStandards: boolean; base: string } {
   const tree = path.join(work, TREE);
   const base = git(tree, "merge-base", pull.base.sha, pull.head.sha).trim();
   const diff = git(tree, "diff", "--no-ext-diff", `${base}..${pull.head.sha}`);
