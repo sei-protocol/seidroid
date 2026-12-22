@@ -8,7 +8,123 @@ on:
 permissions: {}
 
 jobs:
+  warm-gocache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .seidroid
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select bg-go-check commit
+        working-directory: .seidroid
+        run: git checkout -q 2edbd56
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: .seidroid/package-lock.json
+      - run: npm ci --ignore-scripts --omit=dev
+        working-directory: .seidroid
+      - name: Checkout sei-chain base
+        run: |
+          mkdir -p review/tree
+          git -C review/tree init -q
+          git -C review/tree remote add origin https://github.com/sei-protocol/sei-chain.git
+          git -C review/tree fetch -q --no-tags --depth 1 origin db5389a4484e17ba14e705c791004fc3b4203947
+          git -C review/tree checkout -q db5389a4484e17ba14e705c791004fc3b4203947
+      - name: Detect Go toolchain
+        id: go-config
+        env:
+          GO_TOOLCHAIN: auto
+          PREPARE: ''
+          PRIVATE: 'false'
+          CACHE_OS: ${{ runner.os }}
+          CACHE_ARCH: ${{ runner.arch }}
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-go-cache-ok
+        run: node .seidroid/src/job.ts go-config --work review --home "$RUNNER_TEMP/seidroid-go"
+      - name: Set up Go
+        id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go-config.outputs.version }}
+          cache: false
+      - name: Restore Go module cache
+        id: go-cache
+        continue-on-error: true
+        env:
+          PATH: ${{ steps.go-config.outputs.bin-dir }}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          SEIDROID_CACHE_RAW_PATHS: ~/mod
+          SEIDROID_CACHE_TREE: review/tree
+          SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-go
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-go-cache-ok
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-config.outputs.path }}
+          key: ${{ steps.go-config.outputs.key }}
+          restore-keys: ${{ steps.go-config.outputs.restore-keys }}
+      - name: Configure GOCACHE
+        id: cache-config
+        env:
+          CACHE_PATH: ~/.cache/go-build
+          CACHE_KEY: seidroid-gocache-eval-{os}-{arch}-{hash}-{head}
+          CACHE_RESTORE_KEYS: |
+            seidroid-gocache-eval-{os}-{arch}-{hash}-
+            seidroid-gocache-eval-{os}-{arch}-
+          CACHE_HASH_FILES: |
+            go.mod
+            go.sum
+          CACHE_OS: ${{ runner.os }}
+          CACHE_ARCH: ${{ runner.arch }}
+          CACHE_HEAD: db5389a4484e17ba14e705c791004fc3b4203947
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
+        run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
+      - name: Restore GOCACHE
+        id: cache
+        continue-on-error: true
+        env:
+          PATH: ${{ steps.cache-config.outputs.bin-dir }}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          SEIDROID_CACHE_RAW_PATHS: ~/.cache/go-build
+          SEIDROID_CACHE_TREE: review/tree
+          SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-home
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.cache-config.outputs.path }}
+          key: ${{ steps.cache-config.outputs.key }}
+          restore-keys: ${{ steps.cache-config.outputs.restore-keys }}
+      - name: Warm GOCACHE on base
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GOMODCACHE: ${{ steps.go-config.outputs.path }}
+          GOCACHE: ${{ runner.temp }}/seidroid-home/.cache/go-build
+        run: |
+          mkdir -p "$GOCACHE"
+          cd review/tree
+          go mod download
+          START=$(date +%s)
+          timeout 480 go vet ./... || true
+          END=$(date +%s)
+          echo "WARM_SECONDS=$((END - START))"
+          du -sh "$GOCACHE"
+      - name: Check GOCACHE before save
+        id: cache-save-check
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          CACHE_PATH: ~/.cache/go-build
+        run: node .seidroid/src/job.ts cache --check true --work review --home "$RUNNER_TEMP/seidroid-home"
+      - name: Save GOCACHE
+        if: steps.cache-save-check.outcome == 'success' && steps.cache-save-check.outputs.ok == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.cache-config.outputs.path }}
+          key: ${{ steps.cache-config.outputs.key }}
+
   eval:
+    needs: warm-gocache
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -19,6 +135,9 @@ jobs:
       matrix:
         case:
           - { pr: 5048, rep: 1, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
+          - { pr: 5048, rep: 2, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
+          - { pr: 5048, rep: 3, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
+          - { pr: 5048, rep: 4, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
           - { pr: 5092, rep: 1, base: "9e25bb4b63c2304831ff08406ecf564b045dc716", head: "a9d46f130c5578f1ecda5077c5872a2017913582", merge: false }
           - { pr: 5069, rep: 1, base: "5e502ce638f74e87b23085945ac048517d7a2f31", head: "83c1279ec30a7063c18b17203bcd10e67964f0a4", merge: false }
           - { pr: 5066, rep: 1, base: "126bffe2cb2862a9f0ad114fe052cd159c3f7e46", head: "c9b7357c4a47defc9bb7fe081ee098aa749795a0", merge: false }
@@ -34,11 +153,11 @@ jobs:
           path: .seidroid
           fetch-depth: 0
           persist-credentials: false
-      - name: Select PR 116 commit
+      - name: Select bg-go-check commit
         working-directory: .seidroid
         run: |
           BENCH_REF=$(git rev-parse HEAD)
-          git checkout -q 02bc1bf
+          git checkout -q 2edbd56
           git checkout -q "$BENCH_REF" -- eval/bench.ts
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -59,6 +178,44 @@ jobs:
           else
             git -C review/tree checkout -q ${{ matrix.case.head }}
           fi
+      - name: Configure GOCACHE
+        id: cache-config
+        continue-on-error: true
+        env:
+          CACHE_PATH: ~/.cache/go-build
+          CACHE_KEY: seidroid-gocache-eval-{os}-{arch}-{hash}-{head}
+          CACHE_RESTORE_KEYS: |
+            seidroid-gocache-eval-{os}-{arch}-{hash}-
+            seidroid-gocache-eval-{os}-{arch}-
+          CACHE_HASH_FILES: |
+            go.mod
+            go.sum
+          CACHE_OS: ${{ runner.os }}
+          CACHE_ARCH: ${{ runner.arch }}
+          CACHE_HEAD: ${{ matrix.case.base }}
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
+        run: node .seidroid/src/job.ts cache --work review --home "$RUNNER_TEMP/seidroid-home"
+      - name: Restore GOCACHE
+        id: cache
+        if: steps.cache-config.outcome == 'success' && steps.cache-config.outputs.path != ''
+        continue-on-error: true
+        env:
+          PATH: ${{ steps.cache-config.outputs.bin-dir }}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          SEIDROID_CACHE_RAW_PATHS: ~/.cache/go-build
+          SEIDROID_CACHE_TREE: review/tree
+          SEIDROID_CACHE_HOME: ${{ runner.temp }}/seidroid-home
+          SEIDROID_CACHE_MARKER: ${{ runner.temp }}/seidroid-cache-ok
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.cache-config.outputs.path }}
+          key: ${{ steps.cache-config.outputs.key }}
+          restore-keys: ${{ steps.cache-config.outputs.restore-keys }}
+      - name: Verify GOCACHE restore
+        if: steps.cache.outputs.cache-matched-key != ''
+        run: |
+          test -f "$RUNNER_TEMP/seidroid-cache-ok"
+          echo "GOCACHE_MATCHED=${{ steps.cache.outputs.cache-matched-key }}"
+          du -sh "$RUNNER_TEMP/seidroid-home/.cache/go-build" || true
       - name: Detect Go toolchain
         id: go-config
         continue-on-error: true
@@ -115,13 +272,13 @@ jobs:
           --home "$RUNNER_TEMP/seidroid-home"
           --go-modcache "$GO_MODCACHE"
           --go-version "$GO_VERSION"
-          --arm bg-go-check
+          --arm bg-go-check-gocache
           --rep ${{ matrix.case.rep }}
       - name: Upload eval results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: eval-bg-${{ matrix.case.pr }}-r${{ matrix.case.rep }}
+          name: eval-bg-gocache-${{ matrix.case.pr }}-r${{ matrix.case.rep }}
           path: |
             ${{ runner.temp }}/seidroid-out/inputs.json
             ${{ runner.temp }}/seidroid-out/phases.json
