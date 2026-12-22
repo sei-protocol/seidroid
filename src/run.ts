@@ -529,7 +529,7 @@ export function modelEnv(o: { role: Role; model: string; thinking: string; submi
 }
 
 /** run drives one pi conversation, through cli in place of pi when set, and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
-export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; goModCache?: string; scoutFile?: string; scoutDeadlineMs?: number; shellReadyFile?: string; transcript?: boolean; cli?: string; openAITokenUrl?: string; refreshMs?: number }): Promise<void> {
+export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; readyBudget?: { ready: Promise<unknown>; timeoutMs: number }; sessionDir?: string; home?: string; goModCache?: string; scoutFile?: string; scoutDeadlineMs?: number; shellReadyFile?: string; transcript?: boolean; cli?: string; openAITokenUrl?: string; refreshMs?: number }): Promise<void> {
   mkdirSync(o.outDir, { recursive: true });
   const submission = path.join(o.outDir, "submission.json");
   rmSync(submission, { force: true });
@@ -582,10 +582,29 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   }
   const transcript = transcriber(o.transcript ? path.join(recordDir, "transcript.jsonl") : undefined, held);
   const child = spawn(process.execPath, [o.cli ?? PI, ...piArgs(o.role, o.model, o.thinking, o.sessionDir, o.home !== undefined)], { env, stdio: ["pipe", "pipe", "inherit"] });
-  const timer = setTimeout(() => {
-    stats.error = `timed out after ${o.timeoutMs / 1000}s`;
-    child.kill("SIGTERM");
-  }, o.timeoutMs);
+  const runStarted = Date.now();
+  let deadline = runStarted + o.timeoutMs;
+  let readySettled = !o.readyBudget;
+  let done = false;
+  const arm = () =>
+    setTimeout(() => {
+      if (!readySettled) return;
+      stats.error = `timed out after ${(deadline - runStarted) / 1000}s`;
+      child.kill("SIGTERM");
+    }, Math.max(0, deadline - Date.now()));
+  let timer = arm();
+  if (o.readyBudget) {
+    const budget = o.readyBudget.timeoutMs;
+    const onReady = () => {
+      readySettled = true;
+      if (done) return;
+      const next = Date.now() + budget;
+      if (next > deadline) deadline = next;
+      clearTimeout(timer);
+      timer = arm();
+    };
+    o.readyBudget.ready.then(onReady, onReady);
+  }
   let pending = "";
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
     const records = (pending + chunk).split("\n");
@@ -598,6 +617,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   child.stdin.on("error", () => {});
   child.stdin.end(prompt);
   const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+  done = true;
   clearTimeout(timer);
   stopRefresh();
   openAI?.close();

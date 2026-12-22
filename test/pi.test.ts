@@ -458,7 +458,7 @@ test("two submit_review calls in one turn are both blocked until a new turn reco
   assert.equal(sub.summary, "reconciled-turn-2");
 });
 
-test("scout publishes fast scout reading plus cut-off note at deadline when another scout hangs", async () => {
+test("scout publishes fast scout reading plus cut-off note at deadline before a lingering scout exits", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "scout-cutoff-"));
   const out = path.join(dir, "out");
   mkdirSync(out);
@@ -472,12 +472,14 @@ if (model.includes("fast")) {
   writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ read: 1, findings: [{ file: "a.go", line: 10, severity: "high", detail: "fast bug" }] }));
   process.exit(0);
 }
-setTimeout(() => {}, 30_000);
+process.on("SIGTERM", () => {});
+setTimeout(() => process.exit(0), 700);
 `,
   );
   let readyReadings: Awaited<ReturnType<typeof scout>> | undefined;
+  let readyAt = 0;
   const started = Date.now();
-  const timeoutMs = 400;
+  const timeoutMs = 250;
   const finalReadings = await scout({
     models: [
       { model: "fake/fast", thinking: "high" },
@@ -491,16 +493,88 @@ setTimeout(() => {}, 30_000);
     timeoutMs,
     deadlineMs: started + timeoutMs,
     onReady: (r) => {
+      readyAt = Date.now();
       readyReadings = r;
     },
     transcript: false,
     cli,
   });
+  const settledAt = Date.now();
   assert.ok(readyReadings, "expected onReady to publish at cutoff");
+  assert.ok(readyAt < settledAt - 150, `expected onReady (${readyAt - started}ms) well before scout() settled (${settledAt - started}ms)`);
   assert.equal(readyReadings.length, 2);
   assert.equal(readyReadings[0]!.note, "");
   assert.equal(readyReadings[0]!.findings[0]!.detail, "fast bug");
   assert.match(readyReadings[1]!.note, /cut off for time/);
   assert.equal(finalReadings[0]!.findings[0]!.detail, "fast bug");
   assert.match(finalReadings[1]!.note, /cut off for time/);
+});
+
+test("scout cutoff timer catches a throwing onReady callback without crashing", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-cutoff-throw-"));
+  const out = path.join(dir, "out");
+  mkdirSync(out);
+  const cli = path.join(dir, "fake-scout.mjs");
+  writeFileSync(
+    cli,
+    `process.on("SIGTERM", () => {});
+setTimeout(() => process.exit(0), 400);
+`,
+  );
+  let called = 0;
+  const started = Date.now();
+  const readings = await scout({
+    models: [{ model: "fake/slow", thinking: "high" }],
+    request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4 },
+    work: dir,
+    out,
+    base: "a".repeat(40),
+    head: "b".repeat(40),
+    timeoutMs: 120,
+    deadlineMs: started + 120,
+    onReady: () => {
+      called++;
+      throw new Error("simulated publish failure");
+    },
+    transcript: false,
+    cli,
+  });
+  assert.equal(called, 1);
+  assert.equal(readings.length, 1);
+  assert.match(readings[0]!.note, /cut off for time/);
+});
+
+test("run extends deadline when readyBudget settles so shell setup does not eat review timeoutMs", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ready-budget-"));
+  const outDir = path.join(dir, "out");
+  const cli = path.join(dir, "fake-review.mjs");
+  writeFileSync(
+    cli,
+    `import { writeFileSync } from "node:fs";
+setTimeout(() => {
+  writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ decision: "approve", summary: "after shell ready", read: 1, findings: [] }));
+  process.exit(0);
+}, 320);
+`,
+  );
+  let releaseReady!: () => void;
+  const ready = new Promise<void>((r) => {
+    releaseReady = r;
+  });
+  setTimeout(releaseReady, 180);
+  await run({
+    role: "review",
+    request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4, hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] },
+    outDir,
+    model: "fake/m",
+    thinking: "high",
+    timeoutMs: 220,
+    readyBudget: { ready, timeoutMs: 250 },
+    cli,
+  });
+  const got = JSON.parse(readFileSync(path.join(outDir, "run.json"), "utf8"));
+  const sub = JSON.parse(readFileSync(path.join(outDir, "submission.json"), "utf8"));
+  assert.equal(got.submitted, true);
+  assert.equal(got.error, "");
+  assert.equal(sub.summary, "after shell ready");
 });

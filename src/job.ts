@@ -414,15 +414,17 @@ export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; wo
     o.onReady?.(readings);
   };
   const cutoffTimer = o.onReady
-    ? setTimeout(
-        () =>
+    ? setTimeout(() => {
+        try {
           publish(
             models.map(
               (_, i) => completed[i] ?? readingOf(crossCheck(i, models.length), `timed out after ${o.timeoutMs / 1000}s`),
             ),
-          ),
-        Math.max(0, cutoff - Date.now()),
-      )
+          );
+        } catch (e) {
+          console.log(`::warning::scout cutoff publish failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }, Math.max(0, cutoff - Date.now()))
     : undefined;
   cutoffTimer?.unref();
   try {
@@ -880,7 +882,15 @@ async function review(o: Record<string, string>): Promise<void> {
     phases.scoutStartMs = scoutStart - started;
     const publishScouts = (readings: ScoutReading[]) => {
       phases.scoutMs = Date.now() - scoutStart;
-      if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true) }));
+      if (!scoutFile) return;
+      try {
+        writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true) }));
+      } catch (e) {
+        console.log(`::warning::could not publish scout readings: ${e instanceof Error ? e.message : String(e)}`);
+        try {
+          if (!existsSync(scoutFile)) writeAtomic(scoutFile, JSON.stringify({ text: "" }));
+        } catch {}
+      }
     };
     scoutsPromise =
       scouts.length > 0
@@ -917,7 +927,8 @@ async function review(o: Record<string, string>): Promise<void> {
     t = Date.now();
     phases.reviewStartMs = t - started;
     const reviewTimeoutMs = timeoutMs + (scouts.length > 0 ? scoutMs + SCOUT_GRACE_MS : 0);
-    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs: reviewTimeoutMs, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, scoutDeadlineMs, shellReadyFile, transcript });
+    const readyBudget = shell.home !== undefined ? { ready: shell.ready, timeoutMs } : undefined;
+    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs: reviewTimeoutMs, readyBudget, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, scoutDeadlineMs, shellReadyFile, transcript });
     phases.reviewMs = Date.now() - t;
     const s = submitted(dir);
     outcome = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
