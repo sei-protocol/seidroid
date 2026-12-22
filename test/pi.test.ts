@@ -5,8 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { ergoPayload, MAX_OUTPUT } from "../plugin/extensions/ergo.ts";
 import { piArgs, run } from "../src/run.ts";
+import { DEEP_REVIEW } from "../src/scout.ts";
 
 const PI = path.join(import.meta.dirname, "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
 
@@ -353,4 +355,15 @@ test("concurrent scout readings steer an in-flight review before submit_review",
   assert.equal(model.bodies.length, 2);
   assert.match(JSON.stringify(model.bodies[1]!.messages), /SCOUT_STEER_FINDING: check line 99/);
   assert.equal(sub.summary, "steered");
+});
+
+test("review model anthropic/claude-opus-5-5 and DEEP_REVIEW.model have >= 1M contextWindow", async () => {
+  const runtime = await ModelRuntime.create();
+  const registry = new ModelRegistry(runtime);
+  for (const spec of new Set(["anthropic/claude-opus-5-5", DEEP_REVIEW.model])) {
+    const [provider, id] = spec.split("/", 2);
+    const model = registry.find(provider!, id!);
+    assert.ok(model, `expected ${spec} in pi model registry`);
+    assert.ok(model.contextWindow >= 1_000_000, `expected ${spec} contextWindow >= 1_000_000, got ${model.contextWindow}`);
+  }
 });
