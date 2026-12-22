@@ -198,8 +198,9 @@ test("deep reviews keep exhaustive shell guidance while standard reviews discour
   assert.match(deep, /Run\s+targeted package builds or tests/);
 });
 
-test("read step asks for parallel pr.diff and intent.md reads and only base-branch standards are inlined", () => {
-  const p = reviewPrompt(req({ hasStandards: true, inlineStandards: "base rules" }));
+test("read step asks for parallel pr.diff and intent.md reads using fileLines and only base-branch standards are inlined", () => {
+  const p = reviewPrompt(req({ diffLines: 10, fileLines: 42, hasStandards: true, inlineStandards: "base rules" }));
+  assert.match(p, /pr\.diff in your working directory, 42 lines/);
   assert.match(p, /parallel `read` calls for\s+all parts of pr\.diff and intent\.md together in your first turn/);
   assert.match(p, /<<<BEGIN_STANDARDS>>>\nbase rules\n<<<END_STANDARDS>>>/);
 });

@@ -144,6 +144,11 @@ export default function seidroid(pi: ExtensionAPI): void {
   const scoutDeadlineMs = Number.isFinite(rawScoutDeadline) ? rawScoutDeadline : undefined;
   let scoutDelivered = !scoutFile;
   let scoutInjected = !scoutFile;
+  let turn = 0;
+  let scoutBlockedTurn = -1;
+  pi.on("turn_start", () => {
+    turn++;
+  });
   let scoutTimer: ReturnType<typeof setInterval> | undefined;
   const stopScoutTimer = () => {
     if (scoutTimer) {
@@ -265,6 +270,7 @@ export default function seidroid(pi: ExtensionAPI): void {
           if (waitResult === "ready") {
             const scoutText = readScoutText(scoutFile);
             if (scoutText !== "") {
+              scoutBlockedTurn = turn;
               return {
                 content: [{ type: "text", text: `Hold on — the independent cross-checks just finished. Reconcile their findings below before calling ${tool.name} again:\n\n${scoutText}` }],
                 details: {},
@@ -277,6 +283,12 @@ export default function seidroid(pi: ExtensionAPI): void {
             details: {},
           };
         }
+      }
+      if (scoutFile && scoutBlockedTurn >= turn) {
+        return {
+          content: [{ type: "text", text: `Hold on — reconcile the cross-check findings in a new turn before calling ${tool.name} again.` }],
+          details: {},
+        };
       }
       stopScoutTimer();
       writeFileSync(out, JSON.stringify(kind === "scout" ? { ...(params as object), read: seen.size } : params));

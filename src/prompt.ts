@@ -36,6 +36,8 @@ export interface Request {
   repo: string;
   pr: number;
   diffLines: number;
+  /** fileLines is how many lines DIFF has, for batching parallel read calls. */
+  fileLines?: number;
   hasTree: boolean;
   hasStandards: boolean;
   /** hasShell is set when the review has a sandboxed bash to build and test the tree with. */
@@ -76,7 +78,7 @@ function readStep(req: Request): string[] {
   const go = req.hasShell && req.goVersion ? `\n\n${prose(goPrompt, { goVersion: req.goVersion })}` : "";
   const shell = req.hasTree && req.hasShell ? `\n\n${prose(shellPrompt, { tree: TREE, seconds: COMMAND_SECONDS })}${go}` : "";
   const tree = req.hasTree ? prose("tree", { tree: TREE }) + shell : prose("no-tree");
-  return block("read", { diff: DIFF, intent: INTENT, lines: req.diffLines, tree });
+  return block("read", { diff: DIFF, intent: INTENT, lines: req.fileLines ?? req.diffLines, tree });
 }
 
 function repoContextStep(req: Request): string[] {

@@ -393,7 +393,9 @@ export const readAll = (got: ScoutSubmission | string, asked: number): got is Sc
  * A model this job has no credential for is left out, with a notice, as if it were not listed.
  * A scout still reading after timeoutMs is stopped, with a notice, and the others' readings go on.
  */
-export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; work: string; out: string; sessionDir?: string; base: string; head: string; timeoutMs: number; transcript: boolean; cli?: string }): Promise<ScoutReading[]> {
+const SCOUT_GRACE_MS = 15_000;
+
+export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; work: string; out: string; sessionDir?: string; base: string; head: string; timeoutMs: number; deadlineMs?: number; onReady?: (readings: ScoutReading[]) => void; transcript: boolean; cli?: string }): Promise<ScoutReading[]> {
   const models = o.models.filter(({ model }) => {
     const missing = unavailable(model);
     if (missing) console.log(`::notice::scout ${model} is skipped: ${missing}`);
@@ -403,25 +405,55 @@ export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; wo
   const diff = last && changesSince(path.join(o.work, TREE), last, o.base, o.head);
   const plan = last ? scoutPlan(diff, last.base === o.base, o.request.diffLines) : "whole";
   if (plan === "since") writeFileSync(path.join(o.work, SINCE), diff!);
-  const runs = await Promise.all(
-    models.map(async ({ model, thinking }, i): Promise<{ got: ScoutSubmission | string; asked: number }> => {
-      const earlier = plan === "whole" ? undefined : last!.readings[`${model}:${thinking}`];
-      if (earlier && plan === "keep") return { got: earlier, asked: earlier.read };
-      const sinceLines = earlier && carriesOn(earlier.findings) ? Math.max(1, changedLines(diff!)) : undefined;
-      const request = sinceLines === undefined ? o.request : { ...o.request, since: { lines: sinceLines, fileLines: lineCount(diff!), findings: earlier!.findings } };
-      const dir = path.join(o.out, `scout-${i}`);
-      await run({ role: "scout", request, outDir: dir, model, thinking, timeoutMs: o.timeoutMs, transcript: o.transcript, cli: o.cli });
-      const got = (submitted(dir) as ScoutSubmission | undefined) ?? failed(dir);
-      if (typeof got === "string" && got.startsWith("timed out")) console.log(`::notice::scout ${model} is cut off after ${o.timeoutMs / 1000}s; the review goes on without it`);
-      return { got, asked: sinceLines ?? o.request.diffLines };
-    }),
-  );
-  if (o.sessionDir) {
-    const readings = Object.fromEntries(models.flatMap(({ model, thinking }, i) => (readAll(runs[i].got, runs[i].asked) ? [[`${model}:${thinking}`, runs[i].got]] : [])));
-    mkdirSync(o.sessionDir, { recursive: true });
-    writeFileSync(path.join(o.sessionDir, SCOUTED), JSON.stringify({ head: o.head, base: o.base, readings }));
+  const cutoff = o.deadlineMs ?? Date.now() + o.timeoutMs;
+  const completed: (ScoutReading | undefined)[] = models.map(() => undefined);
+  let published = false;
+  const publish = (readings: ScoutReading[]) => {
+    if (published) return;
+    published = true;
+    o.onReady?.(readings);
+  };
+  const cutoffTimer = o.onReady
+    ? setTimeout(
+        () =>
+          publish(
+            models.map(
+              (_, i) => completed[i] ?? readingOf(crossCheck(i, models.length), `timed out after ${o.timeoutMs / 1000}s`),
+            ),
+          ),
+        Math.max(0, cutoff - Date.now()),
+      )
+    : undefined;
+  cutoffTimer?.unref();
+  try {
+    const runs = await Promise.all(
+      models.map(async ({ model, thinking }, i): Promise<{ got: ScoutSubmission | string; asked: number }> => {
+        const earlier = plan === "whole" ? undefined : last!.readings[`${model}:${thinking}`];
+        if (earlier && plan === "keep") {
+          completed[i] = readingOf(crossCheck(i, models.length), earlier);
+          return { got: earlier, asked: earlier.read };
+        }
+        const sinceLines = earlier && carriesOn(earlier.findings) ? Math.max(1, changedLines(diff!)) : undefined;
+        const request = sinceLines === undefined ? o.request : { ...o.request, since: { lines: sinceLines, fileLines: lineCount(diff!), findings: earlier!.findings } };
+        const dir = path.join(o.out, `scout-${i}`);
+        await run({ role: "scout", request, outDir: dir, model, thinking, timeoutMs: o.deadlineMs !== undefined ? Math.max(1, cutoff - Date.now()) : o.timeoutMs, transcript: o.transcript, cli: o.cli });
+        const got = (submitted(dir) as ScoutSubmission | undefined) ?? failed(dir);
+        if (typeof got === "string" && got.startsWith("timed out")) console.log(`::notice::scout ${model} is cut off after ${o.timeoutMs / 1000}s; the review goes on without it`);
+        completed[i] = readingOf(crossCheck(i, models.length), got);
+        return { got, asked: sinceLines ?? o.request.diffLines };
+      }),
+    );
+    if (o.sessionDir) {
+      const readings = Object.fromEntries(models.flatMap(({ model, thinking }, i) => (readAll(runs[i].got, runs[i].asked) ? [[`${model}:${thinking}`, runs[i].got]] : [])));
+      mkdirSync(o.sessionDir, { recursive: true });
+      writeFileSync(path.join(o.sessionDir, SCOUTED), JSON.stringify({ head: o.head, base: o.base, readings }));
+    }
+    const finalReadings = models.map((_, i) => readingOf(crossCheck(i, models.length), runs[i].got));
+    publish(finalReadings);
+    return finalReadings;
+  } finally {
+    if (cutoffTimer) clearTimeout(cutoffTimer);
   }
-  return models.map((_, i) => readingOf(crossCheck(i, models.length), runs[i].got));
 }
 
 /** scoutTimeout is how long each scout may read: scout-timeout-minutes, never more than the review's timeoutMs, which it is when unset. */
@@ -843,20 +875,20 @@ async function review(o: Record<string, string>): Promise<void> {
     const scoutFile = scouts.length > 0 ? path.join(o.out, "scouts-ready.json") : undefined;
     if (scoutFile) rmSync(scoutFile, { force: true });
     const scoutStart = Date.now();
-    const scoutDeadlineMs = scouts.length > 0 ? scoutStart + scoutMs : undefined;
+    const scoutCutoff = scoutStart + scoutMs;
+    const scoutDeadlineMs = scouts.length > 0 ? scoutCutoff + SCOUT_GRACE_MS : undefined;
     phases.scoutStartMs = scoutStart - started;
+    const publishScouts = (readings: ScoutReading[]) => {
+      phases.scoutMs = Date.now() - scoutStart;
+      if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true) }));
+    };
     scoutsPromise =
       scouts.length > 0
-        ? scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines, hasStandards }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript })
-            .then((readings) => {
-              phases.scoutMs = Date.now() - scoutStart;
-              if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true) }));
-              return readings;
-            })
+        ? scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines, hasStandards }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, deadlineMs: scoutCutoff, onReady: publishScouts, transcript })
             .catch((e) => {
               phases.scoutMs = Date.now() - scoutStart;
               console.log(`::warning::scouts failed: ${e instanceof Error ? e.message : String(e)}`);
-              if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: "" }));
+              if (scoutFile && !existsSync(scoutFile)) writeAtomic(scoutFile, JSON.stringify({ text: "" }));
               return [] as ScoutReading[];
             })
         : Promise.resolve([] as ScoutReading[]);
@@ -867,6 +899,7 @@ async function review(o: Record<string, string>): Promise<void> {
       repo: `${owner}/${repo}`,
       pr,
       diffLines,
+      fileLines,
       hasTree: true,
       hasStandards,
       hasShell: shell.home !== undefined,
@@ -883,7 +916,7 @@ async function review(o: Record<string, string>): Promise<void> {
     const dir = path.join(o.out, "review");
     t = Date.now();
     phases.reviewStartMs = t - started;
-    const reviewTimeoutMs = timeoutMs + (scouts.length > 0 ? scoutMs : 0);
+    const reviewTimeoutMs = timeoutMs + (scouts.length > 0 ? scoutMs + SCOUT_GRACE_MS : 0);
     await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs: reviewTimeoutMs, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, scoutDeadlineMs, shellReadyFile, transcript });
     phases.reviewMs = Date.now() - t;
     const s = submitted(dir);
