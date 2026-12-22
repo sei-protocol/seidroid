@@ -463,6 +463,7 @@ jobs:
           name: seidroid-runs-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/seidroid-out/inputs.json
+            ${{ runner.temp }}/seidroid-out/phases.json
             ${{ runner.temp }}/seidroid-out/shell.json
             ${{ runner.temp }}/seidroid-out/**/run.json
             ${{ runner.temp }}/seidroid-out/**/record/*

@@ -51,6 +51,25 @@ const AWS_AMBIENT_CREDENTIALS = [
 
 export type Role = "review" | "scout" | "reply";
 
+export interface TurnTiming {
+  turn: number;
+  modelMs: number;
+  toolMs: number;
+  toolCalls: number;
+  tools: string[];
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface CommandStat {
+  id: string;
+  command: string;
+  failed?: boolean;
+  durationMs?: number;
+}
+
 export interface Stats {
   turns: number;
   input: number;
@@ -59,17 +78,43 @@ export interface Stats {
   cacheWrite: number;
   cost: number;
   error: string;
-  /** commands are the shell commands the model ran, in order, with whether each failed. */
-  commands: { id: string; command: string; failed?: boolean }[];
+  /** modelMs is cumulative wall time spent waiting for assistant messages across turns. */
+  modelMs: number;
+  /** toolMs is cumulative wall time spent executing tool calls across turns. */
+  toolMs: number;
+  /** commands are the shell commands the model ran, in order, with whether each failed and how long it took. */
+  commands: CommandStat[];
+  /** turnTimings records per-turn model latency, tool wall time, tool calls, and token usage. */
+  turnTimings: TurnTiming[];
 }
 
-export const emptyStats = (): Stats => ({ turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, error: "", commands: [] });
+export const emptyStats = (): Stats => ({ turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, error: "", modelMs: 0, toolMs: 0, commands: [], turnTimings: [] });
 
 const MAX_COMMANDS = 200;
 const MAX_COMMAND_CHARS = 1000;
+const MAX_TURN_TIMINGS = 200;
 
-/** tally folds one JSONL event from pi into stats, counting each finished assistant message once and noting each shell command. */
-export function tally(stats: Stats, record: string): void {
+interface TurnTracker {
+  turnStart?: number;
+  msgStart?: number;
+  activeTools: number;
+  toolSpanStart?: number;
+  currentTurn?: TurnTiming;
+}
+
+const trackers = new WeakMap<Stats, TurnTracker>();
+
+function trackerFor(stats: Stats): TurnTracker {
+  let t = trackers.get(stats);
+  if (!t) {
+    t = { activeTools: 0 };
+    trackers.set(stats, t);
+  }
+  return t;
+}
+
+/** tally folds one JSONL event from pi into stats, counting each finished assistant message once and noting each shell command and per-turn timing. */
+export function tally(stats: Stats, record: string, now = Date.now()): void {
   let event: {
     type?: string;
     toolCallId?: string;
@@ -87,14 +132,48 @@ export function tally(stats: Stats, record: string): void {
   } catch {
     return;
   }
-  if (event.toolName === "bash" && event.type === "tool_execution_start" && stats.commands.length < MAX_COMMANDS) {
-    stats.commands.push({ id: String(event.toolCallId), command: String(event.args?.command ?? "").slice(0, MAX_COMMAND_CHARS) });
+  const tr = trackerFor(stats);
+  if (event.type === "turn_start") {
+    tr.turnStart = now;
+    tr.msgStart = undefined;
+    tr.activeTools = 0;
+    tr.toolSpanStart = undefined;
+    tr.currentTurn = undefined;
   }
-  if (event.toolName === "bash" && event.type === "tool_execution_end") {
-    const i = stats.commands.findIndex((c) => c.id === String(event.toolCallId));
-    // pi reports no duration for a call it refused before running it.
-    if (i >= 0 && event.durationMs === undefined) stats.commands.splice(i, 1);
-    else if (i >= 0) stats.commands[i]!.failed = event.isError === true;
+  if (event.type === "message_start" && event.message?.role === "assistant") {
+    tr.msgStart = now;
+    if (tr.turnStart === undefined) tr.turnStart = now;
+  }
+  if (event.type === "tool_execution_start") {
+    if (event.toolName === "bash" && stats.commands.length < MAX_COMMANDS) {
+      stats.commands.push({ id: String(event.toolCallId), command: String(event.args?.command ?? "").slice(0, MAX_COMMAND_CHARS) });
+    }
+    if (tr.currentTurn) {
+      tr.currentTurn.toolCalls++;
+      if (event.toolName) tr.currentTurn.tools.push(event.toolName);
+    }
+    if (tr.activeTools === 0) tr.toolSpanStart = now;
+    tr.activeTools++;
+  }
+  if (event.type === "tool_execution_end") {
+    if (event.toolName === "bash") {
+      const i = stats.commands.findIndex((c) => c.id === String(event.toolCallId));
+      // pi reports no duration for a call it refused before running it.
+      if (i >= 0 && event.durationMs === undefined) stats.commands.splice(i, 1);
+      else if (i >= 0) {
+        stats.commands[i]!.failed = event.isError === true;
+        stats.commands[i]!.durationMs = event.durationMs;
+      }
+    }
+    if (tr.activeTools > 0) {
+      tr.activeTools--;
+      if (tr.activeTools === 0 && tr.toolSpanStart !== undefined) {
+        const span = Math.max(0, now - tr.toolSpanStart);
+        if (tr.currentTurn) tr.currentTurn.toolMs += span;
+        stats.toolMs += span;
+        tr.toolSpanStart = undefined;
+      }
+    }
   }
   // pi retries a failed request itself; its error stands only if the retries fail or are cancelled.
   if (event.type === "auto_retry_start" && event.errorMessage === stats.error) stats.error = "";
@@ -102,11 +181,23 @@ export function tally(stats: Stats, record: string): void {
   const m = event.message;
   if (event.type !== "message_end" || m?.role !== "assistant") return;
   stats.turns++;
-  stats.input += m.usage?.input ?? 0;
-  stats.output += m.usage?.output ?? 0;
-  stats.cacheRead += m.usage?.cacheRead ?? 0;
-  stats.cacheWrite += m.usage?.cacheWrite ?? 0;
+  const input = m.usage?.input ?? 0;
+  const output = m.usage?.output ?? 0;
+  const cacheRead = m.usage?.cacheRead ?? 0;
+  const cacheWrite = m.usage?.cacheWrite ?? 0;
+  stats.input += input;
+  stats.output += output;
+  stats.cacheRead += cacheRead;
+  stats.cacheWrite += cacheWrite;
   stats.cost += m.usage?.cost?.total ?? 0;
+  const start = tr.msgStart ?? tr.turnStart;
+  const modelMs = start !== undefined ? Math.max(0, now - start) : 0;
+  stats.modelMs += modelMs;
+  const turnTiming: TurnTiming = { turn: stats.turns, modelMs, toolMs: 0, toolCalls: 0, tools: [], input, output, cacheRead, cacheWrite };
+  tr.currentTurn = turnTiming;
+  if (stats.turnTimings.length < MAX_TURN_TIMINGS) stats.turnTimings.push(turnTiming);
+  tr.msgStart = undefined;
+  tr.turnStart = undefined;
   // "Unknown error" is how pi announces the retry of an error that has no message.
   if (m.stopReason === "error" || m.stopReason === "aborted") stats.error = m.errorMessage || (m.stopReason === "error" ? "Unknown error" : m.stopReason);
   else if (isTokenExpiredError(stats.error)) stats.error = "";
@@ -444,7 +535,12 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   const record = (exitCode: number | null, submitted: boolean) => {
     const meta = { role: o.role, model: o.model, thinking: o.thinking, submitted, exitCode, durationMs: Date.now() - started, promptSha256: sha256(prompt) };
     const { error, commands, ...counts } = stats;
-    const summary = { ...meta, ...counts, error: error && scanSecrets(error, held) ? "its error carried a credential, so it was withheld" : error, commands: commands.map((c) => (c.failed ? { failed: true } : {})) };
+    const summary = {
+      ...meta,
+      ...counts,
+      error: error && scanSecrets(error, held) ? "its error carried a credential, so it was withheld" : error,
+      commands: commands.map((c) => ({ ...(c.failed ? { failed: true } : {}), ...(c.durationMs !== undefined ? { durationMs: c.durationMs } : {}) })),
+    };
     const note = scanSecrets(JSON.stringify(summary), held) ? {} : summary;
     writeFileSync(path.join(o.outDir, "run.json"), keep(JSON.stringify({ ...meta, ...stats }), held, note));
   };

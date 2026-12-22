@@ -775,18 +775,28 @@ async function review(o: Record<string, string>): Promise<void> {
   const [owner, repo] = process.env.GITHUB_REPOSITORY!.split("/");
   const gh = client(process.env.GITHUB_TOKEN!);
   const started = Date.now();
+  const phases: Record<string, number> = { startedAt: started };
+  const writePhases = () => {
+    phases.totalMs = Date.now() - started;
+    mkdirSync(o.out, { recursive: true });
+    writeFileSync(path.join(o.out, "phases.json"), JSON.stringify(phases));
+  };
   const pr = Number(o.pr);
   const skipped = (reason: string) => {
     console.log(`::notice::skipping review: ${reason}`);
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, "conclusion=skipped\n");
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `seidroid: skipped (${reason})\n`);
   };
+  let t = Date.now();
   const pull = await pullAt(gh, `/repos/${owner}/${repo}`, pr, o.head);
+  phases.pullAtMs = Date.now() - t;
   if (pull.state !== "open") return skipped(`pull request ${pr} is ${pull.state}`);
   const work = path.resolve(o.work);
   const guidelines = guidelinesPath(o["guidelines-file"]);
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
+  t = Date.now();
   const { diff, diffLines, fileLines, hasStandards, base } = lay(work, pull, guidelines);
+  phases.layMs = Date.now() - t;
   recordInputs(o.out, work, pull);
   const tier: Tier = o.tier === "deep" ? "deep" : "standard";
   const timeoutMs = Number(o["timeout-seconds"]) * 1000;
@@ -802,7 +812,9 @@ async function review(o: Record<string, string>): Promise<void> {
   const ticket = readTicket(o);
   const sessionDir = o["session-dir"] || undefined;
   const of = { pr, comment: Number(o.comment) || 0, shadow: o.shadow !== "false", ...(ticket ? { ticket } : {}) };
+  t = Date.now();
   const session = sessionDir ? await loadSession(o.service, of, sessionDir) : "off";
+  phases.sessionLoadMs = Date.now() - t;
   const includeNits = pull.labels.some((l: { name: string }) => l.name === o["nitpick-label"]);
   let outcome: unknown;
   // The session is kept even when the review fails, so readings already made carry on.
@@ -811,23 +823,41 @@ async function review(o: Record<string, string>): Promise<void> {
       console.log(`::warning::could not check GitHub Actions pins: ${e instanceof Error ? e.message : String(e)}`);
       return { pins: [], omitted: 0 };
     });
+    t = Date.now();
+    phases.scoutStartMs = t - started;
     const readings = await scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines, hasStandards }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript });
+    phases.scoutMs = Date.now() - t;
+    t = Date.now();
     const actionPins = await pinsCheck;
+    phases.pinsWaitMs = Date.now() - t;
+    t = Date.now();
     await shell.ready;
+    phases.shellReadyWaitMs = Date.now() - t;
+    t = Date.now();
     const threads = await earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
+    phases.threadsMs = Date.now() - t;
     const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, goVersion: shell.goReady && o["go-version"] ? o["go-version"] : undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, actionPins, scouts: readings, threads };
     const dir = path.join(o.out, "review");
+    t = Date.now();
+    phases.reviewStartMs = t - started;
     await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs, sessionDir, home: shell.home, goModCache: shell.goModCache, transcript });
+    phases.reviewMs = Date.now() - t;
     const s = submitted(dir);
     outcome = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
     if (scanSecrets(JSON.stringify(outcome), held())) outcome = { failure: "the review's answer carried a credential, so it was withheld" };
   } finally {
     shell.stop();
     await shell.ready;
+    t = Date.now();
     if (sessionDir && session !== "off") await saveSession(o.service, of, sessionDir);
+    phases.sessionSaveMs = Date.now() - t;
+    writePhases();
   }
   const deepCapped = tier === "standard" && o["deep-capped"] === "true";
+  t = Date.now();
   const report = await send(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier, ...(deepCapped ? { deepCapped: true } : {}), ...(ticket ? { ticket } : {}) });
+  phases.publishMs = Date.now() - t;
+  writePhases();
   if (report === undefined) return skipped(`pull request ${pr} closed before publishing`);
   console.log(JSON.stringify(report));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `conclusion=${report.conclusion}\n`);

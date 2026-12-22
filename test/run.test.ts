@@ -10,20 +10,30 @@ import { scoutPrompt } from "../src/scout.ts";
 test("tally sums usage over finished assistant messages", () => {
   const s = emptyStats();
   const usage = { input: 10, output: 2, cacheRead: 5, cacheWrite: 1, cost: { total: 0.5 } };
-  tally(s, JSON.stringify({ type: "message_update", message: { role: "assistant", usage } }));
-  tally(s, JSON.stringify({ type: "message_end", message: { role: "user" } }));
-  tally(s, JSON.stringify({ type: "message_end", message: { role: "assistant", usage, stopReason: "toolUse" } }));
-  tally(s, JSON.stringify({ type: "message_end", message: { role: "assistant", usage, stopReason: "error", errorMessage: "529" } }));
-  tally(s, JSON.stringify({ type: "tool_execution_start", toolCallId: "a", toolName: "bash", args: { command: "go test ./..." } }));
-  tally(s, JSON.stringify({ type: "tool_execution_start", toolCallId: "b", toolName: "read", args: { path: "pr.diff" } }));
-  tally(s, JSON.stringify({ type: "tool_execution_end", toolCallId: "a", toolName: "bash", isError: true, durationMs: 40 }));
-  tally(s, JSON.stringify({ type: "tool_execution_start", toolCallId: "d", toolName: "bash", args: {} }));
-  tally(s, JSON.stringify({ type: "tool_execution_end", toolCallId: "d", toolName: "bash", isError: true }));
-  tally(s, JSON.stringify({ type: "tool_execution_start", toolCallId: "c", toolName: "bash", args: { command: "ls" } }));
-  tally(s, "not json");
+  tally(s, JSON.stringify({ type: "turn_start", turnIndex: 0 }), 1000);
+  tally(s, JSON.stringify({ type: "message_start", message: { role: "assistant" } }), 1010);
+  tally(s, JSON.stringify({ type: "message_update", message: { role: "assistant", usage } }), 1050);
+  tally(s, JSON.stringify({ type: "message_end", message: { role: "user" } }), 1060);
+  tally(s, JSON.stringify({ type: "message_end", message: { role: "assistant", usage, stopReason: "toolUse" } }), 1510);
+  tally(s, JSON.stringify({ type: "tool_execution_start", toolCallId: "a", toolName: "bash", args: { command: "go test ./..." } }), 1520);
+  tally(s, JSON.stringify({ type: "tool_execution_start", toolCallId: "b", toolName: "read", args: { path: "pr.diff" } }), 1525);
+  tally(s, JSON.stringify({ type: "tool_execution_end", toolCallId: "b", toolName: "read", isError: false, durationMs: 5 }), 1530);
+  tally(s, JSON.stringify({ type: "tool_execution_end", toolCallId: "a", toolName: "bash", isError: true, durationMs: 40 }), 1560);
+  tally(s, JSON.stringify({ type: "turn_start", turnIndex: 1 }), 1600);
+  tally(s, JSON.stringify({ type: "message_end", message: { role: "assistant", usage, stopReason: "error", errorMessage: "529" } }), 1800);
+  tally(s, JSON.stringify({ type: "tool_execution_start", toolCallId: "d", toolName: "bash", args: {} }), 1810);
+  tally(s, JSON.stringify({ type: "tool_execution_end", toolCallId: "d", toolName: "bash", isError: true }), 1815);
+  tally(s, JSON.stringify({ type: "tool_execution_start", toolCallId: "c", toolName: "bash", args: { command: "ls" } }), 1820);
+  tally(s, "not json", 1830);
   assert.deepEqual(s, {
     turns: 2, input: 20, output: 4, cacheRead: 10, cacheWrite: 2, cost: 1, error: "529",
-    commands: [{ id: "a", command: "go test ./...", failed: true }, { id: "c", command: "ls" }],
+    modelMs: 700,
+    toolMs: 45,
+    commands: [{ id: "a", command: "go test ./...", failed: true, durationMs: 40 }, { id: "c", command: "ls" }],
+    turnTimings: [
+      { turn: 1, modelMs: 500, toolMs: 40, toolCalls: 2, tools: ["bash", "read"], input: 10, output: 2, cacheRead: 5, cacheWrite: 1 },
+      { turn: 2, modelMs: 200, toolMs: 5, toolCalls: 2, tools: ["bash", "bash"], input: 10, output: 2, cacheRead: 5, cacheWrite: 1 },
+    ],
   });
 });
 
@@ -365,7 +375,7 @@ for (const l of lines) process.stdout.write(JSON.stringify(l) + "\\n");
   const cmdJson = JSON.parse(cmdRaw);
   assert.equal(cmdJson.withheld, "github token");
   assert.equal(cmdJson.turns, 1);
-  assert.deepEqual(cmdJson.commands, [{}]);
+  assert.deepEqual(cmdJson.commands, [{ durationMs: 5 }]);
 
   const outBoth = path.join(dir, "out-both");
   await withEnv({ FAKE_EVENTS: JSON.stringify([
@@ -376,7 +386,7 @@ for (const l of lines) process.stdout.write(JSON.stringify(l) + "\\n");
   const bothJson = JSON.parse(readFileSync(path.join(outBoth, "run.json"), "utf8"));
   assert.equal(bothJson.withheld, "github token");
   assert.equal(bothJson.error, "model overloaded");
-  assert.deepEqual(bothJson.commands, [{ failed: true }]);
+  assert.deepEqual(bothJson.commands, [{ failed: true, durationMs: 5 }]);
 
   const outErr = path.join(dir, "out-err");
   await withEnv({
