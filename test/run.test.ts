@@ -27,11 +27,11 @@ test("tally sums usage over finished assistant messages", () => {
   tally(s, "not json", 1830);
   assert.deepEqual(s, {
     turns: 2, input: 20, output: 4, cacheRead: 10, cacheWrite: 2, cost: 1, error: "529",
-    modelMs: 700,
+    modelMs: 710,
     toolMs: 45,
     commands: [{ id: "a", command: "go test ./...", failed: true, durationMs: 40 }, { id: "c", command: "ls" }],
     turnTimings: [
-      { turn: 1, modelMs: 500, toolMs: 40, toolCalls: 2, tools: ["bash", "read"], input: 10, output: 2, cacheRead: 5, cacheWrite: 1 },
+      { turn: 1, modelMs: 510, toolMs: 40, toolCalls: 2, tools: ["bash", "read"], input: 10, output: 2, cacheRead: 5, cacheWrite: 1 },
       { turn: 2, modelMs: 200, toolMs: 5, toolCalls: 2, tools: ["bash", "bash"], input: 10, output: 2, cacheRead: 5, cacheWrite: 1 },
     ],
   });

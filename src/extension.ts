@@ -78,12 +78,14 @@ function requestTokenRefresh(socketPath: string): Promise<boolean> {
   });
 }
 
-async function waitForFile(filePath: string, signal?: AbortSignal): Promise<boolean> {
+async function waitForFile(filePath: string, signal?: AbortSignal, deadlineMs?: number): Promise<"ready" | "aborted" | "timeout"> {
   while (!existsSync(filePath)) {
-    if (signal?.aborted) return false;
-    await new Promise((r) => setTimeout(r, 150));
+    if (signal?.aborted) return "aborted";
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) return "timeout";
+    const wait = deadlineMs !== undefined ? Math.min(150, Math.max(1, deadlineMs - Date.now())) : 150;
+    await new Promise((r) => setTimeout(r, wait));
   }
-  return true;
+  return "ready";
 }
 
 function readScoutText(filePath: string): string {
@@ -138,6 +140,8 @@ export default function seidroid(pi: ExtensionAPI): void {
   const shellReadyFile = process.env.SEIDROID_SHELL_READY_FILE;
   let shellGoReady = !shellReadyFile;
   const scoutFile = kind === "review" ? process.env.SEIDROID_SCOUT_FILE : undefined;
+  const rawScoutDeadline = kind === "review" ? Number(process.env.SEIDROID_SCOUT_DEADLINE_MS) : Number.NaN;
+  const scoutDeadlineMs = Number.isFinite(rawScoutDeadline) ? rawScoutDeadline : undefined;
   let scoutDelivered = !scoutFile;
   let scoutInjected = !scoutFile;
   let scoutTimer: ReturnType<typeof setInterval> | undefined;
@@ -253,16 +257,19 @@ export default function seidroid(pi: ExtensionAPI): void {
         if (!scoutDelivered) {
           scoutDelivered = true;
           stopScoutTimer();
-          if (!(await waitForFile(scoutFile, signal))) {
+          const waitResult = await waitForFile(scoutFile, signal, scoutDeadlineMs);
+          if (waitResult === "aborted") {
             return { content: [{ type: "text", text: "Aborted while waiting for cross-checks." }], details: {} };
           }
-          const scoutText = readScoutText(scoutFile);
           scoutInjected = true;
-          if (scoutText !== "") {
-            return {
-              content: [{ type: "text", text: `Hold on — the independent cross-checks just finished. Reconcile their findings below before calling ${tool.name} again:\n\n${scoutText}` }],
-              details: {},
-            };
+          if (waitResult === "ready") {
+            const scoutText = readScoutText(scoutFile);
+            if (scoutText !== "") {
+              return {
+                content: [{ type: "text", text: `Hold on — the independent cross-checks just finished. Reconcile their findings below before calling ${tool.name} again:\n\n${scoutText}` }],
+                details: {},
+              };
+            }
           }
         } else {
           return {

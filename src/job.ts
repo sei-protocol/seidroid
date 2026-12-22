@@ -12,7 +12,7 @@ import { goConfig, goEnv, hasCachedModules } from "./go.ts";
 import { changedPathsBetween, changedPathsStaged, loadStandards } from "./guides.ts";
 import type { PriorThread } from "./history.ts";
 import { verifyActionPins, type ActionPinReport } from "./pins.ts";
-import { DIFF, formatReconcile, INTENT, MAX_INLINE_DIFF, MAX_INLINE_INTENT, MAX_INLINE_STANDARDS, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
+import { DIFF, formatReconcile, INTENT, MAX_INLINE_STANDARDS, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
 import { MARKER } from "./render.ts";
 import { githubIdToken, hasSession, run, sha256, unavailable, writeAtomic } from "./run.ts";
 import { bwrapArgs, canSandbox, type Jail } from "./sandbox.ts";
@@ -796,7 +796,7 @@ async function review(o: Record<string, string>): Promise<void> {
   const guidelines = guidelinesPath(o["guidelines-file"]);
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
   t = Date.now();
-  const { diff, diffLines, fileLines, hasStandards, standards, intent, base } = lay(work, pull, guidelines);
+  const { diff, diffLines, fileLines, hasStandards, standards, base } = lay(work, pull, guidelines);
   phases.layMs = Date.now() - t;
   recordInputs(o.out, work, pull);
   const tier: Tier = o.tier === "deep" ? "deep" : "standard";
@@ -832,6 +832,7 @@ async function review(o: Record<string, string>): Promise<void> {
   phases.sessionLoadMs = Date.now() - t;
   const includeNits = pull.labels.some((l: { name: string }) => l.name === o["nitpick-label"]);
   let outcome: unknown;
+  let scoutsPromise: Promise<ScoutReading[]> = Promise.resolve([]);
   // The session is kept even when the review fails, so readings already made carry on.
   try {
     const pinsCheck = verifyActionPins(diff).catch((e): ActionPinReport => {
@@ -842,8 +843,9 @@ async function review(o: Record<string, string>): Promise<void> {
     const scoutFile = scouts.length > 0 ? path.join(o.out, "scouts-ready.json") : undefined;
     if (scoutFile) rmSync(scoutFile, { force: true });
     const scoutStart = Date.now();
+    const scoutDeadlineMs = scouts.length > 0 ? scoutStart + scoutMs : undefined;
     phases.scoutStartMs = scoutStart - started;
-    const scoutsPromise =
+    scoutsPromise =
       scouts.length > 0
         ? scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines, hasStandards }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript })
             .then((readings) => {
@@ -874,8 +876,6 @@ async function review(o: Record<string, string>): Promise<void> {
       extraInstructions: o["extra-instructions"] || undefined,
       ask: o.ask || undefined,
       actionPins,
-      inlineDiff: diff.length <= MAX_INLINE_DIFF ? diff : undefined,
-      inlineIntent: intent.length <= MAX_INLINE_INTENT ? intent : undefined,
       inlineStandards: hasStandards && standards.length <= MAX_INLINE_STANDARDS ? standards : undefined,
       scouts: [],
       threads,
@@ -883,13 +883,14 @@ async function review(o: Record<string, string>): Promise<void> {
     const dir = path.join(o.out, "review");
     t = Date.now();
     phases.reviewStartMs = t - started;
-    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, shellReadyFile, transcript });
+    const reviewTimeoutMs = timeoutMs + (scouts.length > 0 ? scoutMs : 0);
+    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs: reviewTimeoutMs, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, scoutDeadlineMs, shellReadyFile, transcript });
     phases.reviewMs = Date.now() - t;
-    await scoutsPromise;
     const s = submitted(dir);
     outcome = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
     if (scanSecrets(JSON.stringify(outcome), held())) outcome = { failure: "the review's answer carried a credential, so it was withheld" };
   } finally {
+    await scoutsPromise.catch(() => {});
     shell.stop();
     await shell.ready;
     t = Date.now();

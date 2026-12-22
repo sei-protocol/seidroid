@@ -190,7 +190,7 @@ export function tally(stats: Stats, record: string, now = Date.now()): void {
   stats.cacheRead += cacheRead;
   stats.cacheWrite += cacheWrite;
   stats.cost += m.usage?.cost?.total ?? 0;
-  const start = tr.msgStart ?? tr.turnStart;
+  const start = tr.turnStart ?? tr.msgStart;
   const modelMs = start !== undefined ? Math.max(0, now - start) : 0;
   stats.modelMs += modelMs;
   const turnTiming: TurnTiming = { turn: stats.turns, modelMs, toolMs: 0, toolCalls: 0, tools: [], input, output, cacheRead, cacheWrite };
@@ -514,11 +514,12 @@ export function writeAtomic(filePath: string, data: string): void {
 }
 
 /** modelEnv is the environment of a model's process: the runner's, less what it keeps to itself, plus the diff a scout's reading is counted on and an amazon-bedrock model's AWS federation. */
-export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string; goModCache?: string; diff?: string; scoutFile?: string; shellReadyFile?: string }): NodeJS.ProcessEnv {
+export function modelEnv(o: { role: Role; model: string; thinking: string; submission: string; home?: string; goModCache?: string; diff?: string; scoutFile?: string; scoutDeadlineMs?: number; shellReadyFile?: string }): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, SEIDROID_OUT: o.submission, SEIDROID_SUBMIT: o.role, SEIDROID_THINKING: o.thinking, ...(o.diff ? { SEIDROID_DIFF: o.diff } : {}), ...(o.home ? { SEIDROID_HOME: o.home, TMPDIR: o.home } : {}) };
-  for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV, "SEIDROID_OPENAI_TOKEN_FILE", "SEIDROID_OPENAI_REFRESH_SOCKET", "SEIDROID_GO_MODCACHE", "SEIDROID_SCOUT_FILE", "SEIDROID_SHELL_READY_FILE"]) delete env[k];
+  for (const k of [...WITHHELD_ENV, ...AWS_FEDERATION_ENV, "SEIDROID_OPENAI_TOKEN_FILE", "SEIDROID_OPENAI_REFRESH_SOCKET", "SEIDROID_GO_MODCACHE", "SEIDROID_SCOUT_FILE", "SEIDROID_SCOUT_DEADLINE_MS", "SEIDROID_SHELL_READY_FILE"]) delete env[k];
   if (o.goModCache) env.SEIDROID_GO_MODCACHE = o.goModCache;
   if (o.scoutFile) env.SEIDROID_SCOUT_FILE = o.scoutFile;
+  if (o.scoutDeadlineMs !== undefined) env.SEIDROID_SCOUT_DEADLINE_MS = String(o.scoutDeadlineMs);
   if (o.shellReadyFile) env.SEIDROID_SHELL_READY_FILE = o.shellReadyFile;
   if (!o.model.startsWith(BEDROCK)) return env;
   const bedrock = bedrockFederation();
@@ -528,7 +529,7 @@ export function modelEnv(o: { role: Role; model: string; thinking: string; submi
 }
 
 /** run drives one pi conversation, through cli in place of pi when set, and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
-export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; goModCache?: string; scoutFile?: string; shellReadyFile?: string; transcript?: boolean; cli?: string; openAITokenUrl?: string; refreshMs?: number }): Promise<void> {
+export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; sessionDir?: string; home?: string; goModCache?: string; scoutFile?: string; scoutDeadlineMs?: number; shellReadyFile?: string; transcript?: boolean; cli?: string; openAITokenUrl?: string; refreshMs?: number }): Promise<void> {
   mkdirSync(o.outDir, { recursive: true });
   const submission = path.join(o.outDir, "submission.json");
   rmSync(submission, { force: true });
@@ -559,7 +560,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   let openAI: OpenAIToken | undefined;
   try {
     const diff = o.role === "scout" ? ((o.request as ScoutRequest).since ? SINCE : DIFF) : undefined;
-    env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home, goModCache: o.goModCache, diff, scoutFile: o.scoutFile, shellReadyFile: o.shellReadyFile });
+    env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home, goModCache: o.goModCache, diff, scoutFile: o.scoutFile, scoutDeadlineMs: o.scoutDeadlineMs, shellReadyFile: o.shellReadyFile });
     if (o.model.startsWith(OPENAI)) {
       openAI = await startOpenAIToken(held, o.openAITokenUrl);
       if (openAI) {

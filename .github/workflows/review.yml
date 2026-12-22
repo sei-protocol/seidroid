@@ -305,7 +305,6 @@ jobs:
           ref: ${{ needs.guard.outputs.head }}
           path: review/tree
           fetch-depth: 0
-          fetch-tags: false
           persist-credentials: false
       - name: Resolve cache
         id: cache-config
@@ -522,7 +521,6 @@ jobs:
           ref: ${{ needs.guard.outputs.head }}
           path: review/tree
           fetch-depth: 0
-          fetch-tags: false
           persist-credentials: false
       - name: Resolve cache
         id: cache-config

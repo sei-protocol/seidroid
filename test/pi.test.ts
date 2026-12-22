@@ -357,6 +357,41 @@ test("concurrent scout readings steer an in-flight review before submit_review",
   assert.equal(sub.summary, "steered");
 });
 
+test("submit_review stops waiting and submits once scoutDeadlineMs elapses without scouts arriving", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-deadline-"));
+  const scoutFile = path.join(dir, "scouts-ready.json");
+  const model = await serve((_, __, res) => submitReview("submitted after scout deadline")(res));
+  const agent = path.join(dir, "agent");
+  mkdirSync(agent);
+  writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { fake: { baseUrl: model.base, api: "openai-completions", apiKey: "fake", models: [{ id: "m" }] } } }));
+  writeFileSync(path.join(dir, "pr.diff"), "@@ -1 +1,2 @@\n-a\n+b\n+c\n");
+  const saved = { ...process.env };
+  const cwd = process.cwd();
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.chdir(dir);
+  try {
+    await run({
+      role: "review",
+      request: { repo: "o/r", pr: 1, diffLines: 1, hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] },
+      outDir: path.join(dir, "out"),
+      model: "fake/m",
+      thinking: "high",
+      timeoutMs: 60_000,
+      scoutFile,
+      scoutDeadlineMs: Date.now() + 250,
+    });
+  } finally {
+    process.env = saved;
+    process.chdir(cwd);
+    model.close();
+  }
+  const got = JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8"));
+  const sub = JSON.parse(readFileSync(path.join(dir, "out", "submission.json"), "utf8"));
+  assert.equal(got.submitted, true);
+  assert.equal(model.bodies.length, 1);
+  assert.equal(sub.summary, "submitted after scout deadline");
+});
+
 test("review model anthropic/claude-opus-5-5 and DEEP_REVIEW.model have >= 1M contextWindow", async () => {
   const runtime = await ModelRuntime.create();
   const registry = new ModelRegistry(runtime);
