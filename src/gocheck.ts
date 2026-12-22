@@ -166,22 +166,19 @@ export async function runGoCheck(o: {
 
   const failures: string[] = [];
   for (const target of targets) {
+    const remaining = o.timeoutMs - (Date.now() - started);
+    if (remaining <= 0) {
+      return { outcome: "timed out", durationMs: Date.now() - started, message: failures.join("\n\n") };
+    }
+    if (o.signal?.aborted) {
+      return { outcome: "stopped", durationMs: Date.now() - started, message: "" };
+    }
     const cwd = target.modDir === "." ? o.tree : path.join(o.tree, target.modDir);
-    for (const subcmd of ["build", "vet"] as const) {
-      const remaining = o.timeoutMs - (Date.now() - started);
-      if (remaining <= 0) {
-        return { outcome: "timed out", durationMs: Date.now() - started, message: failures.join("\n\n") };
-      }
-      if (o.signal?.aborted) {
-        return { outcome: "stopped", durationMs: Date.now() - started, message: "" };
-      }
-      const res = await runSandboxedGo(jail, cwd, [subcmd, ...target.packages], remaining, o.signal);
-      if (res.stopped) return { outcome: "stopped", durationMs: Date.now() - started, message: "" };
-      if (res.timedOut) return { outcome: "timed out", durationMs: Date.now() - started, message: failures.join("\n\n") };
-      if (res.status !== 0) {
-        failures.push(formatFailure(`go ${subcmd} ${target.packages.join(" ")}`, target.modDir, res.status, res.output));
-        if (subcmd === "build") break;
-      }
+    const res = await runSandboxedGo(jail, cwd, ["vet", ...target.packages], remaining, o.signal);
+    if (res.stopped) return { outcome: "stopped", durationMs: Date.now() - started, message: "" };
+    if (res.timedOut) return { outcome: "timed out", durationMs: Date.now() - started, message: failures.join("\n\n") };
+    if (res.status !== 0) {
+      failures.push(formatFailure(`go vet ${target.packages.join(" ")}`, target.modDir, res.status, res.output));
     }
   }
 
