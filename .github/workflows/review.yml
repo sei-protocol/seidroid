@@ -41,7 +41,7 @@ jobs:
         working-directory: .seidroid
         run: |
           BENCH_REF=$(git rev-parse HEAD)
-          git checkout -q 04d0490
+          git checkout -q 2edbd56
           git checkout -q "$BENCH_REF" -- eval/bench.ts
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
