@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import path from "node:path";
 import { createBashToolDefinition, type AgentBeforeSettleEvent, type AgentBeforeSettleEventResult, type ExtensionAPI, type ReadToolDetails } from "@earendil-works/pi-coding-agent";
@@ -78,6 +78,23 @@ function requestTokenRefresh(socketPath: string): Promise<boolean> {
   });
 }
 
+async function waitForFile(filePath: string, signal?: AbortSignal): Promise<boolean> {
+  while (!existsSync(filePath)) {
+    if (signal?.aborted) return false;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return true;
+}
+
+function readScoutText(filePath: string): string {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { text?: unknown };
+    return typeof parsed.text === "string" ? parsed.text.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * The seidroid extension gives the model one way to answer, the submit tool named by
  * SEIDROID_SUBMIT, which writes its validated arguments to SEIDROID_OUT and ends the run.
@@ -109,8 +126,43 @@ export default function seidroid(pi: ExtensionAPI): void {
     });
   }
 
+  const shellReadyFile = process.env.SEIDROID_SHELL_READY_FILE;
+  const scoutFile = kind === "review" ? process.env.SEIDROID_SCOUT_FILE : undefined;
+  let scoutDelivered = !scoutFile;
+  let scoutInjected = !scoutFile;
+  let scoutTimer: ReturnType<typeof setInterval> | undefined;
+  const stopScoutTimer = () => {
+    if (scoutTimer) {
+      clearInterval(scoutTimer);
+      scoutTimer = undefined;
+    }
+  };
+  if (scoutFile) {
+    const tryDeliverScout = () => {
+      if (scoutDelivered || !existsSync(scoutFile)) return;
+      scoutDelivered = true;
+      stopScoutTimer();
+      const scoutText = readScoutText(scoutFile);
+      if (scoutText === "") {
+        scoutInjected = true;
+        return;
+      }
+      pi.sendMessage(
+        { customType: "seidroid_scout", content: scoutText, display: true },
+        { deliverAs: "steer", triggerTurn: true },
+      );
+    };
+    scoutTimer = setInterval(tryDeliverScout, 300);
+    scoutTimer.unref();
+    pi.on("message_end", (event) => {
+      const m = event.message as { role?: string; customType?: string };
+      if (m.role === "custom" && m.customType === "seidroid_scout") scoutInjected = true;
+    });
+  }
+
   pi.on("tool_call", async (event) => {
     if (event.toolName === "bash" && home) {
+      if (shellReadyFile && !existsSync(shellReadyFile)) await waitForFile(shellReadyFile);
       const input = event.input as { timeout?: number };
       input.timeout = commandTimeout(input.timeout);
       return undefined;
@@ -179,7 +231,30 @@ export default function seidroid(pi: ExtensionAPI): void {
     label: tool.name,
     description: tool.description,
     parameters: tool.parameters,
-    async execute(_id, params) {
+    async execute(_id, params, signal) {
+      if (scoutFile && !scoutInjected) {
+        if (!scoutDelivered) {
+          scoutDelivered = true;
+          stopScoutTimer();
+          if (!(await waitForFile(scoutFile, signal))) {
+            return { content: [{ type: "text", text: "Aborted while waiting for cross-checks." }], details: {} };
+          }
+          const scoutText = readScoutText(scoutFile);
+          scoutInjected = true;
+          if (scoutText !== "") {
+            return {
+              content: [{ type: "text", text: `Hold on — the independent cross-checks just finished. Reconcile their findings below before calling ${tool.name} again:\n\n${scoutText}` }],
+              details: {},
+            };
+          }
+        } else {
+          return {
+            content: [{ type: "text", text: `Hold on — the independent cross-checks just arrived. Reconcile their findings in the next message before calling ${tool.name} again.` }],
+            details: {},
+          };
+        }
+      }
+      stopScoutTimer();
       writeFileSync(out, JSON.stringify(kind === "scout" ? { ...(params as object), read: seen.size } : params));
       return { content: [{ type: "text", text: "Submitted." }], details: {}, terminate: true };
     },

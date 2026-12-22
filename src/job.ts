@@ -12,9 +12,9 @@ import { goConfig, goEnv, hasCachedModules } from "./go.ts";
 import { changedPathsBetween, changedPathsStaged, loadStandards } from "./guides.ts";
 import type { PriorThread } from "./history.ts";
 import { verifyActionPins, type ActionPinReport } from "./pins.ts";
-import { DIFF, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
+import { DIFF, formatReconcile, INTENT, MAX_INLINE_DIFF, MAX_INLINE_INTENT, MAX_INLINE_STANDARDS, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
 import { MARKER } from "./render.ts";
-import { githubIdToken, hasSession, run, sha256, unavailable } from "./run.ts";
+import { githubIdToken, hasSession, run, sha256, unavailable, writeAtomic } from "./run.ts";
 import { bwrapArgs, canSandbox, type Jail } from "./sandbox.ts";
 import { parseReplySubmission, QUESTION } from "./reply.ts";
 import { carriesOn, crossCheck, DEEP_REVIEW, readingOf, ScoutSubmission, scoutsFor, type ScoutModel, type ScoutRequest, type Tier } from "./scout.ts";
@@ -313,7 +313,7 @@ export async function send(url: string, route: "/publish" | "/reply", body: unkn
 const git = (dir: string, ...args: string[]): string => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
 
 /** lay writes what the prompts name into work: the diff, the base-commit standards and agent guides, and the pull request's intent. */
-function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: string; diffLines: number; fileLines: number; hasStandards: boolean; base: string } {
+export function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: string; diffLines: number; fileLines: number; hasStandards: boolean; standards: string; intent: string; base: string } {
   const tree = path.join(work, TREE);
   const base = git(tree, "merge-base", pull.base.sha, pull.head.sha).trim();
   const diff = git(tree, "diff", "--no-ext-diff", `${base}..${pull.head.sha}`);
@@ -321,8 +321,9 @@ function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: string;
   const standards = loadStandards(tree, pull.base.sha, changedPathsBetween(tree, base, pull.head.sha), guidelines);
   if (standards) writeFileSync(path.join(work, STANDARDS), standards);
   else rmSync(path.join(work, STANDARDS), { force: true });
-  writeFileSync(path.join(work, INTENT), `# ${pull.title}\n\n${pull.body ?? ""}\n`);
-  return { diff, diffLines: changedLines(diff), fileLines: lineCount(diff), hasStandards: standards !== "", base };
+  const intent = `# ${pull.title}\n\n${pull.body ?? ""}\n`;
+  writeFileSync(path.join(work, INTENT), intent);
+  return { diff, diffLines: changedLines(diff), fileLines: lineCount(diff), hasStandards: standards !== "", standards, intent, base };
 }
 
 /** SCOUTED is the file in a review session that records what each scout last read. */
@@ -795,7 +796,7 @@ async function review(o: Record<string, string>): Promise<void> {
   const guidelines = guidelinesPath(o["guidelines-file"]);
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
   t = Date.now();
-  const { diff, diffLines, fileLines, hasStandards, base } = lay(work, pull, guidelines);
+  const { diff, diffLines, fileLines, hasStandards, standards, intent, base } = lay(work, pull, guidelines);
   phases.layMs = Date.now() - t;
   recordInputs(o.out, work, pull);
   const tier: Tier = o.tier === "deep" ? "deep" : "standard";
@@ -804,8 +805,22 @@ async function review(o: Record<string, string>): Promise<void> {
   const reviewModel = tier === "deep" ? DEEP_REVIEW.model : o["review-model"];
   const reviewThinking = tier === "deep" ? DEEP_REVIEW.thinking : o.thinking;
   const scoutMs = scoutTimeout(o["scout-timeout-minutes"], timeoutMs);
-  // The review waits for the shell, so warm gets no longer than the scouts do.
+  // The review starts immediately; bash waits on shell.ready lazily inside the tool.
   const shell = readyShell(o, work, { prepare: PREPARE_MS, warm: WARM_MS, by: Date.now() + scoutMs });
+  const shellReadyFile = shell.home !== undefined ? path.join(o.out, "shell-ready.json") : undefined;
+  if (shellReadyFile) {
+    rmSync(shellReadyFile, { force: true });
+    shell.ready.then(
+      () => {
+        phases.shellReadyMs = Date.now() - started;
+        writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: shell.goReady }));
+      },
+      () => {
+        phases.shellReadyMs = Date.now() - started;
+        writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: false }));
+      },
+    );
+  }
   process.chdir(work);
   const transcript = keepsTranscripts(o);
 
@@ -823,25 +838,53 @@ async function review(o: Record<string, string>): Promise<void> {
       console.log(`::warning::could not check GitHub Actions pins: ${e instanceof Error ? e.message : String(e)}`);
       return { pins: [], omitted: 0 };
     });
+    const threadsCheck = earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
+    const scoutFile = scouts.length > 0 ? path.join(o.out, "scouts-ready.json") : undefined;
+    if (scoutFile) rmSync(scoutFile, { force: true });
+    const scoutStart = Date.now();
+    phases.scoutStartMs = scoutStart - started;
+    const scoutsPromise =
+      scouts.length > 0
+        ? scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines, hasStandards }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript })
+            .then((readings) => {
+              phases.scoutMs = Date.now() - scoutStart;
+              if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true) }));
+              return readings;
+            })
+            .catch((e) => {
+              phases.scoutMs = Date.now() - scoutStart;
+              console.log(`::warning::scouts failed: ${e instanceof Error ? e.message : String(e)}`);
+              if (scoutFile) writeAtomic(scoutFile, JSON.stringify({ text: "" }));
+              return [] as ScoutReading[];
+            })
+        : Promise.resolve([] as ScoutReading[]);
     t = Date.now();
-    phases.scoutStartMs = t - started;
-    const readings = await scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines, hasStandards }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, transcript });
-    phases.scoutMs = Date.now() - t;
-    t = Date.now();
-    const actionPins = await pinsCheck;
+    const [actionPins, threads] = await Promise.all([pinsCheck, threadsCheck]);
     phases.pinsWaitMs = Date.now() - t;
-    t = Date.now();
-    await shell.ready;
-    phases.shellReadyWaitMs = Date.now() - t;
-    t = Date.now();
-    const threads = await earlierFindings(gh, o.service, owner, repo, pr, o.shadow !== "false");
-    phases.threadsMs = Date.now() - t;
-    const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, goVersion: shell.goReady && o["go-version"] ? o["go-version"] : undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, actionPins, scouts: readings, threads };
+    const request: Request = {
+      repo: `${owner}/${repo}`,
+      pr,
+      diffLines,
+      hasTree: true,
+      hasStandards,
+      hasShell: shell.home !== undefined,
+      goVersion: shell.goModCache && o["go-version"] ? o["go-version"] : undefined,
+      includeNits,
+      extraInstructions: o["extra-instructions"] || undefined,
+      ask: o.ask || undefined,
+      actionPins,
+      inlineDiff: diff.length <= MAX_INLINE_DIFF ? diff : undefined,
+      inlineIntent: intent.length <= MAX_INLINE_INTENT ? intent : undefined,
+      inlineStandards: hasStandards && standards.length <= MAX_INLINE_STANDARDS ? standards : undefined,
+      scouts: [],
+      threads,
+    };
     const dir = path.join(o.out, "review");
     t = Date.now();
     phases.reviewStartMs = t - started;
-    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs, sessionDir, home: shell.home, goModCache: shell.goModCache, transcript });
+    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, shellReadyFile, transcript });
     phases.reviewMs = Date.now() - t;
+    await scoutsPromise;
     const s = submitted(dir);
     outcome = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
     if (scanSecrets(JSON.stringify(outcome), held())) outcome = { failure: "the review's answer carried a credential, so it was withheld" };

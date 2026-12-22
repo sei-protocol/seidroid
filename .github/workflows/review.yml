@@ -305,6 +305,8 @@ jobs:
           ref: ${{ needs.guard.outputs.head }}
           path: review/tree
           fetch-depth: 0
+          fetch-tags: false
+          filter: ${{ github.event.repository.private == true && '' || 'blob:none' }}
           persist-credentials: false
       - name: Resolve cache
         id: cache-config
@@ -521,6 +523,8 @@ jobs:
           ref: ${{ needs.guard.outputs.head }}
           path: review/tree
           fetch-depth: 0
+          fetch-tags: false
+          filter: ${{ github.event.repository.private == true && '' || 'blob:none' }}
           persist-credentials: false
       - name: Resolve cache
         id: cache-config
