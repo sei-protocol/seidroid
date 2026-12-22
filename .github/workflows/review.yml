@@ -100,13 +100,13 @@ jobs:
           --home "$RUNNER_TEMP/seidroid-home"
           --go-modcache "$GO_MODCACHE"
           --go-version "$GO_VERSION"
-          --arm lever1
+          --arm lever2
           --rep ${{ matrix.rep }}
       - name: Upload eval results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: eval-lever1-${{ matrix.case.pr }}-r${{ matrix.rep }}
+          name: eval-lever2-${{ matrix.case.pr }}-r${{ matrix.rep }}
           path: |
             ${{ runner.temp }}/seidroid-out/inputs.json
             ${{ runner.temp }}/seidroid-out/phases.json

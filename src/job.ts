@@ -12,7 +12,7 @@ import { goConfig, goEnv, hasCachedModules } from "./go.ts";
 import { changedPathsBetween, changedPathsStaged, loadStandards } from "./guides.ts";
 import type { PriorThread } from "./history.ts";
 import { verifyActionPins, type ActionPinReport } from "./pins.ts";
-import { DIFF, formatReconcile, INTENT, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
+import { DIFF, formatReconcile, INTENT, MAX_INLINE_DIFF, MAX_INLINE_INTENT, MAX_INLINE_STANDARDS, SINCE, STANDARDS, TREE, type Request, type ScoutReading } from "./prompt.ts";
 import { MARKER } from "./render.ts";
 import { githubIdToken, hasSession, run, sha256, unavailable, writeAtomic } from "./run.ts";
 import { bwrapArgs, canSandbox, type Jail } from "./sandbox.ts";
@@ -313,7 +313,7 @@ export async function send(url: string, route: "/publish" | "/reply", body: unkn
 const git = (dir: string, ...args: string[]): string => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
 
 /** lay writes what the prompts name into work: the diff, the base-commit standards and agent guides, and the pull request's intent. */
-export function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: string; diffLines: number; fileLines: number; hasStandards: boolean; base: string } {
+export function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: string; diffLines: number; fileLines: number; hasStandards: boolean; standards: string; intent: string; base: string } {
   const tree = path.join(work, TREE);
   const base = git(tree, "merge-base", pull.base.sha, pull.head.sha).trim();
   const diff = git(tree, "diff", "--no-ext-diff", `${base}..${pull.head.sha}`);
@@ -321,8 +321,9 @@ export function lay(work: string, pull: any, guidelines = "REVIEW.md"): { diff: 
   const standards = loadStandards(tree, pull.base.sha, changedPathsBetween(tree, base, pull.head.sha), guidelines);
   if (standards) writeFileSync(path.join(work, STANDARDS), standards);
   else rmSync(path.join(work, STANDARDS), { force: true });
-  writeFileSync(path.join(work, INTENT), `# ${pull.title}\n\n${pull.body ?? ""}\n`);
-  return { diff, diffLines: changedLines(diff), fileLines: lineCount(diff), hasStandards: standards !== "", base };
+  const intent = `# ${pull.title}\n\n${pull.body ?? ""}\n`;
+  writeFileSync(path.join(work, INTENT), intent);
+  return { diff, diffLines: changedLines(diff), fileLines: lineCount(diff), hasStandards: standards !== "", standards, intent, base };
 }
 
 /** SCOUTED is the file in a review session that records what each scout last read. */
@@ -795,7 +796,7 @@ async function review(o: Record<string, string>): Promise<void> {
   const guidelines = guidelinesPath(o["guidelines-file"]);
   if (o["guidelines-file"] && guidelines !== o["guidelines-file"]) console.log(`::warning::guidelines-file ${o["guidelines-file"]} is not a plain repository path; reading REVIEW.md instead`);
   t = Date.now();
-  const { diff, diffLines, fileLines, hasStandards, base } = lay(work, pull, guidelines);
+  const { diff, diffLines, fileLines, hasStandards, standards, intent, base } = lay(work, pull, guidelines);
   phases.layMs = Date.now() - t;
   recordInputs(o.out, work, pull);
   const tier: Tier = o.tier === "deep" ? "deep" : "standard";
@@ -860,7 +861,24 @@ async function review(o: Record<string, string>): Promise<void> {
     t = Date.now();
     const [actionPins, threads] = await Promise.all([pinsCheck, threadsCheck]);
     phases.pinsWaitMs = Date.now() - t;
-    const request: Request = { repo: `${owner}/${repo}`, pr, diffLines, hasTree: true, hasStandards, hasShell: shell.home !== undefined, goVersion: shell.goModCache && o["go-version"] ? o["go-version"] : undefined, includeNits, extraInstructions: o["extra-instructions"] || undefined, ask: o.ask || undefined, actionPins, scouts: [], threads };
+    const request: Request = {
+      repo: `${owner}/${repo}`,
+      pr,
+      diffLines,
+      hasTree: true,
+      hasStandards,
+      hasShell: shell.home !== undefined,
+      goVersion: shell.goModCache && o["go-version"] ? o["go-version"] : undefined,
+      includeNits,
+      extraInstructions: o["extra-instructions"] || undefined,
+      ask: o.ask || undefined,
+      actionPins,
+      inlineDiff: diff.length <= MAX_INLINE_DIFF ? diff : undefined,
+      inlineIntent: intent.length <= MAX_INLINE_INTENT ? intent : undefined,
+      inlineStandards: hasStandards && standards.length <= MAX_INLINE_STANDARDS ? standards : undefined,
+      scouts: [],
+      threads,
+    };
     const dir = path.join(o.out, "review");
     t = Date.now();
     phases.reviewStartMs = t - started;

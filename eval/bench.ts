@@ -3,7 +3,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { lay, readyShell, recordInputs, scout, scoutTimeout } from "../src/job.ts";
 import { verifyActionPins, type ActionPinReport } from "../src/pins.ts";
-import { formatReconcile, type Request, type ScoutReading } from "../src/prompt.ts";
+import { formatReconcile, MAX_INLINE_DIFF, MAX_INLINE_INTENT, MAX_INLINE_STANDARDS, type Request, type ScoutReading } from "../src/prompt.ts";
 import { run, writeAtomic } from "../src/run.ts";
 import { scoutsFor } from "../src/scout.ts";
 
@@ -73,7 +73,7 @@ try {
 const pull = { number: pr, state: "open", title, body, labels: [], base: { sha: baseSha }, head: { sha: headSha } };
 
 let t = Date.now();
-const { diff, diffLines, fileLines, hasStandards, base } = lay(work, pull, "REVIEW.md");
+const { diff, diffLines, fileLines, hasStandards, standards, intent, base } = lay(work, pull, "REVIEW.md");
 phases.layMs = Date.now() - t;
 recordInputs(out, work, pull);
 
@@ -148,6 +148,9 @@ try {
     goVersion: shell.goModCache && values["go-version"] ? values["go-version"] : undefined,
     includeNits: false,
     actionPins,
+    inlineDiff: diff.length <= MAX_INLINE_DIFF ? diff : undefined,
+    inlineIntent: intent.length <= MAX_INLINE_INTENT ? intent : undefined,
+    inlineStandards: hasStandards && standards.length <= MAX_INLINE_STANDARDS ? standards : undefined,
     scouts: [],
     threads: [],
   };
