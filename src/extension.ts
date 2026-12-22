@@ -88,13 +88,74 @@ async function waitForFile(filePath: string, signal?: AbortSignal, deadlineMs?: 
   return "ready";
 }
 
-function readScoutText(filePath: string): string {
+function readBackgroundText(filePath: string): string {
   try {
     const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { text?: unknown };
     return typeof parsed.text === "string" ? parsed.text.trim() : "";
   } catch {
     return "";
   }
+}
+
+interface BackgroundChannel {
+  label: string;
+  stop: () => void;
+  gate: (signal?: AbortSignal) => Promise<{ status: "done" | "aborted" | "pending" | "text"; text?: string }>;
+}
+
+function createBackgroundChannel(
+  pi: ExtensionAPI,
+  o: { file?: string; deadlineMs?: number; customType: string; label: string },
+): BackgroundChannel | undefined {
+  if (!o.file) return undefined;
+  const file = o.file;
+  let delivered = false;
+  let injected = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const stop = () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  };
+  const tryDeliver = () => {
+    if (delivered || !existsSync(file)) return;
+    delivered = true;
+    stop();
+    const text = readBackgroundText(file);
+    if (text === "") {
+      injected = true;
+      return;
+    }
+    pi.sendMessage(
+      { customType: o.customType, content: text, display: true },
+      { deliverAs: "steer", triggerTurn: true },
+    );
+  };
+  timer = setInterval(tryDeliver, 300);
+  timer.unref();
+  pi.on("message_end", (event) => {
+    const m = event.message as { role?: string; customType?: string };
+    if (m.role === "custom" && m.customType === o.customType) injected = true;
+  });
+  return {
+    label: o.label,
+    stop,
+    async gate(signal?: AbortSignal) {
+      if (injected) return { status: "done" };
+      if (delivered) return { status: "pending" };
+      delivered = true;
+      stop();
+      const waitResult = await waitForFile(file, signal, o.deadlineMs);
+      if (waitResult === "aborted") return { status: "aborted" };
+      injected = true;
+      if (waitResult === "ready") {
+        const text = readBackgroundText(file);
+        if (text !== "") return { status: "text", text };
+      }
+      return { status: "done" };
+    },
+  };
 }
 
 function readShellGoReady(filePath: string): boolean {
@@ -139,40 +200,28 @@ export default function seidroid(pi: ExtensionAPI): void {
 
   const shellReadyFile = process.env.SEIDROID_SHELL_READY_FILE;
   let shellGoReady = !shellReadyFile;
-  const scoutFile = kind === "review" ? process.env.SEIDROID_SCOUT_FILE : undefined;
-  const rawScoutDeadline = kind === "review" ? Number(process.env.SEIDROID_SCOUT_DEADLINE_MS) : Number.NaN;
-  const scoutDeadlineMs = Number.isFinite(rawScoutDeadline) ? rawScoutDeadline : undefined;
-  let scoutDelivered = !scoutFile;
-  let scoutInjected = !scoutFile;
-  let scoutTimer: ReturnType<typeof setInterval> | undefined;
-  const stopScoutTimer = () => {
-    if (scoutTimer) {
-      clearInterval(scoutTimer);
-      scoutTimer = undefined;
-    }
+  const parseDeadline = (name: string): number | undefined => {
+    const n = Number(process.env[name]);
+    return Number.isFinite(n) ? n : undefined;
   };
-  if (scoutFile) {
-    const tryDeliverScout = () => {
-      if (scoutDelivered || !existsSync(scoutFile)) return;
-      scoutDelivered = true;
-      stopScoutTimer();
-      const scoutText = readScoutText(scoutFile);
-      if (scoutText === "") {
-        scoutInjected = true;
-        return;
-      }
-      pi.sendMessage(
-        { customType: "seidroid_scout", content: scoutText, display: true },
-        { deliverAs: "steer", triggerTurn: true },
-      );
-    };
-    scoutTimer = setInterval(tryDeliverScout, 300);
-    scoutTimer.unref();
-    pi.on("message_end", (event) => {
-      const m = event.message as { role?: string; customType?: string };
-      if (m.role === "custom" && m.customType === "seidroid_scout") scoutInjected = true;
-    });
-  }
+  const channels = (
+    kind === "review"
+      ? [
+          createBackgroundChannel(pi, {
+            file: process.env.SEIDROID_SCOUT_FILE,
+            deadlineMs: parseDeadline("SEIDROID_SCOUT_DEADLINE_MS"),
+            customType: "seidroid_scout",
+            label: "independent cross-checks",
+          }),
+          createBackgroundChannel(pi, {
+            file: process.env.SEIDROID_CHECK_FILE,
+            deadlineMs: parseDeadline("SEIDROID_CHECK_DEADLINE_MS"),
+            customType: "seidroid_check",
+            label: "background build/vet checks",
+          }),
+        ]
+      : []
+  ).filter((c): c is BackgroundChannel => c !== undefined);
 
   pi.on("tool_call", async (event) => {
     if (event.toolName === "bash" && home) {
@@ -253,32 +302,32 @@ export default function seidroid(pi: ExtensionAPI): void {
     description: tool.description,
     parameters: tool.parameters,
     async execute(_id, params, signal) {
-      if (scoutFile && !scoutInjected) {
-        if (!scoutDelivered) {
-          scoutDelivered = true;
-          stopScoutTimer();
-          const waitResult = await waitForFile(scoutFile, signal, scoutDeadlineMs);
-          if (waitResult === "aborted") {
-            return { content: [{ type: "text", text: "Aborted while waiting for cross-checks." }], details: {} };
-          }
-          scoutInjected = true;
-          if (waitResult === "ready") {
-            const scoutText = readScoutText(scoutFile);
-            if (scoutText !== "") {
-              return {
-                content: [{ type: "text", text: `Hold on — the independent cross-checks just finished. Reconcile their findings below before calling ${tool.name} again:\n\n${scoutText}` }],
-                details: {},
-              };
-            }
-          }
-        } else {
-          return {
-            content: [{ type: "text", text: `Hold on — the independent cross-checks just arrived. Reconcile their findings in the next message before calling ${tool.name} again.` }],
-            details: {},
-          };
+      const reconciled: string[] = [];
+      let pendingLabel: string | undefined;
+      for (const ch of channels) {
+        const r = await ch.gate(signal);
+        if (r.status === "aborted") {
+          return { content: [{ type: "text", text: `Aborted while waiting for ${ch.label}.` }], details: {} };
+        }
+        if (r.status === "pending") {
+          pendingLabel ??= ch.label;
+        } else if (r.status === "text" && r.text) {
+          reconciled.push(r.text);
         }
       }
-      stopScoutTimer();
+      if (reconciled.length > 0) {
+        return {
+          content: [{ type: "text", text: `Hold on — background checks just finished. Reconcile the findings below before calling ${tool.name} again:\n\n${reconciled.join("\n\n")}` }],
+          details: {},
+        };
+      }
+      if (pendingLabel) {
+        return {
+          content: [{ type: "text", text: `Hold on — the ${pendingLabel} just arrived. Reconcile their findings in the next message before calling ${tool.name} again.` }],
+          details: {},
+        };
+      }
+      for (const ch of channels) ch.stop();
       writeFileSync(out, JSON.stringify(kind === "scout" ? { ...(params as object), read: seen.size } : params));
       return { content: [{ type: "text", text: "Submitted." }], details: {}, terminate: true };
     },
