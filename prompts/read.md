@@ -1,6 +1,7 @@
 Step 1 — read the diff. It is {{diff}} in your working directory, {{lines}} lines.
-Read it in full, in as many parts as it takes. That file is the material under
-review.
+Read it in full, in as many parts as it takes — issue parallel `read` calls for
+all parts of {{diff}} and {{intent}} together in your first turn. That file is
+the material under review.
 
 {{tree}}
 

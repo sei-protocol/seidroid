@@ -14,6 +14,7 @@ export const INTENT = "intent.md";
 
 const MAX_EXTRA_INSTRUCTIONS = 4000;
 const MAX_SCOUT_FINDINGS = 25;
+export const MAX_INLINE_STANDARDS = 16_000;
 
 export interface ScoutFinding {
   severity: string;
@@ -35,10 +36,14 @@ export interface Request {
   repo: string;
   pr: number;
   diffLines: number;
+  /** fileLines is how many lines DIFF has, for batching parallel read calls. */
+  fileLines?: number;
   hasTree: boolean;
   hasStandards: boolean;
   /** hasShell is set when the review has a sandboxed bash to build and test the tree with. */
   hasShell?: boolean;
+  /** deep is set for deep-tier reviews, which keep exhaustive shell instructions. */
+  deep?: boolean;
   /** goVersion is the Go toolchain provisioned in the sandboxed shell, when any. */
   goVersion?: string;
   includeNits: boolean;
@@ -47,6 +52,8 @@ export interface Request {
   ask?: string;
   /** actionPins is the pre-review check of added GitHub Actions SHA pins against public github.com. */
   actionPins?: ActionPinReport;
+  /** inlineStandards is base-branch standards.md when small enough to embed directly in the first prompt. */
+  inlineStandards?: string;
   scouts: readonly ScoutReading[];
   threads: readonly PriorThread[];
 }
@@ -66,17 +73,30 @@ export function location(file: string, line: number): string {
 }
 
 function readStep(req: Request): string[] {
-  const go = req.hasShell && req.goVersion ? `\n\n${prose("shell-go", { goVersion: req.goVersion })}` : "";
-  const shell = req.hasTree && req.hasShell ? `\n\n${prose("shell", { tree: TREE, seconds: COMMAND_SECONDS })}${go}` : "";
+  const goPrompt = req.deep ? "shell-go-deep" : "shell-go";
+  const shellPrompt = req.deep ? "shell-deep" : "shell";
+  const go = req.hasShell && req.goVersion ? `\n\n${prose(goPrompt, { goVersion: req.goVersion })}` : "";
+  const shell = req.hasTree && req.hasShell ? `\n\n${prose(shellPrompt, { tree: TREE, seconds: COMMAND_SECONDS })}${go}` : "";
   const tree = req.hasTree ? prose("tree", { tree: TREE }) + shell : prose("no-tree");
-  return block("read", { diff: DIFF, lines: req.diffLines, tree });
+  return block("read", { diff: DIFF, intent: INTENT, lines: req.fileLines ?? req.diffLines, tree });
 }
 
 function repoContextStep(req: Request): string[] {
-  return [
-    ...(req.hasStandards ? block("standards", { standards: STANDARDS, tree: TREE }) : []),
-    ...block("intent", { intent: INTENT }),
-  ];
+  const out: string[] = [];
+  if (req.hasStandards) {
+    out.push(...block("standards", { standards: STANDARDS, tree: TREE }));
+    if (req.inlineStandards) {
+      out.push(
+        `The full ${STANDARDS} is included below — you do not need to call read on ${STANDARDS}:`,
+        "<<<BEGIN_STANDARDS>>>",
+        req.inlineStandards,
+        "<<<END_STANDARDS>>>",
+        "",
+      );
+    }
+  }
+  out.push(...block("intent", { intent: INTENT }));
+  return out;
 }
 
 function extraInstructionsStep(req: Request): string[] {
@@ -106,9 +126,10 @@ function pinsStep(req: Request): string[] {
   return block("pins", { results: lines.join("\n") });
 }
 
-function reconcileStep(req: Request): string[] {
-  if (req.scouts.length === 0) return [];
-  const readings = req.scouts.flatMap((s) => {
+/** formatReconcile renders scout readings into the reconcile prompt block, or "" when there are no scouts. */
+export function formatReconcile(scouts: readonly ScoutReading[], hasTree: boolean): string {
+  if (scouts.length === 0) return "";
+  const readings = scouts.flatMap((s) => {
     const name = oneLine(s.name);
     if (s.note !== "") return [`  ${name} — no reading: ${clip(oneLine(s.note), MAX_DETAIL)}`];
     if (s.findings.length === 0) return [`  ${name} — read the diff and found nothing`];
@@ -121,8 +142,13 @@ function reconcileStep(req: Request): string[] {
       ),
     ];
   });
-  const callees = req.hasTree ? `\n\n${prose("reconcile-tree", { tree: TREE })}` : "";
-  return block("reconcile", { readings: readings.join("\n"), callees });
+  const callees = hasTree ? `\n\n${prose("reconcile-tree", { tree: TREE })}` : "";
+  return block("reconcile", { readings: readings.join("\n"), callees }).join("\n");
+}
+
+function reconcileStep(req: Request): string[] {
+  const text = formatReconcile(req.scouts, req.hasTree);
+  return text === "" ? [] : [text];
 }
 
 function contractRules(req: Request): string[] {

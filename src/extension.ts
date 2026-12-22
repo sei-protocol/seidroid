@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import path from "node:path";
 import { createBashToolDefinition, type AgentBeforeSettleEvent, type AgentBeforeSettleEventResult, type ExtensionAPI, type ReadToolDetails } from "@earendil-works/pi-coding-agent";
@@ -78,6 +78,34 @@ function requestTokenRefresh(socketPath: string): Promise<boolean> {
   });
 }
 
+async function waitForFile(filePath: string, signal?: AbortSignal, deadlineMs?: number): Promise<"ready" | "aborted" | "timeout"> {
+  while (!existsSync(filePath)) {
+    if (signal?.aborted) return "aborted";
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) return "timeout";
+    const wait = deadlineMs !== undefined ? Math.min(150, Math.max(1, deadlineMs - Date.now())) : 150;
+    await new Promise((r) => setTimeout(r, wait));
+  }
+  return "ready";
+}
+
+function readScoutText(filePath: string): string {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { text?: unknown };
+    return typeof parsed.text === "string" ? parsed.text.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function readShellGoReady(filePath: string): boolean {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { goReady?: unknown };
+    return parsed.goReady === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The seidroid extension gives the model one way to answer, the submit tool named by
  * SEIDROID_SUBMIT, which writes its validated arguments to SEIDROID_OUT and ends the run.
@@ -109,8 +137,54 @@ export default function seidroid(pi: ExtensionAPI): void {
     });
   }
 
+  const shellReadyFile = process.env.SEIDROID_SHELL_READY_FILE;
+  let shellGoReady = !shellReadyFile;
+  const scoutFile = kind === "review" ? process.env.SEIDROID_SCOUT_FILE : undefined;
+  const rawScoutDeadline = kind === "review" ? Number(process.env.SEIDROID_SCOUT_DEADLINE_MS) : Number.NaN;
+  const scoutDeadlineMs = Number.isFinite(rawScoutDeadline) ? rawScoutDeadline : undefined;
+  let scoutDelivered = !scoutFile;
+  let scoutInjected = !scoutFile;
+  let turn = 0;
+  let scoutBlockedTurn = -1;
+  pi.on("turn_start", () => {
+    turn++;
+  });
+  let scoutTimer: ReturnType<typeof setInterval> | undefined;
+  const stopScoutTimer = () => {
+    if (scoutTimer) {
+      clearInterval(scoutTimer);
+      scoutTimer = undefined;
+    }
+  };
+  if (scoutFile) {
+    const tryDeliverScout = () => {
+      if (scoutDelivered || !existsSync(scoutFile)) return;
+      scoutDelivered = true;
+      stopScoutTimer();
+      const scoutText = readScoutText(scoutFile);
+      if (scoutText === "") {
+        scoutInjected = true;
+        return;
+      }
+      pi.sendMessage(
+        { customType: "seidroid_scout", content: scoutText, display: true },
+        { deliverAs: "steer", triggerTurn: true },
+      );
+    };
+    scoutTimer = setInterval(tryDeliverScout, 300);
+    scoutTimer.unref();
+    pi.on("message_end", (event) => {
+      const m = event.message as { role?: string; customType?: string };
+      if (m.role === "custom" && m.customType === "seidroid_scout") scoutInjected = true;
+    });
+  }
+
   pi.on("tool_call", async (event) => {
     if (event.toolName === "bash" && home) {
+      if (shellReadyFile) {
+        if (!existsSync(shellReadyFile)) await waitForFile(shellReadyFile);
+        shellGoReady = readShellGoReady(shellReadyFile);
+      }
       const input = event.input as { timeout?: number };
       input.timeout = commandTimeout(input.timeout);
       return undefined;
@@ -126,17 +200,21 @@ export default function seidroid(pi: ExtensionAPI): void {
 
   if (home) {
     const goModCache = process.env.SEIDROID_GO_MODCACHE;
-    const jail: Jail = {
+    const baseJail: Jail = {
       work: path.join(root, TREE),
       readOnly: root,
       home,
       path: process.env.PATH ?? "/usr/bin:/bin",
-      ...(goModCache ? { roBinds: [goModCache], env: goEnv(home, goModCache, "offline") } : {}),
     };
+    const goJail: Jail = goModCache ? { ...baseJail, roBinds: [goModCache], env: goEnv(home, goModCache, "offline") } : baseJail;
     pi.registerTool(
       createBashToolDefinition(root, {
         exposeSessionEnvironment: false,
-        spawnHook: ({ command, cwd }) => ({ command: sandboxed(command, jail, cwd), cwd, env: { PATH: jail.path } }),
+        spawnHook: ({ command, cwd }) => {
+          const goUnavailable = Boolean(goModCache) && !shellGoReady;
+          const cmd = goUnavailable && /\bgo\b/.test(command) ? `printf 'seidroid: Go module cache setup did not succeed; offline go builds are unavailable\\n' >&2\n${command}` : command;
+          return { command: sandboxed(cmd, goUnavailable ? baseJail : goJail, cwd), cwd, env: { PATH: baseJail.path } };
+        },
       }),
     );
   }
@@ -179,7 +257,40 @@ export default function seidroid(pi: ExtensionAPI): void {
     label: tool.name,
     description: tool.description,
     parameters: tool.parameters,
-    async execute(_id, params) {
+    async execute(_id, params, signal) {
+      if (scoutFile && !scoutInjected) {
+        if (!scoutDelivered) {
+          scoutDelivered = true;
+          stopScoutTimer();
+          const waitResult = await waitForFile(scoutFile, signal, scoutDeadlineMs);
+          if (waitResult === "aborted") {
+            return { content: [{ type: "text", text: "Aborted while waiting for cross-checks." }], details: {} };
+          }
+          scoutInjected = true;
+          if (waitResult === "ready") {
+            const scoutText = readScoutText(scoutFile);
+            if (scoutText !== "") {
+              scoutBlockedTurn = turn;
+              return {
+                content: [{ type: "text", text: `Hold on — the independent cross-checks just finished. Reconcile their findings below before calling ${tool.name} again:\n\n${scoutText}` }],
+                details: {},
+              };
+            }
+          }
+        } else {
+          return {
+            content: [{ type: "text", text: `Hold on — the independent cross-checks just arrived. Reconcile their findings in the next message before calling ${tool.name} again.` }],
+            details: {},
+          };
+        }
+      }
+      if (scoutFile && scoutBlockedTurn >= turn) {
+        return {
+          content: [{ type: "text", text: `Hold on — reconcile the cross-check findings in a new turn before calling ${tool.name} again.` }],
+          details: {},
+        };
+      }
+      stopScoutTimer();
       writeFileSync(out, JSON.stringify(kind === "scout" ? { ...(params as object), read: seen.size } : params));
       return { content: [{ type: "text", text: "Submitted." }], details: {}, terminate: true };
     },

@@ -5,8 +5,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { ergoPayload, MAX_OUTPUT } from "../plugin/extensions/ergo.ts";
+import { scout } from "../src/job.ts";
 import { piArgs, run } from "../src/run.ts";
+import { DEEP_REVIEW } from "../src/scout.ts";
 
 const PI = path.join(import.meta.dirname, "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
 
@@ -250,4 +253,328 @@ test("federated OpenAI runs refresh once and retry after a 401 token_expired", a
   assert.match(String(stuck.got.error), /401.*token_expired/);
   assert.deepEqual(stuck.auths, [`Bearer ${stuck.tokens[0]}`, `Bearer ${stuck.tokens[1]}`]);
   assert.equal(stuck.tokens.length, 2);
+});
+
+const submitReview = (summary: string) => (res: ServerResponse) =>
+  sse(
+    res,
+    chunk(
+      {
+        tool_calls: [
+          {
+            index: 0,
+            id: `sub_${summary}`,
+            type: "function",
+            function: { name: "submit_review", arguments: JSON.stringify({ read: true, decision: "approve", summary, inline_comments: [] }) },
+          },
+        ],
+      },
+      null,
+    ),
+    chunk({}, "tool_calls"),
+  );
+
+test("concurrent scout readings gate submit_review when scout finishes late", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-gate-"));
+  const scoutFile = path.join(dir, "scouts-ready.json");
+  const model = await serve((_, n, res) => {
+    if (n === 0) {
+      setTimeout(() => writeFileSync(scoutFile, JSON.stringify({ text: "SCOUT_LATE_FINDING: check line 42" })), 250);
+      submitReview("early")(res);
+    } else {
+      submitReview("reconciled")(res);
+    }
+  });
+  const agent = path.join(dir, "agent");
+  mkdirSync(agent);
+  writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { fake: { baseUrl: model.base, api: "openai-completions", apiKey: "fake", models: [{ id: "m" }] } } }));
+  writeFileSync(path.join(dir, "pr.diff"), "@@ -1 +1,2 @@\n-a\n+b\n+c\n");
+  const saved = { ...process.env };
+  const cwd = process.cwd();
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.chdir(dir);
+  try {
+    await run({
+      role: "review",
+      request: { repo: "o/r", pr: 1, diffLines: 1, hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] },
+      outDir: path.join(dir, "out"),
+      model: "fake/m",
+      thinking: "high",
+      timeoutMs: 60_000,
+      scoutFile,
+    });
+  } finally {
+    process.env = saved;
+    process.chdir(cwd);
+    model.close();
+  }
+  const got = JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8"));
+  const sub = JSON.parse(readFileSync(path.join(dir, "out", "submission.json"), "utf8"));
+  assert.equal(got.submitted, true);
+  assert.equal(model.bodies.length, 2);
+  assert.match(JSON.stringify(model.bodies[1]!.messages), /SCOUT_LATE_FINDING: check line 42/);
+  assert.equal(sub.summary, "reconciled");
+});
+
+test("concurrent scout readings steer an in-flight review before submit_review", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-steer-"));
+  const scoutFile = path.join(dir, "scouts-ready.json");
+  const model = await serve((_, n, res) => {
+    if (n === 0) {
+      writeFileSync(scoutFile, JSON.stringify({ text: "SCOUT_STEER_FINDING: check line 99" }));
+      setTimeout(() => reads(1, 2)(res), 500);
+    } else {
+      submitReview("steered")(res);
+    }
+  });
+  const agent = path.join(dir, "agent");
+  mkdirSync(agent);
+  writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { fake: { baseUrl: model.base, api: "openai-completions", apiKey: "fake", models: [{ id: "m" }] } } }));
+  writeFileSync(path.join(dir, "pr.diff"), "@@ -1 +1,2 @@\n-a\n+b\n+c\n");
+  const saved = { ...process.env };
+  const cwd = process.cwd();
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.chdir(dir);
+  try {
+    await run({
+      role: "review",
+      request: { repo: "o/r", pr: 1, diffLines: 1, hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] },
+      outDir: path.join(dir, "out"),
+      model: "fake/m",
+      thinking: "high",
+      timeoutMs: 60_000,
+      scoutFile,
+    });
+  } finally {
+    process.env = saved;
+    process.chdir(cwd);
+    model.close();
+  }
+  const got = JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8"));
+  const sub = JSON.parse(readFileSync(path.join(dir, "out", "submission.json"), "utf8"));
+  assert.equal(got.submitted, true);
+  assert.equal(model.bodies.length, 2);
+  assert.match(JSON.stringify(model.bodies[1]!.messages), /SCOUT_STEER_FINDING: check line 99/);
+  assert.equal(sub.summary, "steered");
+});
+
+test("submit_review stops waiting and submits once scoutDeadlineMs elapses without scouts arriving", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-deadline-"));
+  const scoutFile = path.join(dir, "scouts-ready.json");
+  const model = await serve((_, __, res) => submitReview("submitted after scout deadline")(res));
+  const agent = path.join(dir, "agent");
+  mkdirSync(agent);
+  writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { fake: { baseUrl: model.base, api: "openai-completions", apiKey: "fake", models: [{ id: "m" }] } } }));
+  writeFileSync(path.join(dir, "pr.diff"), "@@ -1 +1,2 @@\n-a\n+b\n+c\n");
+  const saved = { ...process.env };
+  const cwd = process.cwd();
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.chdir(dir);
+  try {
+    await run({
+      role: "review",
+      request: { repo: "o/r", pr: 1, diffLines: 1, hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] },
+      outDir: path.join(dir, "out"),
+      model: "fake/m",
+      thinking: "high",
+      timeoutMs: 60_000,
+      scoutFile,
+      scoutDeadlineMs: Date.now() + 250,
+    });
+  } finally {
+    process.env = saved;
+    process.chdir(cwd);
+    model.close();
+  }
+  const got = JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8"));
+  const sub = JSON.parse(readFileSync(path.join(dir, "out", "submission.json"), "utf8"));
+  assert.equal(got.submitted, true);
+  assert.equal(model.bodies.length, 1);
+  assert.equal(sub.summary, "submitted after scout deadline");
+});
+
+test("review model anthropic/claude-opus-5-5 and DEEP_REVIEW.model have >= 1M contextWindow", async () => {
+  const runtime = await ModelRuntime.create();
+  const registry = new ModelRegistry(runtime);
+  for (const spec of new Set(["anthropic/claude-opus-5-5", DEEP_REVIEW.model])) {
+    const [provider, id] = spec.split("/", 2);
+    const model = registry.find(provider!, id!);
+    assert.ok(model, `expected ${spec} in pi model registry`);
+    assert.ok(model.contextWindow >= 1_000_000, `expected ${spec} contextWindow >= 1_000_000, got ${model.contextWindow}`);
+  }
+});
+
+test("two submit_review calls in one turn are both blocked until a new turn reconciles cross-check findings", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "double-submit-"));
+  const scoutFile = path.join(dir, "scouts-ready.json");
+  const replies = [
+    (res: ServerResponse) => {
+      writeFileSync(scoutFile, JSON.stringify({ text: "SCOUT_DOUBLE_FINDING: check line 77" }));
+      sse(
+        res,
+        chunk(
+          {
+            tool_calls: [
+              { index: 0, id: "call_sub_1", type: "function", function: { name: "submit_review", arguments: JSON.stringify({ decision: "approve", summary: "stale-1", read: 1, findings: [] }) } },
+              { index: 1, id: "call_sub_2", type: "function", function: { name: "submit_review", arguments: JSON.stringify({ decision: "approve", summary: "stale-2", read: 1, findings: [] }) } },
+            ],
+          },
+          null,
+        ),
+        chunk({}, "tool_calls"),
+      );
+    },
+    submitReview("reconciled-turn-2"),
+  ];
+  const model = await serve((_, n, res) => (replies[n] ?? replies.at(-1)!)(res));
+  const agent = path.join(dir, "agent");
+  mkdirSync(agent);
+  writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { fake: { baseUrl: model.base, api: "openai-completions", apiKey: "fake", models: [{ id: "m" }] } } }));
+  writeFileSync(path.join(dir, "pr.diff"), "@@ -1 +1,2 @@\n-a\n+b\n+c\n");
+  const saved = { ...process.env };
+  const cwd = process.cwd();
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.chdir(dir);
+  try {
+    await run({
+      role: "review",
+      request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4, hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] },
+      outDir: path.join(dir, "out"),
+      model: "fake/m",
+      thinking: "high",
+      timeoutMs: 60_000,
+      scoutFile,
+    });
+  } finally {
+    process.env = saved;
+    process.chdir(cwd);
+    model.close();
+  }
+  const got = JSON.parse(readFileSync(path.join(dir, "out", "run.json"), "utf8"));
+  const sub = JSON.parse(readFileSync(path.join(dir, "out", "submission.json"), "utf8"));
+  assert.equal(got.submitted, true);
+  assert.equal(model.bodies.length, 2);
+  assert.match(JSON.stringify(model.bodies[1]!.messages), /SCOUT_DOUBLE_FINDING: check line 77/);
+  assert.equal(sub.summary, "reconciled-turn-2");
+});
+
+test("scout publishes fast scout reading plus cut-off note at deadline before a lingering scout exits", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-cutoff-"));
+  const out = path.join(dir, "out");
+  mkdirSync(out);
+  const cli = path.join(dir, "fake-scout.mjs");
+  writeFileSync(
+    cli,
+    `import { writeFileSync } from "node:fs";
+const modelIdx = process.argv.indexOf("--model");
+const model = modelIdx >= 0 ? process.argv[modelIdx + 1] : "";
+if (model.includes("fast")) {
+  writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ read: 1, findings: [{ file: "a.go", line: 10, severity: "high", detail: "fast bug" }] }));
+  process.exit(0);
+}
+process.on("SIGTERM", () => {});
+setTimeout(() => process.exit(0), 700);
+`,
+  );
+  let readyReadings: Awaited<ReturnType<typeof scout>> | undefined;
+  let readyAt = 0;
+  const started = Date.now();
+  const timeoutMs = 250;
+  const finalReadings = await scout({
+    models: [
+      { model: "fake/fast", thinking: "high" },
+      { model: "fake/slow", thinking: "high" },
+    ],
+    request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4 },
+    work: dir,
+    out,
+    base: "a".repeat(40),
+    head: "b".repeat(40),
+    timeoutMs,
+    deadlineMs: started + timeoutMs,
+    onReady: (r) => {
+      readyAt = Date.now();
+      readyReadings = r;
+    },
+    transcript: false,
+    cli,
+  });
+  const settledAt = Date.now();
+  assert.ok(readyReadings, "expected onReady to publish at cutoff");
+  assert.ok(readyAt < settledAt - 150, `expected onReady (${readyAt - started}ms) well before scout() settled (${settledAt - started}ms)`);
+  assert.equal(readyReadings.length, 2);
+  assert.equal(readyReadings[0]!.note, "");
+  assert.equal(readyReadings[0]!.findings[0]!.detail, "fast bug");
+  assert.match(readyReadings[1]!.note, /cut off for time/);
+  assert.equal(finalReadings[0]!.findings[0]!.detail, "fast bug");
+  assert.match(finalReadings[1]!.note, /cut off for time/);
+});
+
+test("scout cutoff timer catches a throwing onReady callback without crashing", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scout-cutoff-throw-"));
+  const out = path.join(dir, "out");
+  mkdirSync(out);
+  const cli = path.join(dir, "fake-scout.mjs");
+  writeFileSync(
+    cli,
+    `process.on("SIGTERM", () => {});
+setTimeout(() => process.exit(0), 400);
+`,
+  );
+  let called = 0;
+  const started = Date.now();
+  const readings = await scout({
+    models: [{ model: "fake/slow", thinking: "high" }],
+    request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4 },
+    work: dir,
+    out,
+    base: "a".repeat(40),
+    head: "b".repeat(40),
+    timeoutMs: 120,
+    deadlineMs: started + 120,
+    onReady: () => {
+      called++;
+      throw new Error("simulated publish failure");
+    },
+    transcript: false,
+    cli,
+  });
+  assert.equal(called, 1);
+  assert.equal(readings.length, 1);
+  assert.match(readings[0]!.note, /cut off for time/);
+});
+
+test("run extends deadline when readyBudget settles so shell setup does not eat review timeoutMs", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ready-budget-"));
+  const outDir = path.join(dir, "out");
+  const cli = path.join(dir, "fake-review.mjs");
+  writeFileSync(
+    cli,
+    `import { writeFileSync } from "node:fs";
+setTimeout(() => {
+  writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ decision: "approve", summary: "after shell ready", read: 1, findings: [] }));
+  process.exit(0);
+}, 320);
+`,
+  );
+  let releaseReady!: () => void;
+  const ready = new Promise<void>((r) => {
+    releaseReady = r;
+  });
+  setTimeout(releaseReady, 180);
+  await run({
+    role: "review",
+    request: { repo: "o/r", pr: 1, diffLines: 1, fileLines: 4, hasTree: false, hasStandards: false, includeNits: false, scouts: [], threads: [] },
+    outDir,
+    model: "fake/m",
+    thinking: "high",
+    timeoutMs: 220,
+    readyBudget: { ready, timeoutMs: 250 },
+    cli,
+  });
+  const got = JSON.parse(readFileSync(path.join(outDir, "run.json"), "utf8"));
+  const sub = JSON.parse(readFileSync(path.join(outDir, "submission.json"), "utf8"));
+  assert.equal(got.submitted, true);
+  assert.equal(got.error, "");
+  assert.equal(sub.summary, "after shell ready");
 });

@@ -189,3 +189,18 @@ test("action pin verification results appear in review and follow-up prompts and
     assert.match(p, /  \(2 additional pin\(s\) were not checked, past the 30-pin cap\)/);
   }
 });
+
+test("deep reviews keep exhaustive shell guidance while standard reviews discourage speculative builds", () => {
+  const standard = reviewPrompt(req({ hasShell: true, goVersion: "1.27.5" }));
+  const deep = reviewPrompt(req({ hasShell: true, goVersion: "1.27.5", deep: true }));
+  assert.match(standard, /skip speculative `go build`/);
+  assert.doesNotMatch(deep, /skip speculative `go build`/);
+  assert.match(deep, /Run\s+targeted package builds or tests/);
+});
+
+test("read step asks for parallel pr.diff and intent.md reads using fileLines and only base-branch standards are inlined", () => {
+  const p = reviewPrompt(req({ diffLines: 10, fileLines: 42, hasStandards: true, inlineStandards: "base rules" }));
+  assert.match(p, /pr\.diff in your working directory, 42 lines/);
+  assert.match(p, /parallel `read` calls for\s+all parts of pr\.diff and intent\.md together in your first turn/);
+  assert.match(p, /<<<BEGIN_STANDARDS>>>\nbase rules\n<<<END_STANDARDS>>>/);
+});
