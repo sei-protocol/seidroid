@@ -18,28 +18,30 @@ jobs:
       fail-fast: false
       matrix:
         case:
-          - { pr: 5092, base: "9e25bb4b63c2304831ff08406ecf564b045dc716", head: "a9d46f130c5578f1ecda5077c5872a2017913582", merge: false }
-          - { pr: 5069, base: "5e502ce638f74e87b23085945ac048517d7a2f31", head: "83c1279ec30a7063c18b17203bcd10e67964f0a4", merge: false }
-          - { pr: 5066, base: "126bffe2cb2862a9f0ad114fe052cd159c3f7e46", head: "c9b7357c4a47defc9bb7fe081ee098aa749795a0", merge: false }
-          - { pr: 5048, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
-          - { pr: 5044, base: "7f65705aa66f77ab518156bba057e3935680abd5", head: "71fa8ba3eddfd783bb008d27f97c3d3b79e174a0", merge: false }
-          - { pr: 4986, base: "411e2283f18c70dc32c40000b7f9b67664e343ac", head: "83d9c927e0bbee70780287beb86dcb16b4b60bac", merge: false }
-          - { pr: 4902, base: "8b92c43003ca70db31b44e85e1023664744ad6d1", head: "a23eff5f1f8831c8b1a257a73c99ad5a48dcbab9", merge: false }
-          - { pr: 4882, base: "bc1401817b90d7847d3a596da324ee695829a9c1", head: "7a99c27ea5376e5e1df68b8b4941f4668f10a59b", merge: false }
-          - { pr: 4877, base: "0e832a5044bbbec3e7d706d95075737c2ff36bc7", head: "4d007df1d9e0d782850fc9466c0bbe9cee11a5a3", merge: false }
-          - { pr: 5177, base: "db5389a4484e17ba14e705c791004fc3b4203947", head: "b6624e39b16d3ab508973cd6dd12039aab162418", merge: false }
-        rep: [1, 2]
+          - { pr: 5048, rep: 1, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
+          - { pr: 5048, rep: 2, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
+          - { pr: 5048, rep: 3, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
+          - { pr: 5048, rep: 4, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
+          - { pr: 5092, rep: 1, base: "9e25bb4b63c2304831ff08406ecf564b045dc716", head: "a9d46f130c5578f1ecda5077c5872a2017913582", merge: false }
+          - { pr: 5069, rep: 1, base: "5e502ce638f74e87b23085945ac048517d7a2f31", head: "83c1279ec30a7063c18b17203bcd10e67964f0a4", merge: false }
+          - { pr: 5066, rep: 1, base: "126bffe2cb2862a9f0ad114fe052cd159c3f7e46", head: "c9b7357c4a47defc9bb7fe081ee098aa749795a0", merge: false }
+          - { pr: 5044, rep: 1, base: "7f65705aa66f77ab518156bba057e3935680abd5", head: "71fa8ba3eddfd783bb008d27f97c3d3b79e174a0", merge: false }
+          - { pr: 4986, rep: 1, base: "411e2283f18c70dc32c40000b7f9b67664e343ac", head: "83d9c927e0bbee70780287beb86dcb16b4b60bac", merge: false }
+          - { pr: 4902, rep: 1, base: "8b92c43003ca70db31b44e85e1023664744ad6d1", head: "a23eff5f1f8831c8b1a257a73c99ad5a48dcbab9", merge: false }
+          - { pr: 4882, rep: 1, base: "bc1401817b90d7847d3a596da324ee695829a9c1", head: "7a99c27ea5376e5e1df68b8b4941f4668f10a59b", merge: false }
+          - { pr: 4877, rep: 1, base: "0e832a5044bbbec3e7d706d95075737c2ff36bc7", head: "4d007df1d9e0d782850fc9466c0bbe9cee11a5a3", merge: false }
+          - { pr: 5177, rep: 1, base: "db5389a4484e17ba14e705c791004fc3b4203947", head: "b6624e39b16d3ab508973cd6dd12039aab162418", merge: false }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: .seidroid
           fetch-depth: 0
           persist-credentials: false
-      - name: Select PR commit
+      - name: Select bg-go-check commit
         working-directory: .seidroid
         run: |
           BENCH_REF=$(git rev-parse HEAD)
-          git checkout -q 751a7aa
+          git checkout -q 04d0490
           git checkout -q "$BENCH_REF" -- eval/bench.ts
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -116,13 +118,13 @@ jobs:
           --home "$RUNNER_TEMP/seidroid-home"
           --go-modcache "$GO_MODCACHE"
           --go-version "$GO_VERSION"
-          --arm pr-v2
-          --rep ${{ matrix.rep }}
+          --arm bg-go-check
+          --rep ${{ matrix.case.rep }}
       - name: Upload eval results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: eval-v2-${{ matrix.case.pr }}-r${{ matrix.rep }}
+          name: eval-bg-${{ matrix.case.pr }}-r${{ matrix.case.rep }}
           path: |
             ${{ runner.temp }}/seidroid-out/inputs.json
             ${{ runner.temp }}/seidroid-out/phases.json
