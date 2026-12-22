@@ -529,7 +529,7 @@ export function modelEnv(o: { role: Role; model: string; thinking: string; submi
 }
 
 /** run drives one pi conversation, through cli in place of pi when set, and writes submission.json (if the model submitted), run.json and the record to outDir; the record holds the transcript only when transcript is set. */
-export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; readyBudget?: { ready: Promise<unknown>; timeoutMs: number }; sessionDir?: string; home?: string; goModCache?: string; scoutFile?: string; scoutDeadlineMs?: number; shellReadyFile?: string; transcript?: boolean; cli?: string; openAITokenUrl?: string; refreshMs?: number }): Promise<void> {
+export async function run(o: { role: Role; request: unknown; outDir: string; model: string; thinking: string; timeoutMs: number; killGraceMs?: number; readyBudget?: { ready: Promise<unknown>; timeoutMs: number }; sessionDir?: string; home?: string; goModCache?: string; scoutFile?: string; scoutDeadlineMs?: number; shellReadyFile?: string; transcript?: boolean; cli?: string; openAITokenUrl?: string; refreshMs?: number }): Promise<void> {
   mkdirSync(o.outDir, { recursive: true });
   const submission = path.join(o.outDir, "submission.json");
   rmSync(submission, { force: true });
@@ -586,11 +586,16 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   let deadline = runStarted + o.timeoutMs;
   let readySettled = !o.readyBudget;
   let done = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
   const arm = () =>
     setTimeout(() => {
       if (!readySettled) return;
       stats.error = `timed out after ${(deadline - runStarted) / 1000}s`;
       child.kill("SIGTERM");
+      killTimer = setTimeout(() => {
+        if (!done) child.kill("SIGKILL");
+      }, o.killGraceMs ?? 5_000);
+      killTimer.unref();
     }, Math.max(0, deadline - Date.now()));
   let timer = arm();
   if (o.readyBudget) {
@@ -619,6 +624,7 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
   done = true;
   clearTimeout(timer);
+  if (killTimer) clearTimeout(killTimer);
   stopRefresh();
   openAI?.close();
   tally(stats, pending);

@@ -844,15 +844,20 @@ async function review(o: Record<string, string>): Promise<void> {
   const shellReadyFile = shell.home !== undefined ? path.join(o.out, "shell-ready.json") : undefined;
   if (shellReadyFile) {
     rmSync(shellReadyFile, { force: true });
+    const markShellReady = (goReady: boolean | undefined) => {
+      phases.shellReadyMs = Date.now() - started;
+      try {
+        writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady }));
+      } catch (e) {
+        console.log(`::warning::could not write shell readiness marker: ${e instanceof Error ? e.message : String(e)}`);
+        try {
+          if (!existsSync(shellReadyFile)) writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: false }));
+        } catch {}
+      }
+    };
     shell.ready.then(
-      () => {
-        phases.shellReadyMs = Date.now() - started;
-        writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: shell.goReady }));
-      },
-      () => {
-        phases.shellReadyMs = Date.now() - started;
-        writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: false }));
-      },
+      () => markShellReady(shell.goReady),
+      () => markShellReady(false),
     );
   }
   process.chdir(work);
