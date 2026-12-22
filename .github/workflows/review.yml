@@ -17,19 +17,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arm:
+          - { name: "baseline", ref: "3c19755", bench: "3c19755" }
+          - { name: "pr", ref: "426266f", bench: "7bbbc9b" }
         case:
-          - { pr: 5092, base: "9e25bb4b63c2304831ff08406ecf564b045dc716", head: "a9d46f130c5578f1ecda5077c5872a2017913582" }
-          - { pr: 5069, base: "5e502ce638f74e87b23085945ac048517d7a2f31", head: "83c1279ec30a7063c18b17203bcd10e67964f0a4" }
-          - { pr: 5044, base: "7f65705aa66f77ab518156bba057e3935680abd5", head: "71fa8ba3eddfd783bb008d27f97c3d3b79e174a0" }
-          - { pr: 4986, base: "411e2283f18c70dc32c40000b7f9b67664e343ac", head: "83d9c927e0bbee70780287beb86dcb16b4b60bac" }
-          - { pr: 4882, base: "bc1401817b90d7847d3a596da324ee695829a9c1", head: "7a99c27ea5376e5e1df68b8b4941f4668f10a59b" }
-          - { pr: 5177, base: "db5389a4484e17ba14e705c791004fc3b4203947", head: "b6624e39b16d3ab508973cd6dd12039aab162418" }
+          - { pr: 5048, base: "3e71ec92999ca29b0cef58d3c636d56d2c375b82", head: "bbf3c8eb911f291e647dff4537f6e76b5ddc11a5", merge: true }
+          - { pr: 4877, base: "0e832a5044bbbec3e7d706d95075737c2ff36bc7", head: "4d007df1d9e0d782850fc9466c0bbe9cee11a5a3", merge: false }
+          - { pr: 4986, base: "411e2283f18c70dc32c40000b7f9b67664e343ac", head: "83d9c927e0bbee70780287beb86dcb16b4b60bac", merge: false }
+          - { pr: 4882, base: "bc1401817b90d7847d3a596da324ee695829a9c1", head: "7a99c27ea5376e5e1df68b8b4941f4668f10a59b", merge: false }
         rep: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: .seidroid
+          fetch-depth: 0
           persist-credentials: false
+      - name: Select eval arm
+        working-directory: .seidroid
+        run: |
+          git checkout -q ${{ matrix.arm.ref }}
+          git checkout -q ${{ matrix.arm.bench }} -- eval/bench.ts
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -42,8 +49,13 @@ jobs:
           mkdir -p review/tree
           git -C review/tree init -q
           git -C review/tree remote add origin https://github.com/sei-protocol/sei-chain.git
-          git -C review/tree fetch -q --no-tags --filter=blob:none origin ${{ matrix.case.base }} ${{ matrix.case.head }}
-          git -C review/tree checkout -q ${{ matrix.case.head }}
+          git -C review/tree fetch -q --no-tags origin ${{ matrix.case.base }} ${{ matrix.case.head }}
+          if [ "${{ matrix.case.merge }}" = "true" ]; then
+            git -C review/tree checkout -q ${{ matrix.case.base }}
+            git -C review/tree -c user.name=eval -c user.email=eval@local merge -q --no-edit ${{ matrix.case.head }}
+          else
+            git -C review/tree checkout -q ${{ matrix.case.head }}
+          fi
       - name: Detect Go toolchain
         id: go-config
         continue-on-error: true
@@ -94,19 +106,19 @@ jobs:
           --repo sei-protocol/sei-chain
           --pr ${{ matrix.case.pr }}
           --base ${{ matrix.case.base }}
-          --head ${{ matrix.case.head }}
+          --head "$(git -C review/tree rev-parse HEAD)"
           --work review
           --out "$RUNNER_TEMP/seidroid-out"
           --home "$RUNNER_TEMP/seidroid-home"
           --go-modcache "$GO_MODCACHE"
           --go-version "$GO_VERSION"
-          --arm lever2
+          --arm ${{ matrix.arm.name }}
           --rep ${{ matrix.rep }}
       - name: Upload eval results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: eval-lever2-${{ matrix.case.pr }}-r${{ matrix.rep }}
+          name: eval-bt-${{ matrix.arm.name }}-${{ matrix.case.pr }}-r${{ matrix.rep }}
           path: |
             ${{ runner.temp }}/seidroid-out/inputs.json
             ${{ runner.temp }}/seidroid-out/phases.json
