@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import seidroid, { shown, within } from "../src/extension.ts";
@@ -139,4 +139,82 @@ test("a scout reads a file's mode change by reading its header, and never a bina
   assert.equal((await submit({ findings: [] })).read, 1);
   await read({ path: "since.diff" });
   assert.equal((await submit({ findings: [] })).read, 2);
+});
+
+test("sequential same-turn submit_review is rejected until a new turn reconciles cross-check findings", async () => {
+  type Handler = (e?: Record<string, unknown>) => Promise<unknown> | unknown;
+  type SubmitResult = { content: { text: string }[]; terminate?: boolean };
+  const handlers = new Map<string, Handler[]>();
+  let tool: { name: string; execute: (id: string, params: unknown) => Promise<SubmitResult> } | undefined;
+  const dir = mkdtempSync(path.join(tmpdir(), "seq-submit-"));
+  const out = path.join(dir, "submission.json");
+  const scoutFile = path.join(dir, "scouts-ready.json");
+  writeFileSync(scoutFile, JSON.stringify({ text: "SCOUT_SEQ_FINDING: check line 77" }));
+  const cwd = process.cwd();
+  Object.assign(process.env, { SEIDROID_OUT: out, SEIDROID_SUBMIT: "review", SEIDROID_SCOUT_FILE: scoutFile });
+  process.chdir(dir);
+  try {
+    seidroid({
+      on: (name: string, h: Handler) => handlers.set(name, [...(handlers.get(name) ?? []), h]),
+      registerTool: (t: typeof tool) => (tool = t),
+      sendMessage: () => {},
+    } as never);
+  } finally {
+    process.chdir(cwd);
+    delete process.env.SEIDROID_SCOUT_FILE;
+  }
+  const fireTurnStart = () => {
+    for (const h of handlers.get("turn_start") ?? []) h({});
+  };
+  fireTurnStart();
+  const r1 = await tool!.execute("1", { decision: "approve", summary: "stale-1", read: 1, findings: [] });
+  assert.equal(r1.terminate, undefined);
+  assert.match(r1.content[0]!.text, /SCOUT_SEQ_FINDING: check line 77/);
+  assert.equal(existsSync(out), false);
+
+  const r2 = await tool!.execute("2", { decision: "approve", summary: "stale-2", read: 1, findings: [] });
+  assert.equal(r2.terminate, undefined);
+  assert.match(r2.content[0]!.text, /in a new turn/);
+  assert.equal(existsSync(out), false);
+
+  fireTurnStart();
+  const r3 = await tool!.execute("3", { decision: "approve", summary: "reconciled", read: 1, findings: [] });
+  assert.equal(r3.terminate, true);
+  assert.equal(JSON.parse(readFileSync(out, "utf8")).summary, "reconciled");
+});
+
+test("bash tool_call stops waiting when shell readiness marker never arrives past deadline", async () => {
+  type Handler = (e: { toolName: string; input: Record<string, unknown> }) => Promise<unknown>;
+  let gate: Handler | undefined;
+  const dir = mkdtempSync(path.join(tmpdir(), "shell-wait-"));
+  const home = mkdtempSync(path.join(tmpdir(), "shell-home-"));
+  const missingMarker = path.join(dir, "shell-ready.json");
+  const cwd = process.cwd();
+  Object.assign(process.env, {
+    SEIDROID_OUT: path.join(dir, "submission.json"),
+    SEIDROID_SUBMIT: "review",
+    SEIDROID_HOME: home,
+    SEIDROID_SHELL_READY_FILE: missingMarker,
+    SEIDROID_SHELL_READY_DEADLINE_MS: String(Date.now() + 80),
+  });
+  process.chdir(dir);
+  try {
+    seidroid({
+      on: (name: string, h: Handler) => {
+        if (name === "tool_call") gate = h;
+      },
+      registerTool: () => {},
+    } as never);
+  } finally {
+    process.chdir(cwd);
+    delete process.env.SEIDROID_HOME;
+    delete process.env.SEIDROID_SHELL_READY_FILE;
+    delete process.env.SEIDROID_SHELL_READY_DEADLINE_MS;
+  }
+  const started = Date.now();
+  const input: Record<string, unknown> = { command: "echo hi" };
+  assert.equal(await gate!({ toolName: "bash", input }), undefined);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1_500, `expected bash wait to stop at deadline, took ${elapsed}ms`);
+  assert.equal(input.timeout, 300);
 });

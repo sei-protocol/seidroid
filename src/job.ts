@@ -844,15 +844,20 @@ async function review(o: Record<string, string>): Promise<void> {
   const shellReadyFile = shell.home !== undefined ? path.join(o.out, "shell-ready.json") : undefined;
   if (shellReadyFile) {
     rmSync(shellReadyFile, { force: true });
+    const markShellReady = (goReady: boolean | undefined) => {
+      phases.shellReadyMs = Date.now() - started;
+      try {
+        writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady }));
+      } catch (e) {
+        console.log(`::warning::could not write shell readiness marker: ${e instanceof Error ? e.message : String(e)}`);
+        try {
+          if (!existsSync(shellReadyFile)) writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady }));
+        } catch {}
+      }
+    };
     shell.ready.then(
-      () => {
-        phases.shellReadyMs = Date.now() - started;
-        writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: shell.goReady }));
-      },
-      () => {
-        phases.shellReadyMs = Date.now() - started;
-        writeAtomic(shellReadyFile, JSON.stringify({ ready: true, goReady: false }));
-      },
+      () => markShellReady(shell.goReady),
+      () => markShellReady(false),
     );
   }
   process.chdir(work);
@@ -928,7 +933,8 @@ async function review(o: Record<string, string>): Promise<void> {
     phases.reviewStartMs = t - started;
     const reviewTimeoutMs = timeoutMs + (scouts.length > 0 ? scoutMs + SCOUT_GRACE_MS : 0);
     const readyBudget = shell.home !== undefined ? { ready: shell.ready, timeoutMs } : undefined;
-    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs: reviewTimeoutMs, readyBudget, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, scoutDeadlineMs, shellReadyFile, transcript });
+    const shellReadyDeadlineMs = shellReadyFile ? started + 2 * PREPARE_MS + WARM_MS + 60_000 : undefined;
+    await run({ role: "review", request, outDir: dir, model: reviewModel, thinking: reviewThinking, timeoutMs: reviewTimeoutMs, readyBudget, sessionDir, home: shell.home, goModCache: shell.goModCache, scoutFile, scoutDeadlineMs, shellReadyFile, shellReadyDeadlineMs, transcript });
     phases.reviewMs = Date.now() - t;
     const s = submitted(dir);
     outcome = s ? { submission: s } : { failure: `the review did not finish: ${failed(dir)}` };
