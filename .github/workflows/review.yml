@@ -38,6 +38,8 @@
 name: seidroid review
 
 on:
+  push:
+    branches: [masih/1798151394-contract-eval]
   workflow_call:
     inputs:
       service-url:
@@ -187,12 +189,42 @@ on:
 permissions: {}
 
 jobs:
+  examples:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [1, 2, 3, 4]
+        variant: [before, after]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --omit=dev
+      - name: Read synthetic example
+        env:
+          OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.PLATFORM_CODE_AGENT_OPENAI_IDP_ID }}
+          OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.PLATFORM_CODE_AGENT_OPENAI_SVAC_ID }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.PLATFORM_CODE_AGENT_ANTHROPIC_FDRL_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.SEI_LABS_ANTHROPIC_ORG_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.PLATFORM_CODE_AGENT_ANTHROPIC_SVAC_ID }}
+          ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-identity-token
+        run: node examples.ts ${{ matrix.example }} ${{ matrix.variant }}
   guard:
     if: >-
+      github.event_name != 'push' && (
       github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' ||
       contains(github.event.comment.body || github.event.review.body, inputs.trigger-phrase) ||
-      contains(github.event.comment.body || github.event.review.body, 'review')
+      contains(github.event.comment.body || github.event.review.body, 'review'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
