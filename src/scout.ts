@@ -1,5 +1,5 @@
 import { Type, type Static } from "typebox";
-import { DIFF, SINCE, STANDARDS, type ScoutFinding, type ScoutReading } from "./prompt.ts";
+import { DIFF, SINCE, STANDARDS, TREE, type ScoutFinding, type ScoutReading } from "./prompt.ts";
 import { prose } from "./prose.ts";
 import { MAX_DETAIL, MAX_FIELD } from "./history.ts";
 import { clip, oneLine } from "./text.ts";
@@ -34,6 +34,8 @@ export interface ScoutRequest {
   fileLines: number;
   /** hasStandards is set when standards.md holds the base commit's review standards or agent guides. */
   hasStandards?: boolean;
+  /** Deep scouts read the full diff and check contracts against the current tree. */
+  deep?: boolean;
   /** since is set when the scout read an earlier head: SINCE's changed lines and lines, and what it found then. */
   since?: { lines: number; fileLines: number; findings: readonly ScoutFinding[] };
 }
@@ -56,10 +58,11 @@ const earlier = (findings: readonly ScoutFinding[]): string =>
  * when it read an earlier head, of what changed since then in the light of the whole diff.
  */
 export function scoutPrompt(req: ScoutRequest): string {
+  const standards = req.hasStandards ? `\n\n${prose("scout-standards", { standards: STANDARDS })}` : "";
+  if (req.deep) return prose("scout-deep", { repo: req.repo, pr: req.pr, diff: DIFF, lines: req.fileLines, tree: TREE, standards });
   const step = req.since
     ? prose("scout-since", { earlier: earlier(req.since.findings), since: SINCE, sinceLines: req.since.fileLines, diff: DIFF, lines: req.fileLines })
     : prose("scout-diff", { diff: DIFF, lines: req.fileLines });
-  const standards = req.hasStandards ? `\n\n${prose("scout-standards", { standards: STANDARDS })}` : "";
   return prose("scout", { repo: req.repo, pr: req.pr, step, standards });
 }
 

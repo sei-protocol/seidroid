@@ -26,7 +26,7 @@ for each review by commenting `@seidroid review`, unless the caller sets
 
 ## The scouts
 
-Before the review, each model in `scout-models` reads the diff on its own as a cross-check
+In a standard review, each model in `scout-models` reads the diff on its own as a cross-check
 (`openai/gpt-6.2-sol` by default). A scout reads at `thinking` unless its entry ends in a level,
 as in `google-vertex/gemini-4-neon:medium`. Only a last `:` part that is a pi thinking level counts
 as one, since model ids such as Bedrock's `...-v1:0` hold `:` too, and a last part of letters that
@@ -34,6 +34,11 @@ is no level fails the job. Each scout may read for `scout-timeout-minutes`, 10 b
 more than the review may take; one still reading then is stopped, and the review goes on with the
 others, saying that cross-check was cut off for time. Each scout's `run.json` records its thinking
 level and, when it was cut off, that it timed out.
+
+Deep reviews use a dedicated scout instead. It starts from the full diff every time and
+checks the behavior callers, documentation and tests rely on against the read-only source
+tree. It neither uses nor replaces cached standard readings. The reviewer checks each
+claim against the code before deciding whether it holds and still reviews the whole change.
 
 ## The review's shell
 

@@ -748,6 +748,29 @@ test("scout keeps a reading at the same thinking level when nothing changed sinc
   assert.deepEqual(JSON.parse(readFileSync(path.join(sessionDir, "scouts.json"), "utf8")), { head: h.head, base: h.moved, readings: { "openai/m:high": reading } });
 });
 
+test("a deep scout reads afresh without replacing a standard reading of the same head", async () => {
+  const h = history();
+  const work = mkdtempSync(path.join(tmpdir(), "deep-"));
+  execFileSync("git", ["clone", "-q", h.tree, path.join(work, "tree")]);
+  const sessionDir = path.join(work, "session");
+  mkdirSync(sessionDir);
+  writeFileSync(path.join(sessionDir, "s.jsonl"), "{}\n");
+  const cached = { head: h.head, base: h.moved, readings: { "m:high": { read: 2, findings: [] } } };
+  writeFileSync(path.join(sessionDir, "scouts.json"), JSON.stringify(cached));
+  const cli = path.join(work, "pi.mjs");
+  writeFileSync(cli, `import { readFileSync, writeFileSync } from "node:fs";
+const prompt = readFileSync(0, "utf8");
+const tools = process.argv[process.argv.indexOf("--tools") + 1];
+if (tools.includes("bash") || !process.argv.includes("--no-session")) process.exit(1);
+if (process.env.SEIDROID_DIFF !== "pr.diff" || !prompt.includes("tree/") || !prompt.includes("standards.md")) process.exit(2);
+writeFileSync(process.env.SEIDROID_OUT, JSON.stringify({ read: 2, findings: [{ file: "list.ts", line: 3, severity: "medium", detail: "Order differs from docs.md:4" }] }));
+`);
+  const request = { repo: "o/r", pr: 7, diffLines: 2, fileLines: 9, hasStandards: true, deep: true };
+  const got = await scout({ models: [{ model: "m", thinking: "high" }], request, work, out: path.join(work, "out"), sessionDir, base: h.moved, head: h.head, timeoutMs: 5000, transcript: false, cli });
+  assert.equal(got[0]?.findings[0]?.detail, "Order differs from docs.md:4");
+  assert.deepEqual(lastScouted(sessionDir), cached);
+});
+
 test("scout leaves out a google-vertex or amazon-bedrock model the job has no federation for", async () => {
   const work = mkdtempSync(path.join(tmpdir(), "work-"));
   const saved = { ...process.env };

@@ -127,7 +127,7 @@ function pinsStep(req: Request): string[] {
 }
 
 /** formatReconcile renders scout readings into the reconcile prompt block, or "" when there are no scouts. */
-export function formatReconcile(scouts: readonly ScoutReading[], hasTree: boolean): string {
+export function formatReconcile(scouts: readonly ScoutReading[], hasTree: boolean, deep = false): string {
   if (scouts.length === 0) return "";
   const readings = scouts.flatMap((s) => {
     const name = oneLine(s.name);
@@ -143,11 +143,14 @@ export function formatReconcile(scouts: readonly ScoutReading[], hasTree: boolea
     ];
   });
   const callees = hasTree ? `\n\n${prose("reconcile-tree", { tree: TREE })}` : "";
-  return block("reconcile", { readings: readings.join("\n"), callees }).join("\n");
+  return [
+    ...block("reconcile", { readings: readings.join("\n"), callees }),
+    ...(deep ? block("reconcile-deep") : []),
+  ].join("\n");
 }
 
 function reconcileStep(req: Request): string[] {
-  const text = formatReconcile(req.scouts, req.hasTree);
+  const text = formatReconcile(req.scouts, req.hasTree, req.deep);
   return text === "" ? [] : [text];
 }
 

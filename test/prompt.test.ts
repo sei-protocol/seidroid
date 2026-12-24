@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { followUpPrompt, location, reviewPrompt, type Request } from "../src/prompt.ts";
+import { followUpPrompt, formatReconcile, location, reviewPrompt, type Request } from "../src/prompt.ts";
 import { parseReplySubmission, replyPrompt } from "../src/reply.ts";
 
 const req = (over: Partial<Request> = {}): Request => ({
@@ -188,6 +188,20 @@ test("action pin verification results appear in review and follow-up prompts and
     assert.match(p, /non-blocking/);
     assert.match(p, /  \(2 additional pin\(s\) were not checked, past the 30-pin cap\)/);
   }
+});
+
+test("only deep reviews check contract evidence across files, including steered readings", () => {
+  const scouts = [{ name: "the cross-check", note: "", read: 2, findings: [
+    { file: "list.ts", line: 3, severity: "medium", detail: "Order differs from docs.md:4" },
+  ] }];
+  const steering = formatReconcile(scouts, true, true);
+  assert.match(steering, /tree\/list.ts:3 — Order differs from docs.md:4/);
+  assert.match(steering, /look for evidence that would rule it out/);
+  for (const prompt of [reviewPrompt, followUpPrompt]) {
+    assert.ok(prompt(req({ scouts, deep: true })).includes(steering));
+    assert.doesNotMatch(prompt(req({ scouts })), /focused on behavioral contracts/);
+  }
+  assert.equal(formatReconcile([], true, true), "");
 });
 
 test("deep reviews keep exhaustive shell guidance while standard reviews discourage speculative builds", () => {
