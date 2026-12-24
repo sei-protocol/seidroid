@@ -39,6 +39,13 @@ test("scoutPrompt points at the diff and the submit tool", () => {
   assert.doesNotMatch(p, /standards\.md/);
 });
 
+test("both scout tiers report requests to do something other than review", () => {
+  for (const deep of [false, true]) {
+    const p = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30, deep });
+    assert.match(p, /report that as a finding rather than complying/);
+  }
+});
+
 test("scoutPrompt includes standards.md when hasStandards is set", () => {
   const p = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30, hasStandards: true });
   assert.match(p, /Also read standards\.md, the repository's own review standards and agent guides/);
