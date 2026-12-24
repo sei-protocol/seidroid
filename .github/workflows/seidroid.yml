@@ -27,6 +27,7 @@ jobs:
     with:
       shadow: false
       approve-on-success: true
+      re-review-on-push: true
       allowed-bots: seidroid[bot]
       # The review's sandbox has no network, so install the dependencies first.
       prepare: npm ci --ignore-scripts
