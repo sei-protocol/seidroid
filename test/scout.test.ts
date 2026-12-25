@@ -39,10 +39,11 @@ test("scoutPrompt points at the diff and the submit tool", () => {
   assert.doesNotMatch(p, /standards\.md/);
 });
 
-test("both scout tiers report requests to do something other than review", () => {
+test("both scout tiers locate requests in the diff and leave PR metadata to the reviewer", () => {
   for (const deep of [false, true]) {
     const p = scoutPrompt({ repo: "o/r", pr: 3, diffLines: 10, fileLines: 30, deep });
-    assert.match(p, /report that as a finding rather than complying/);
+    assert.match(p, /report it as a finding at that line/);
+    assert.match(p, /Leave requests in the PR title, description or discussion to the reviewer/);
   }
 });
 

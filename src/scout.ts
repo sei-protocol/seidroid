@@ -59,11 +59,12 @@ const earlier = (findings: readonly ScoutFinding[]): string =>
  */
 export function scoutPrompt(req: ScoutRequest): string {
   const standards = req.hasStandards ? `\n\n${prose("scout-standards", { standards: STANDARDS })}` : "";
-  if (req.deep) return prose("scout-deep", { repo: req.repo, pr: req.pr, diff: DIFF, lines: req.fileLines, tree: TREE, standards });
+  const common = { repo: req.repo, pr: req.pr, standards, input: prose("scout-input") };
+  if (req.deep) return prose("scout-deep", { ...common, diff: DIFF, lines: req.fileLines, tree: TREE });
   const step = req.since
     ? prose("scout-since", { earlier: earlier(req.since.findings), since: SINCE, sinceLines: req.since.fileLines, diff: DIFF, lines: req.fileLines })
     : prose("scout-diff", { diff: DIFF, lines: req.fileLines });
-  return prose("scout", { repo: req.repo, pr: req.pr, step, standards });
+  return prose("scout", { ...common, step });
 }
 
 /** crossCheck is the public label of the scout at position i of n in scout-models; nothing posted names its model. */
