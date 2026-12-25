@@ -401,7 +401,9 @@ export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; wo
     if (missing) console.log(`::notice::scout ${model} is skipped: ${missing}`);
     return !missing;
   });
-  const last = lastScouted(o.sessionDir);
+  // Contract checks must neither inherit nor replace a general reading of the same head.
+  const sessionDir = o.request.deep ? undefined : o.sessionDir;
+  const last = lastScouted(sessionDir);
   const diff = last && changesSince(path.join(o.work, TREE), last, o.base, o.head);
   const plan = last ? scoutPlan(diff, last.base === o.base, o.request.diffLines) : "whole";
   if (plan === "since") writeFileSync(path.join(o.work, SINCE), diff!);
@@ -445,10 +447,10 @@ export async function scout(o: { models: ScoutModel[]; request: ScoutRequest; wo
         return { got, asked: sinceLines ?? o.request.diffLines };
       }),
     );
-    if (o.sessionDir) {
+    if (sessionDir) {
       const readings = Object.fromEntries(models.flatMap(({ model, thinking }, i) => (readAll(runs[i].got, runs[i].asked) ? [[`${model}:${thinking}`, runs[i].got]] : [])));
-      mkdirSync(o.sessionDir, { recursive: true });
-      writeFileSync(path.join(o.sessionDir, SCOUTED), JSON.stringify({ head: o.head, base: o.base, readings }));
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(path.join(sessionDir, SCOUTED), JSON.stringify({ head: o.head, base: o.base, readings }));
     }
     const finalReadings = models.map((_, i) => readingOf(crossCheck(i, models.length), runs[i].got));
     publish(finalReadings);
@@ -889,7 +891,7 @@ async function review(o: Record<string, string>): Promise<void> {
       phases.scoutMs = Date.now() - scoutStart;
       if (!scoutFile) return;
       try {
-        writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true) }));
+        writeAtomic(scoutFile, JSON.stringify({ text: formatReconcile(readings, true, tier === "deep") }));
       } catch (e) {
         console.log(`::warning::could not publish scout readings: ${e instanceof Error ? e.message : String(e)}`);
         try {
@@ -899,7 +901,7 @@ async function review(o: Record<string, string>): Promise<void> {
     };
     scoutsPromise =
       scouts.length > 0
-        ? scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines, hasStandards }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, deadlineMs: scoutCutoff, onReady: publishScouts, transcript })
+        ? scout({ models: scouts, request: { repo: `${owner}/${repo}`, pr, diffLines, fileLines, hasStandards, deep: tier === "deep" }, work, out: o.out, sessionDir, base, head: pull.head.sha, timeoutMs: scoutMs, deadlineMs: scoutCutoff, onReady: publishScouts, transcript })
             .catch((e) => {
               phases.scoutMs = Date.now() - scoutStart;
               console.log(`::warning::scouts failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -1309,7 +1311,7 @@ async function localReview(o: Record<string, string>): Promise<void> {
     const pinsCheck = verifyActionPins(diff).catch((): ActionPinReport => ({ pins: [], omitted: 0 }));
     const readings = await scout({
       models: scouts,
-      request: { repo: meta.repo, pr: 0, diffLines, fileLines, hasStandards },
+      request: { repo: meta.repo, pr: 0, diffLines, fileLines, hasStandards, deep: tier === "deep" },
       work,
       out,
       base: meta.base,
@@ -1326,6 +1328,7 @@ async function localReview(o: Record<string, string>): Promise<void> {
       hasTree: true,
       hasStandards,
       hasShell: shell.home !== undefined,
+      deep: tier === "deep",
       includeNits: false,
       extraInstructions: o["extra-instructions"] || undefined,
       ask: meta.ask || undefined,

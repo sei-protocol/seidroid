@@ -560,7 +560,8 @@ export async function run(o: { role: Role; request: unknown; outDir: string; mod
   let stopRefresh: () => void;
   let openAI: OpenAIToken | undefined;
   try {
-    const diff = o.role === "scout" ? ((o.request as ScoutRequest).since ? SINCE : DIFF) : undefined;
+    const scout = o.role === "scout" ? o.request as ScoutRequest : undefined;
+    const diff = scout ? (scout.since && !scout.deep ? SINCE : DIFF) : undefined;
     env = modelEnv({ role: o.role, model: o.model, thinking: o.thinking, submission, home: o.home, goModCache: o.goModCache, diff, scoutFile: o.scoutFile, scoutDeadlineMs: o.scoutDeadlineMs, shellReadyFile: o.shellReadyFile, shellReadyDeadlineMs: o.shellReadyDeadlineMs });
     if (o.model.startsWith(OPENAI)) {
       openAI = await startOpenAIToken(held, o.openAITokenUrl);
