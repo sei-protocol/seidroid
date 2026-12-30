@@ -107,6 +107,7 @@ interface Pull {
 /** Activity is one change of a branch's tip, as GitHub's repository activity lists it. */
 interface Activity {
   after: string;
+  timestamp: string;
   actor: { login: string } | null;
 }
 
@@ -431,23 +432,25 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
 
   /**
    * admittedPushes holds a pull_request run to who pushed: its own actor, when a push started it, and everyone who
-   * pushed to the branch since. Pushes GitHub's activity does not account for count against it.
+   * pushed to the branch since. Pushes GitHub's activity does not account for count against it, as does a bot the
+   * caller does not allow, when it says which it does.
    */
-  const admittedPushes = async (gh: GitHub, claims: Claims, base: string, pr: number, pushed: boolean): Promise<void> => {
+  const admittedPushes = async (gh: GitHub, claims: Claims, base: string, pr: number, start: { pushed?: unknown; startedAt?: unknown; allowedBots?: unknown }): Promise<void> => {
     const refuse = (why: string): never => {
       throw new HttpError(403, `${why}; a team member can ask for its review in a comment`, { reason: "pusher", code: "pusher" });
     };
-    const pushers = new Set(pushed ? [claims.actor] : []);
     const [, started] = await mergeParents(gh, claims);
     const { head } = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
-    if (head.sha !== started) {
-      const log = await must(gh.rest<Activity[]>("GET", `${base}/activity?ref=${encodeURIComponent(`refs/heads/${head.ref}`)}&per_page=100`), "read the branch's activity");
-      const since = log.slice(0, Math.max(0, log.findLastIndex((a) => a.after === started)));
-      if (!since.some((a) => a.after === head.sha)) refuse(`GitHub does not say who pushed to pull request ${pr} since this run started`);
-      for (const a of since) pushers.add(a.actor?.login ?? "");
-    }
-    for (const login of pushers) {
-      if (login === "" || !(await admits(gh, login))) refuse(`${login || "a deleted account"} pushed to pull request ${pr} and is not an active member of ${cfg.team}`);
+    const log = await must(gh.rest<Activity[]>("GET", `${base}/activity?ref=${encodeURIComponent(`refs/heads/${head.ref}`)}&per_page=100`), "read the branch's activity");
+    // A branch reset to an earlier commit lists it twice: the run started at its latest listing by then, or, when that is unclear, at its oldest.
+    const at = Date.parse(String(start.startedAt));
+    const known = log.findIndex((a) => a.after === started && Date.parse(a.timestamp) <= at);
+    const since = log.slice(0, Math.max(0, known >= 0 ? known : log.findLastIndex((a) => a.after === started)));
+    if (head.sha !== started && !since.some((a) => a.after === head.sha)) refuse(`GitHub does not say who pushed to pull request ${pr} since this run started`);
+    const listed = (login: string) => !Array.isArray(start.allowedBots) || !login.endsWith("[bot]") || start.allowedBots.includes(login);
+    for (const login of new Set([...(start.pushed === true ? [claims.actor] : []), ...since.map((a) => a.actor?.login ?? "")])) {
+      if (login === "") refuse(`a deleted account pushed to pull request ${pr}`);
+      if (!listed(login) || !(await admits(gh, login))) refuse(`${login} pushed to pull request ${pr} and is neither an active member of ${cfg.team} nor an allowed bot`);
     }
   };
 
@@ -1280,7 +1283,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const cost = runs.length > 0 ? runs.reduce((sum, r) => sum + r.cost, 0) : undefined;
       const target = { owner, repo, pr, head: body.head, bot: await deps.bot(), runUrl, checkName: cfg.checkName, includeNits: body.includeNits === true, shadow, aiReviewCheck: !shadow && body.aiReviewCheck === true, approve, unapproved, externalId: compared ? pending(durationSeconds) : undefined, tier, durationSeconds, cost, deepCapped };
       const outcome = await outcomeOf(gh, base, pull.base.sha, body.outcome, guidelinesPath(body.guidelines));
-      if (claims.event_name === "pull_request") await admittedPushes(gh, claims, base, pr, body.pushed === true);
+      if (claims.event_name === "pull_request") await admittedPushes(gh, claims, base, pr, body);
       const report = await deps.publish(gh, target, outcome);
       observe(m, claims, target.shadow, target.includeNits, tier, outcome, report, body, durationSeconds, runs);
       if (compared) {

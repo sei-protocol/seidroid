@@ -32,7 +32,7 @@ function gh(pull: Record<string, unknown> = {}, reviews: { state: string; body: 
   };
 }
 
-const push = (action: string, actor = "alice"): Event => ({ name: "pull_request", actor, payload: { action, repository, pull_request: { number: 7, head: { sha: "h" } } } });
+const push = (action: string, actor = "alice"): Event => ({ name: "pull_request", actor, payload: { action, repository, before: "old", pull_request: { number: 7, head: { sha: "h" } } } });
 const ask = (body: string, actor = "alice", type = "User"): Event => ({
   name: "issue_comment",
   actor,
@@ -69,7 +69,8 @@ test("guard admits one review per pull request, and later ones only when asked o
     ["an allowed bot's push", push("synchronize", "renovate[bot]"), gh({ user: { login: "renovate[bot]" } }), opts, true, /no review yet/],
     ["another bot's push", push("synchronize", "spam[bot]"), gh(), opts, false, /spam\[bot\] is not an allowed bot/],
     ["a push to another bot's pull request", push("synchronize"), gh({ user: { login: "spam[bot]" } }), opts, false, /spam\[bot\] is not an allowed bot/],
-    ["a push the head has moved past", push("synchronize"), gh({ head: { sha: "later", repo: { id: 1 } } }), opts, true, /no review yet/],
+    ["a push GitHub has yet to show", push("synchronize"), gh({ head: { sha: "old", repo: { id: 1 } } }), opts, true, /no review yet/],
+    ["a push a newer one replaced", push("synchronize"), gh({ head: { sha: "later", repo: { id: 1 } } }), opts, false, /newer push replaced/],
     ["a team request", ask("@seidroid review"), gh({ draft: true }, [verdict("APPROVED")]), opts, true, /alice asked/],
     ["an outsider's request", ask("@seidroid review", "mallory"), gh(), opts, false, /mallory may not/],
     ["an allowed bot", ask("@seidroid review", "renovate[bot]", "Bot"), gh(), opts, true, /asked/],

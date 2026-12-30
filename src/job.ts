@@ -217,8 +217,10 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
     const unlisted = [p.user.login, ev.actor].find((login: string) => login.endsWith("[bot]") && !o.allowedBots.includes(login));
     if (unlisted) return deny(pr, `${unlisted} is not an allowed bot, so a team member must ask for this review`);
     if (!actor) return deny(pr, `${ev.actor}, who pushed, is not on the team, so a team member must ask for this review`);
-    // The head may have moved on to a push someone else made, which its own run answers for.
-    p.head.sha = ev.payload.pull_request.head.sha;
+    // GitHub may still answer with the head this push replaced; any other head is a newer push's.
+    const { before, pull_request: { head } } = ev.payload;
+    if (p.head.sha !== head.sha && p.head.sha !== before) return deny(pr, "a newer push replaced this one, and its own run answers for it");
+    p.head.sha = head.sha;
   }
   if (!(o.shadow ? await ownReviews(pr) : await reviewed(gh, base, pr))) return admit("the pull request has no review yet");
   if (o.reReviewOnPush && pushed) return admit("a push re-reviews");
@@ -965,9 +967,10 @@ async function review(o: Record<string, string>): Promise<void> {
   }
   const deepCapped = tier === "standard" && o["deep-capped"] === "true";
   t = Date.now();
-  const pushed = pushStarted({ name: process.env.GITHUB_EVENT_NAME!, payload: JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")) });
+  const payload = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
+  const start = { pushed: pushStarted({ name: process.env.GITHUB_EVENT_NAME!, payload }), startedAt: payload.pull_request?.updated_at, allowedBots: lines(o["allowed-bots"]) };
   let refused = "";
-  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, pushed, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier, ...(deepCapped ? { deepCapped: true } : {}), ...(ticket ? { ticket } : {}) }).catch((e) => {
+  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, ...start, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier, ...(deepCapped ? { deepCapped: true } : {}), ...(ticket ? { ticket } : {}) }).catch((e) => {
     if (!(e instanceof ServiceError && e.status === 403 && e.code === "pusher")) throw e;
     refused = e.message;
   });
