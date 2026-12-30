@@ -61,7 +61,9 @@ on:
         type: string
         default: '@seidroid'
       allowed-bots:
-        description: Bot logins, comma separated, that may ask for a review. The service must allow them too.
+        description: >-
+          Bot logins, comma separated, that may ask for a review or start one by pushing. The service must allow
+          them too.
         type: string
         default: ''
       skip-review-label:
@@ -91,8 +93,9 @@ on:
         default: ''
       re-review-on-push:
         description: >-
-          Review every push. Without it, a pull request is reviewed once, when it opens ready for review, turns ready or reopens,
-          and each later review, even one to lift a change request, needs a comment asking for it.
+          Review every push, when both the pull request's author and whoever pushed are on the team or allowed bots.
+          Without it, a pull request is reviewed once, when it opens ready for review, turns ready or reopens, and
+          each later review, even one to lift a change request, needs a comment asking for it.
         type: boolean
         default: false
       review-model:
@@ -417,6 +420,7 @@ jobs:
           APPROVE: ${{ inputs.approve-on-success }}
           VERIFIED_COMMITS: ${{ inputs.require-verified-commits }}
           GUIDELINES: ${{ inputs.guidelines-file }}
+          BOTS: ${{ inputs.allowed-bots }}
           TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
           PRIVATE: ${{ github.event.repository.private == true }}
         run: >-
@@ -427,7 +431,7 @@ jobs:
           --home "$RUNNER_TEMP/seidroid-home" --prepare="$PREPARE" --warm="$WARM"
           --go-modcache "$GO_MODCACHE" --go-version "$GO_VERSION"
           --approve-on-success "$APPROVE" --require-verified-commits "$VERIFIED_COMMITS" --guidelines-file "$GUIDELINES" --private "$PRIVATE"
-          --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))" --scout-timeout-minutes "$SCOUT_TIMEOUT_MINUTES"
+          --allowed-bots "$BOTS" --timeout-seconds "$(( TIMEOUT_MINUTES * 60 / 2 ))" --scout-timeout-minutes "$SCOUT_TIMEOUT_MINUTES"
       # Save only on pull_request (scoped to refs/pull/<N>/merge), never on comment events
       # whose github.ref is the default branch, after re-checking cache paths.
       - name: Validate cache paths

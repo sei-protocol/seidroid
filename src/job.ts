@@ -117,7 +117,8 @@ function commentOf(ev: Event): { pr: number; body: string; id: number; bot: bool
 
 /**
  * guard decides whether this event earns a review. A push reviews a ready, same-repository pull request once, and
- * every later push only with re-review on push; otherwise each later review, even one to lift a change request,
+ * every later push only with re-review on push, and a push to an open pull request only when both its author and
+ * whoever pushed are on the team or allowed bots; otherwise each later review, even one to lift a change request,
  * waits for a team member or an allowed bot to ask by comment, as they may at any time. Any other comment from a
  * team member that mentions the phrase earns a reply, outside shadow. In shadow, v1 posts its reviews as the same
  * App, so seidroid's own reviews are read from its check runs instead.
@@ -209,11 +210,25 @@ export async function guard(ev: Event, o: GuardOptions, gh: GitHub, allow: Allow
     return { ...admit(why, effectiveTier, deepCapped), comment: asked.id, ask: asked.bot ? "" : besides(asked.body, o.phrase) };
   }
   if (p.draft) return deny(pr, "the pull request is a draft");
-  if (!(await allow(pr)).author) return deny(pr, `${p.user.login} is not on the team, so a team member must ask for this review`);
+  const { actor, author } = await allow(pr);
+  if (!author) return deny(pr, `${p.user.login} is not on the team, so a team member must ask for this review`);
+  const pushed = pushStarted(ev);
+  if (pushed) {
+    const unlisted = [p.user.login, ev.actor].find((login: string) => login.endsWith("[bot]") && !o.allowedBots.includes(login));
+    if (unlisted) return deny(pr, `${unlisted} is not an allowed bot, so a team member must ask for this review`);
+    if (!actor) return deny(pr, `${ev.actor}, who pushed, is not on the team, so a team member must ask for this review`);
+    // GitHub may still answer with the head this push replaced; any other head is a newer push's.
+    const { before, pull_request: { head } } = ev.payload;
+    if (p.head.sha !== head.sha && p.head.sha !== before) return deny(pr, "a newer push replaced this one, and its own run answers for it");
+    p.head.sha = head.sha;
+  }
   if (!(o.shadow ? await ownReviews(pr) : await reviewed(gh, base, pr))) return admit("the pull request has no review yet");
-  if (o.reReviewOnPush && ev.payload.action === "synchronize") return admit("a push re-reviews");
+  if (o.reReviewOnPush && pushed) return admit("a push re-reviews");
   return deny(pr, `the pull request was already reviewed; comment ${o.phrase} review to ask for another`);
 }
+
+/** pushStarted reports whether a push to an open pull request started this run. */
+const pushStarted = (ev: Pick<Event, "name" | "payload">): boolean => ev.name === "pull_request" && ev.payload.action === "synchronize";
 
 /** reviewed reports whether this App has left a review on the pull request. */
 async function reviewed(gh: GitHub, base: string, pr: number): Promise<boolean> {
@@ -952,9 +967,16 @@ async function review(o: Record<string, string>): Promise<void> {
   }
   const deepCapped = tier === "standard" && o["deep-capped"] === "true";
   t = Date.now();
-  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier, ...(deepCapped ? { deepCapped: true } : {}), ...(ticket ? { ticket } : {}) });
+  const payload = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
+  const start = { pushed: pushStarted({ name: process.env.GITHUB_EVENT_NAME!, payload }), startedAt: payload.pull_request?.updated_at, allowedBots: lines(o["allowed-bots"]) };
+  let refused = "";
+  const report = await send(o.service, "/publish", { pr, head: pull.head.sha, ...start, outcome, includeNits, shadow: o.shadow !== "false", aiReviewCheck: o["ai-review-check"] === "true", approve: o["approve-on-success"] === "true", requireVerifiedCommits: o["require-verified-commits"] === "true", guidelines, runs: runsIn(o.out), durationMs: Date.now() - started, session, tier, ...(deepCapped ? { deepCapped: true } : {}), ...(ticket ? { ticket } : {}) }).catch((e) => {
+    if (!(e instanceof ServiceError && e.status === 403 && e.code === "pusher")) throw e;
+    refused = e.message;
+  });
   phases.publishMs = Date.now() - t;
   writePhases();
+  if (refused) return skipped(refused);
   if (report === undefined) return skipped(`pull request ${pr} closed before publishing`);
   console.log(JSON.stringify(report));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `conclusion=${report.conclusion}\n`);

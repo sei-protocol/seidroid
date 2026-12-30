@@ -59,9 +59,11 @@ async function serve(routes: Record<string, (body?: any) => Response>, config: C
 
 const ok = (data: object) => () => ({ status: 200, data });
 const repo = "/repos/sei-protocol/sei-chain";
+const ACTIVITY = `GET ${repo}/activity?ref=refs%2Fheads%2Ffix&per_page=100`;
 const base: Record<string, (body?: any) => Response> = {
+  [ACTIVITY]: ok([]),
   [`GET /repos/sei-protocol/seidroid/compare/${"a".repeat(40)}...main`]: ok({ status: "ahead" }),
-  [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: HEAD, repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
+  [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: HEAD, ref: "fix", repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
   [`GET ${repo}/contents/REVIEW.md?ref=${"c".repeat(40)}`]: ok({ content: Buffer.from("## Accepted\n- the legacy store keeps its lock\n").toString("base64") }),
   "GET /orgs/sei-protocol/teams/eng/memberships/alice": ok({ state: "active" }),
   "GET /orgs/sei-protocol/teams/eng/memberships/bob": ok({ state: "active" }),
@@ -151,7 +153,7 @@ test("publish and reply return 409 pr_closed on a closed pull request, after adm
   let posted = 0;
   const s = await serve({
     ...base,
-    [`GET ${repo}/pulls/7`]: ok({ state: "closed", head: { sha: HEAD, repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
+    [`GET ${repo}/pulls/7`]: ok({ state: "closed", head: { sha: HEAD, ref: "fix", repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
     [`GET ${repo}/issues/comments/5`]: ok({ id: 5, user: { login: "alice" }, issue_url: `https://api.github.com${repo}/issues/7` }),
     [`GET ${repo}/issues/comments/6`]: ok({ id: 6, user: { login: "bob" }, issue_url: `https://api.github.com${repo}/issues/7` }),
     [`POST ${repo}/issues/7/comments`]: () => (posted++, { status: 201, data: { html_url: "conversation" } }),
@@ -281,8 +283,9 @@ test("publish approves for a pull_request run only the head it was started for",
   const later = "e".repeat(40);
   const s = await serve({
     ...base,
-    [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: later, repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
+    [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: later, ref: "fix", repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
     [`GET ${repo}/compare/${HEAD}...${later}`]: ok({ status: "ahead" }),
+    [ACTIVITY]: ok([{ after: later, actor: { login: "bob" } }, { after: HEAD, actor: { login: "alice" } }]),
   });
   try {
     for (const head of [HEAD, later]) assert.equal((await s.call("/publish", { pr: 7, head, outcome: { submission }, approve: true })).status, 200);
@@ -293,9 +296,54 @@ test("publish approves for a pull_request run only the head it was started for",
   }
 });
 
+test("publish refuses a pull_request run once anyone but the team or an allowed bot has pushed", async () => {
+  const [mid, later] = ["d".repeat(40), "e".repeat(40)];
+  const by = (after: string, login: string | null, minute: number) => ({ after, timestamp: `2026-01-01T00:0${minute}:00Z`, actor: login === null ? null : { login } });
+  const startedAt = "2026-01-01T00:05:00Z";
+  const ran = by(HEAD, "alice", 5);
+  const comment: Partial<Claims> = { event_name: "issue_comment", ref: "refs/heads/main" };
+  const pushed = { pushed: true, startedAt };
+  // Each case's activity is newest first, and its first entry is the pull request's head unless head says otherwise.
+  const cases: [string, { log?: { after: string }[]; head?: string; over?: Partial<Claims>; body?: object; refused?: RegExp }][] = [
+    ["a team member's push", {}],
+    ["an allowed bot's push", { over: { actor: "dependabot[bot]" }, body: { ...pushed, allowedBots: ["dependabot[bot]"] } }],
+    ["a bot's push the caller does not allow", { over: { actor: "dependabot[bot]" }, body: { ...pushed, allowedBots: [] }, refused: /dependabot\[bot\] pushed/ }],
+    ["an outsider's push", { over: { actor: "mallory" }, refused: /mallory pushed/ }],
+    ["an outsider turning it ready", { over: { actor: "mallory" }, body: { startedAt } }],
+    ["later pushes by the team and an allowed bot", { log: [by(later, "bob", 7), by(mid, "dependabot[bot]", 6), ran] }],
+    ["a later push by a bot the caller does not allow", { log: [by(later, "dependabot[bot]", 6), ran], body: { startedAt, allowedBots: ["seidroid[bot]"] }, refused: /dependabot\[bot\] pushed/ }],
+    ["a later push by an outsider", { log: [by(later, "mallory", 6), ran], body: { startedAt }, refused: /mallory pushed/ }],
+    ["an outsider's push under a team member's", { log: [by(later, "bob", 7), by(mid, "mallory", 6), ran], refused: /mallory pushed/ }],
+    ["an outsider's push since undone", { log: [by(HEAD, "alice", 7), by(mid, "mallory", 6), ran], refused: /mallory pushed/ }],
+    ["an outsider's push undone within the second the run started", { log: [by(HEAD, "alice", 5), by(mid, "mallory", 5), ran], refused: /mallory pushed/ }],
+    ["a reset after a start the activity no longer reaches", { log: [by(HEAD, "alice", 8), by(mid, "bob", 7)], refused: /does not say who pushed/ }],
+    ["an outsider's push undone before the run", { log: [by(later, "bob", 6), ran, by(mid, "mallory", 4), by(HEAD, "alice", 3)] }],
+    ["an outsider's push undone, from a caller that does not say when it started", { log: [ran, by(mid, "mallory", 4), by(HEAD, "alice", 3)], body: {}, refused: /mallory pushed/ }],
+    ["a later push by a deleted account", { log: [by(later, null, 6), ran], refused: /deleted account pushed/ }],
+    ["a later push the activity lacks", { log: [ran], head: later, refused: /does not say who pushed/ }],
+    ["activity that does not reach the run's push", { log: [by(later, "bob", 6)], refused: /does not say who pushed/ }],
+    ["a comment's review after an outsider's push", { log: [by(later, "mallory", 6), ran], over: comment }],
+  ];
+  for (const [name, { log = [ran], head = log[0]!.after, over, body = pushed, refused }] of cases) {
+    const s = await serve({
+      ...base,
+      [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: head, ref: "fix", repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
+      [`GET ${repo}/compare/${HEAD}...${later}`]: ok({ status: "ahead" }),
+      [ACTIVITY]: ok(log),
+    });
+    try {
+      const r = await s.call("/publish", { pr: 7, head: HEAD, ...body, outcome: { submission } }, claims(over));
+      assert.deepEqual([r.status, r.body.code, s.published.length], refused ? [403, "pusher", 0] : [200, undefined, 1], name);
+      if (refused) assert.match(r.body.error, refused, name);
+    } finally {
+      s.close();
+    }
+  }
+});
+
 test("publish approves a team member's pull request, or a review a team member asks for, but not one an allowed bot asks for", async () => {
   const asked = (actor: string): Partial<Claims> => ({ actor, event_name: "issue_comment", ref: "refs/heads/main" });
-  const byBot = { [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: HEAD, repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "dependabot[bot]" } }) };
+  const byBot = { [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: HEAD, ref: "fix", repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "dependabot[bot]" } }) };
   const cases: [string, Record<string, (body?: any) => Response>, Partial<Claims>, boolean][] = [
     ["a bot's push to a team member's pull request", {}, { actor: "devin-ai-integration[bot]" }, true],
     ["a push from outside the team to a team member's pull request", {}, { actor: "mallory" }, true],
