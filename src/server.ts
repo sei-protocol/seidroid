@@ -153,6 +153,8 @@ const LOCAL_ID = /^[0-9a-f-]{8,64}$/;
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CALLER = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 const COMMITS_MS = 30_000;
+/** START_SLACK_MS is how far a push's time in GitHub's activity may be from its event's, which carries whole seconds from another clock. */
+const START_SLACK_MS = 60_000;
 const DAY_MS = 86_400_000;
 const IN_FLIGHT_GRACE_MS = 60_000;
 const ACTIVE_RUN_STATUSES = new Set(["queued", "in_progress", "waiting", "pending", "requested"]);
@@ -442,11 +444,15 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
     const [, started] = await mergeParents(gh, claims);
     const { head } = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
     const log = await must(gh.rest<Activity[]>("GET", `${base}/activity?ref=${encodeURIComponent(`refs/heads/${head.ref}`)}&per_page=100`), "read the branch's activity");
-    // A branch reset to an earlier commit lists it twice: the run started at its latest listing by then, or, when that is unclear, at its oldest.
+    // A branch reset to an earlier commit lists it more than once. The run started at the oldest listing close to
+    // startedAt, else the newest before it; without startedAt, at the oldest of all.
     const at = Date.parse(String(start.startedAt));
-    const known = log.findIndex((a) => a.after === started && Date.parse(a.timestamp) <= at);
-    const since = log.slice(0, Math.max(0, known >= 0 ? known : log.findLastIndex((a) => a.after === started)));
-    if (head.sha !== started && !since.some((a) => a.after === head.sha)) refuse(`GitHub does not say who pushed to pull request ${pr} since this run started`);
+    const listings = log.flatMap((a, i) => (a.after === started ? [{ i, late: Date.parse(a.timestamp) - at }] : []));
+    const own = Number.isNaN(at) ? listings.at(-1) : (listings.findLast((l) => Math.abs(l.late) <= START_SLACK_MS) ?? listings.find((l) => l.late < 0));
+    const since = log.slice(0, own?.i ?? 0);
+    if ((listings.length > 0 && !own) || (head.sha !== started && !since.some((a) => a.after === head.sha))) {
+      refuse(`GitHub does not say who pushed to pull request ${pr} since this run started`);
+    }
     const listed = (login: string) => !Array.isArray(start.allowedBots) || !login.endsWith("[bot]") || start.allowedBots.includes(login);
     for (const login of new Set([...(start.pushed === true ? [claims.actor] : []), ...since.map((a) => a.actor?.login ?? "")])) {
       if (login === "") refuse(`a deleted account pushed to pull request ${pr}`);

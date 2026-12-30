@@ -315,6 +315,8 @@ test("publish refuses a pull_request run once anyone but the team or an allowed 
     ["a later push by an outsider", { log: [by(later, "mallory", 6), ran], body: { startedAt }, refused: /mallory pushed/ }],
     ["an outsider's push under a team member's", { log: [by(later, "bob", 7), by(mid, "mallory", 6), ran], refused: /mallory pushed/ }],
     ["an outsider's push since undone", { log: [by(HEAD, "alice", 7), by(mid, "mallory", 6), ran], refused: /mallory pushed/ }],
+    ["an outsider's push undone within the second the run started", { log: [by(HEAD, "alice", 5), by(mid, "mallory", 5), ran], refused: /mallory pushed/ }],
+    ["a reset after a start the activity no longer reaches", { log: [by(HEAD, "alice", 8), by(mid, "bob", 7)], refused: /does not say who pushed/ }],
     ["an outsider's push undone before the run", { log: [by(later, "bob", 6), ran, by(mid, "mallory", 4), by(HEAD, "alice", 3)] }],
     ["an outsider's push undone, from a caller that does not say when it started", { log: [ran, by(mid, "mallory", 4), by(HEAD, "alice", 3)], body: {}, refused: /mallory pushed/ }],
     ["a later push by a deleted account", { log: [by(later, null, 6), ran], refused: /deleted account pushed/ }],
