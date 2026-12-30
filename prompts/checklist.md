@@ -10,6 +10,10 @@ into, look for:
 - injection, an authorisation bypass, an exposed secret, unsafe
   deserialisation, path traversal, SSRF, or anything that weakens a boundary
   the code already has
+- a signature, MAC or token that authenticates a party but does not cover its
+  identity, its role or side, and the session. When both ends sign the same
+  value, find what stops one end from presenting the other's signature as its
+  own
 
 When the change makes a call concurrent, or moves it earlier or later in a
 sequence, open the callee's implementation and quote what it requires of the
@@ -28,7 +32,12 @@ problem present in the changed code, or inferred from it? Blocking means it
 breaks correctness, breaks a stated contract, or is a real security risk.
 A panic or data race reachable through an exported API whose documentation
 says the call is safe (twice, concurrently, after a failure) breaks a stated
-contract. Anything else is non-blocking.
+contract. So does a case the change supports, because its description, comments
+or tests say so or because its code handles it on one path, that fails on
+another path. It blocks even when it fails with a clear error, or only until
+old data is rewritten; name both places. A break the change states and accepts,
+such as one that needs a fresh start or a wiped store, is not blocking, and nor
+is a description that is only out of date. Anything else is non-blocking.
 
 Some facts cannot be checked from here: what a CI runner image ships, whether
 a secret or variable is set, how a service outside the repository behaves.
