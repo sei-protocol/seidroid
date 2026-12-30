@@ -35,9 +35,14 @@ says the call is safe (twice, concurrently, after a failure) breaks a stated
 contract. So does a case the change supports, because its description, comments
 or tests say so or because its code handles it on one path, that fails on
 another path. It blocks even when it fails with a clear error, or only until
-old data is rewritten; name both places. A break the change states and accepts,
-such as one that needs a fresh start or a wiped store, is not blocking, and nor
-is a description that is only out of date. Anything else is non-blocking.
+old data is rewritten; name both places.
+
+A compatibility break made on purpose is not blocking when the change, its
+description included, names the break and the fresh start or wiped store it
+needs. That does not hold where the code or the project's documents promise the
+case still works, and stated acceptance never downgrades a security risk. A
+description that is only out of date is not blocking. Anything else is
+non-blocking.
 
 Some facts cannot be checked from here: what a CI runner image ships, whether
 a secret or variable is set, how a service outside the repository behaves.

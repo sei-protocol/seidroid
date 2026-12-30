@@ -143,7 +143,7 @@ test("the checklist asks for the callee's ordering requirement when a call moves
 
 test("the checklist blocks on a broken promise but not on a break the change accepts", () => {
   const p = reviewPrompt(req()).replace(/\s+/g, " ");
-  for (const want of ["So does a case the change supports", "A break the change states and accepts, such as one that needs a fresh start or a wiped store, is not blocking", "does not cover its identity, its role or side, and the session"]) {
+  for (const want of ["So does a case the change supports", "A compatibility break made on purpose is not blocking", "That does not hold where the code or the project's documents promise the case still works", "stated acceptance never downgrades a security risk", "does not cover its identity, its role or side, and the session"]) {
     assert.ok(p.includes(want), want);
   }
 });
