@@ -15,6 +15,11 @@ reopens. After that, including after a change request, a team member or an allow
 for each review by commenting `@seidroid review`, unless the caller sets
 `re-review-on-push: true`, which reviews every push.
 
+A review a push starts runs only when both the pull request's author and whoever pushed are on
+the team or in `allowed-bots`; otherwise it is skipped, and a team member can ask for it by comment.
+No review started this way, or by opening, reopening or turning ready, is published once anyone
+else pushes. The service must allow the bots too.
+
 ## Layout
 
 | Path | What it is |

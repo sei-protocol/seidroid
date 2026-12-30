@@ -281,8 +281,9 @@ test("publish approves for a pull_request run only the head it was started for",
   const later = "e".repeat(40);
   const s = await serve({
     ...base,
-    [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: later, repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
+    [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: later, ref: "fix", repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
     [`GET ${repo}/compare/${HEAD}...${later}`]: ok({ status: "ahead" }),
+    [`GET ${repo}/activity?ref=refs%2Fheads%2Ffix&per_page=100`]: ok([{ after: later, actor: { login: "bob" } }, { after: HEAD, actor: { login: "alice" } }]),
   });
   try {
     for (const head of [HEAD, later]) assert.equal((await s.call("/publish", { pr: 7, head, outcome: { submission }, approve: true })).status, 200);
@@ -290,6 +291,41 @@ test("publish approves for a pull_request run only the head it was started for",
     assert.deepEqual(s.published.map((p) => [p.target.head, p.target.approve]), [[HEAD, true], [later, false], [later, true]]);
   } finally {
     s.close();
+  }
+});
+
+test("publish refuses a pull_request run once anyone but the team or an allowed bot has pushed", async () => {
+  const [mid, later] = ["d".repeat(40), "e".repeat(40)];
+  const by = (after: string, login: string | null) => ({ after, actor: login === null ? null : { login } });
+  const comment: Partial<Claims> = { event_name: "issue_comment", ref: "refs/heads/main" };
+  const cases: [string, object[] | undefined, Partial<Claims>, boolean, RegExp?][] = [
+    ["a team member's push", undefined, {}, true],
+    ["an allowed bot's push", undefined, { actor: "dependabot[bot]" }, true],
+    ["an outsider's push", undefined, { actor: "mallory" }, true, /mallory pushed/],
+    ["an outsider turning it ready", undefined, { actor: "mallory" }, false],
+    ["later pushes by the team and an allowed bot", [by(later, "bob"), by(mid, "dependabot[bot]"), by(HEAD, "alice")], {}, true],
+    ["a later push by an outsider", [by(later, "mallory"), by(HEAD, "alice")], {}, false, /mallory pushed/],
+    ["an outsider's push under a team member's", [by(later, "bob"), by(mid, "mallory"), by(HEAD, "alice")], {}, true, /mallory pushed/],
+    ["an outsider's push a reset hides", [by(later, "bob"), by(HEAD, "mallory"), by(mid, "mallory"), by(HEAD, "alice")], {}, true, /mallory pushed/],
+    ["a later push by a deleted account", [by(later, null), by(HEAD, "alice")], {}, true, /deleted account pushed/],
+    ["a later push the activity lacks", [by(HEAD, "alice")], {}, true, /does not say who pushed/],
+    ["activity that does not reach the run's push", [by(later, "bob")], {}, true, /does not say who pushed/],
+    ["a comment's review after an outsider's push", [by(later, "mallory"), by(HEAD, "alice")], comment, false],
+  ];
+  for (const [name, log, over, pushed, refused] of cases) {
+    const moved = log && {
+      [`GET ${repo}/pulls/7`]: ok({ state: "open", head: { sha: later, ref: "fix", repo: { id: 1 } }, base: { sha: "c".repeat(40), repo: { id: 1 } }, user: { login: "bob" } }),
+      [`GET ${repo}/compare/${HEAD}...${later}`]: ok({ status: "ahead" }),
+      [`GET ${repo}/activity?ref=refs%2Fheads%2Ffix&per_page=100`]: ok(log),
+    };
+    const s = await serve({ ...base, ...moved });
+    try {
+      const r = await s.call("/publish", { pr: 7, head: HEAD, pushed, outcome: { submission } }, claims(over));
+      assert.deepEqual([r.status, r.body.code, s.published.length], refused ? [403, "pusher", 0] : [200, undefined, 1], name);
+      if (refused) assert.match(r.body.error, refused, name);
+    } finally {
+      s.close();
+    }
   }
 });
 

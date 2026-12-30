@@ -98,10 +98,16 @@ class HttpError extends Error {
 
 interface Pull {
   state: string;
-  head: { sha: string; repo: { id: number } | null };
+  head: { sha: string; ref: string; repo: { id: number } | null };
   base: { sha: string; repo: { id: number } };
   user: { login: string };
   labels?: { name: string }[];
+}
+
+/** Activity is one change of a branch's tip, as GitHub's repository activity lists it. */
+interface Activity {
+  after: string;
+  actor: { login: string } | null;
 }
 
 interface Asked {
@@ -420,6 +426,28 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       if (!ticket) throw new HttpError(403, "workflow_dispatch requires a signed trigger ticket", "ticket");
     } else if (!(await admits(gh, claims.actor))) {
       throw new HttpError(403, `${claims.actor} is not an active member of ${cfg.team}`, "team");
+    }
+  };
+
+  /**
+   * admittedPushes holds a pull_request run to who pushed: its own actor, when a push started it, and everyone who
+   * pushed to the branch since. Pushes GitHub's activity does not account for count against it.
+   */
+  const admittedPushes = async (gh: GitHub, claims: Claims, base: string, pr: number, pushed: boolean): Promise<void> => {
+    const refuse = (why: string): never => {
+      throw new HttpError(403, `${why}; a team member can ask for its review in a comment`, { reason: "pusher", code: "pusher" });
+    };
+    const pushers = new Set(pushed ? [claims.actor] : []);
+    const [, started] = await mergeParents(gh, claims);
+    const { head } = await must(gh.rest<Pull>("GET", `${base}/pulls/${pr}`), "read the pull request");
+    if (head.sha !== started) {
+      const log = await must(gh.rest<Activity[]>("GET", `${base}/activity?ref=${encodeURIComponent(`refs/heads/${head.ref}`)}&per_page=100`), "read the branch's activity");
+      const since = log.slice(0, Math.max(0, log.findLastIndex((a) => a.after === started)));
+      if (!since.some((a) => a.after === head.sha)) refuse(`GitHub does not say who pushed to pull request ${pr} since this run started`);
+      for (const a of since) pushers.add(a.actor?.login ?? "");
+    }
+    for (const login of pushers) {
+      if (login === "" || !(await admits(gh, login))) refuse(`${login || "a deleted account"} pushed to pull request ${pr} and is not an active member of ${cfg.team}`);
     }
   };
 
@@ -1252,6 +1280,7 @@ export function handler(cfg: Config, deps: Deps): (req: IncomingMessage, res: Se
       const cost = runs.length > 0 ? runs.reduce((sum, r) => sum + r.cost, 0) : undefined;
       const target = { owner, repo, pr, head: body.head, bot: await deps.bot(), runUrl, checkName: cfg.checkName, includeNits: body.includeNits === true, shadow, aiReviewCheck: !shadow && body.aiReviewCheck === true, approve, unapproved, externalId: compared ? pending(durationSeconds) : undefined, tier, durationSeconds, cost, deepCapped };
       const outcome = await outcomeOf(gh, base, pull.base.sha, body.outcome, guidelinesPath(body.guidelines));
+      if (claims.event_name === "pull_request") await admittedPushes(gh, claims, base, pr, body.pushed === true);
       const report = await deps.publish(gh, target, outcome);
       observe(m, claims, target.shadow, target.includeNits, tier, outcome, report, body, durationSeconds, runs);
       if (compared) {

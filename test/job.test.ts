@@ -32,7 +32,7 @@ function gh(pull: Record<string, unknown> = {}, reviews: { state: string; body: 
   };
 }
 
-const push = (action: string, actor = "alice"): Event => ({ name: "pull_request", actor, payload: { action, repository, pull_request: { number: 7 } } });
+const push = (action: string, actor = "alice"): Event => ({ name: "pull_request", actor, payload: { action, repository, pull_request: { number: 7, head: { sha: "h" } } } });
 const ask = (body: string, actor = "alice", type = "User"): Event => ({
   name: "issue_comment",
   actor,
@@ -63,7 +63,13 @@ test("guard admits one review per pull request, and later ones only when asked o
     ["a standing change request", push("synchronize"), gh({}, [verdict("APPROVED"), verdict("CHANGES_REQUESTED")]), opts, false, /already reviewed/],
     ["a change request with re-review on push", push("synchronize"), gh({}, [verdict("CHANGES_REQUESTED")]), { ...opts, reReviewOnPush: true }, true, /re-reviews/],
     ["someone else's review", push("synchronize"), gh({}, [{ state: "APPROVED", body: "lgtm", user: { type: "User" } }]), opts, true, /no review yet/],
-    ["an outsider's push to a team member's pull request", push("synchronize", "mallory"), gh(), opts, true, /no review yet/],
+    ["an outsider's push to a team member's pull request", push("synchronize", "mallory"), gh(), opts, false, /mallory, who pushed, is not on the team/],
+    ["an outsider's push with re-review on push", push("synchronize", "mallory"), gh({}, [verdict("APPROVED")]), { ...opts, reReviewOnPush: true }, false, /mallory, who pushed/],
+    ["an outsider turning it ready", push("ready_for_review", "mallory"), gh(), opts, true, /no review yet/],
+    ["an allowed bot's push", push("synchronize", "renovate[bot]"), gh({ user: { login: "renovate[bot]" } }), opts, true, /no review yet/],
+    ["another bot's push", push("synchronize", "spam[bot]"), gh(), opts, false, /spam\[bot\] is not an allowed bot/],
+    ["a push to another bot's pull request", push("synchronize"), gh({ user: { login: "spam[bot]" } }), opts, false, /spam\[bot\] is not an allowed bot/],
+    ["a push the head has moved past", push("synchronize"), gh({ head: { sha: "later", repo: { id: 1 } } }), opts, true, /no review yet/],
     ["a team request", ask("@seidroid review"), gh({ draft: true }, [verdict("APPROVED")]), opts, true, /alice asked/],
     ["an outsider's request", ask("@seidroid review", "mallory"), gh(), opts, false, /mallory may not/],
     ["an allowed bot", ask("@seidroid review", "renovate[bot]", "Bot"), gh(), opts, true, /asked/],
