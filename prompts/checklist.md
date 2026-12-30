@@ -40,9 +40,9 @@ old data is rewritten; name both places.
 A compatibility break made on purpose is not blocking when the change, its
 description included, names the break and the fresh start or wiped store it
 needs. That does not hold where the code or the project's documents promise the
-case still works, and stated acceptance never downgrades a security risk. A
-description that is only out of date is not blocking. Anything else is
-non-blocking.
+case still works, or where the changed code itself deletes or overwrites existing
+data. Stated acceptance never downgrades a security risk. A description that is
+only out of date is not blocking. Anything else is non-blocking.
 
 Some facts cannot be checked from here: what a CI runner image ships, whether
 a secret or variable is set, how a service outside the repository behaves.
